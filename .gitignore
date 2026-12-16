@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Models and large downloaded engines (see docs/models.md)
+models/
+engines/whisper-cpp/
+engines/omnivoice/.venv/
+engines/omnivoice/hf/
+engines/omnivoice/voices/
+
+# Generated test sounds
+tests/voice-samples/
+
+# Large binaries and audio
+*.dll
+*.exe
+*.bin
+*.onnx
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.npy
+*.wav
+*.mp3
+*.ogg
+*.flac
+*.zip
+*.tar.bz2
+
+# Logs, caches, local settings
+*.log
+logs/
+.cache/
+settings.json
+*.local.json
+.env
+.env.*
+last-recording.wav
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

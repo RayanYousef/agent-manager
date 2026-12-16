@@ -1,0 +1,14 @@
+{
+  "lastDiscussed": "session-123",
+  "tasks": [
+    {
+      "id": "task-1",
+      "sessionId": "session-123",
+      "request": "Fix the typo on the about page",
+      "startedAt": 1797366957469,
+      "state": "done",
+      "outcome": "Fixed the typo and committed it.",
+      "finishedAt": 1797366967380
+    }
+  ]
+}

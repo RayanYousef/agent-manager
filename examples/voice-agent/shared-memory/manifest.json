@@ -1,0 +1,26 @@
+[
+  {
+    "file": "facts/overview.md",
+    "title": "Facts",
+    "description": "Lasting truths about the owner and their work, one topic per page.",
+    "type": "feature",
+    "version": "1.0.0",
+    "tags": []
+  },
+  {
+    "file": "notes/overview.md",
+    "title": "Notes",
+    "description": "Messages from one agent to another agent or to all agents.",
+    "type": "feature",
+    "version": "1.0.0",
+    "tags": []
+  },
+  {
+    "file": "overview.md",
+    "title": "Shared memory",
+    "description": "Facts and notes that every voice agent reads and writes.",
+    "type": "app",
+    "version": "1.0.0",
+    "tags": []
+  }
+]

@@ -1,0 +1,124 @@
+# Voice Hub: agent guide
+
+Read this file first. It is enough to use, control or integrate with Voice Hub. Read the code only when you change it.
+
+## What it is
+
+Voice Hub is a Windows tray app that turns the owner's voice into text and text into voice, for any program on this PC. Everything runs locally, with no internet.
+
+- **Hearing:** a mouse button starts and stops a recording. The speech becomes text.
+- **Speaking:** any program sends text, and Voice Hub says it out loud or returns a sound file.
+- **It belongs to no harness.** Programs connect over a small local web API. See [docs/api.md](./docs/api.md).
+- **It runs only on the owner's PC for now.** The plan for giving it to other people (a Models page with downloads, a first-run setup, an installer) is in [docs/sharing-plan.md](./docs/sharing-plan.md). Nothing in it is built yet.
+
+## How the owner uses it
+
+| Action | Result |
+| --- | --- |
+| Click **Mouse 5** (Forward), speak, click again | Dictation: the text is typed at the text cursor. The clipboard gets the whole text once, when the recording stops. With live typing off, the text is pasted (Ctrl+V) at that moment. |
+| Press **Escape** while recording | Cancels: the recording stops and nothing is typed, copied or sent. Other apps do not see that Escape. |
+| Press **Escape** while the voice is talking | Stops the voice and drops what was still waiting to be said. Other apps do not see that Escape. A switch on the Voice page turns this off. The tray menu has "Stop the voice" too. |
+| Stop within 0.7 seconds of starting | Treated as a mistake and cancelled, the same as Escape. Adjust this on the Dictation page. |
+| Click **Mouse 4** (Back), speak, click again | A request: the text is not typed. It is sent to listening programs. |
+| Tray icon, double-click | Opens the window. Closing the window keeps the app running. |
+
+While recording, Voice Hub shows a red "Dictating" sign, pauses media, mutes other sound, raises the microphone to 100% and silences CABLE Output for calls routed through it. Each of these is a switch in the window.
+
+Windows tells Voice Hub when a microphone or speaker is plugged in, pulled out, turned on or off, or made the default (`listen_devices` in mic_volume.py; nothing checks on a timer). Voice Hub also looks once before each recording (`_follow_devices` in app.py). On a change it reloads the device list and moves to the default microphone. The window has a list of pages on the left: Home, then Dictation, Sign, Sound, Voice, Microphone, Connections. One topic per page; a new setting goes on the page of the thing it changes. The mouse wheel changes a slider or a list only after a click on it (`WheelGuard` in ui_widgets.py); before that it scrolls the page.
+
+The sign on the screen has a place (`sign_place`: six fixed places or "Where I dropped it" with `sign_x`, `sign_y`) and a lock (`sign_locked`: it cannot be dragged and clicks pass through it). It never takes the keyboard focus, or the dictated text would land in the wrong place.
+
+The voice loudness (`voice_loudness`, 100 to 1000%) lifts the quiet parts of the voice up to that much and holds the strong parts under the ceiling, so it gets louder without crackling (`louder` in speaker.py). The voice plays through the Windows default speaker, FxSound included; the owner wants it that way.
+
+Speech that is playing moves to the new default speaker and goes on (`swap_output` in speaker.py). With no microphone at all it shows a message instead of recording silence. It never records from the virtual cable.
+
+After a normal stop, Voice Hub keeps the microphone open for 500 ms by default. Set the delay on the Dictation page. The same setting applies to dictation and voice requests.
+
+## How a program uses it
+
+All addresses are on `http://127.0.0.1:47800` and need the header `X-Voice-Key`. The key is `speak_key` in the settings file below. Full details and examples: [docs/api.md](./docs/api.md).
+
+| Goal | Call |
+| --- | --- |
+| Hear what the owner says and track playback | `GET /events` (server-sent events) |
+| Be called with a finished Mouse 4 request | Set `send_to` in the settings (the Connections tab) |
+| Say a text out loud, with an optional voice and speed | `POST /speak` |
+| Stop speaking | `POST /stop` |
+| Get a text as a sound file | `POST /synthesize` |
+| List voices, check state | `GET /voices`, `GET /status` |
+
+## Start, stop, check
+
+Run from the project folder.
+
+```powershell
+.\start-voice-hub.cmd            # start with the window
+.\start-voice-hub.cmd --tray     # start hidden in the tray
+.\start-voice-hub.cmd --tab=Voice   # start on one tab
+uv run python tests/check_transcriber.py <file.wav>   # test hearing with a 16 kHz mono 16-bit WAV
+uv run python -m unittest discover -s tests           # check recording and the speaking API
+```
+
+- It also starts with Windows, from a shortcut in the Startup folder.
+- Only one copy can run. A second start shows a message and exits.
+- To stop it: tray icon, Quit. From a script, end the `pythonw.exe` process whose command line contains `app.py`.
+- After changing code, restart the app. There is no hot reload.
+
+## Files outside the project
+
+All in `%LOCALAPPDATA%\voice-hub\`:
+
+| File | Holds |
+| --- | --- |
+| `settings.json` | Every setting, including `speak_port` and `speak_key`. Read at start; the window writes it. |
+| `app.log` | The app's log. Look here first when something fails. |
+| `crash.log` | Written when Windows kills the app: the line each thread was running. Lines with code `0x8001010e` and no crash after them are harmless noise. |
+| `omnivoice.log` | Output of the OmniVoice helper process. |
+| `volume-state.json` | Exists only while other programs are turned down for the voice. Used to put their volumes back after a crash. |
+| `sound-state.json` | Exists only while sound is muted for a recording. Used to restore sound after a crash. |
+
+`app.log` also records every microphone volume change made by another program, as a `WARNING` line with the time, the old and new level, and the programs that had the microphone open.
+
+## Layout
+
+| File | Job |
+| --- | --- |
+| [app.py](./app.py) | The window, the tray icon, the mouse buttons, and the wiring of all parts. |
+| [dictation.py](./dictation.py) | Records the microphone and types the text. |
+| [transcriber.py](./transcriber.py) | Speech to text: Silero voice detection plus the speech model the owner picked on the Dictation tab (SenseVoice, Parakeet or Whisper, listed in `SPEECH_MODELS`). Whisper runs in a helper program, `engines/whisper-cpp/Release/whisper-server.exe`, on the graphics card; it takes about 2 seconds per sentence, has no live guess, logs to `whisper.log`, and cannot share the 4 GB card with OmniVoice. A sentence ends at a pause; 2 minutes is only a safety cut. |
+| [speaker.py](./speaker.py) | Text to speech with three sources: Kokoro, Windows, OmniVoice. |
+| [speak_server.py](./speak_server.py) | The local web API. |
+| [events.py](./events.py) | Outgoing events: the live stream and delivery to an address. |
+| [quiet.py](./quiet.py) | Pauses media and mutes sound, and restores them. |
+| [mic_bridge.py](./mic_bridge.py) | Copies the real microphone to the VB-CABLE virtual microphone, silent while recording. |
+| [groq.py](./groq.py) | Groq online models: speech to text (`whisper-large-v3-turbo`) and voice (`canopylabs/orpheus-v1-english`, 200 letters per request). The key lives in Windows Credential Manager as `voice-hub/groq`, never in settings.json. Chosen on the Models page; `groq_fallback` uses a local model when Groq fails. Picking Groq unloads the local model (Kokoro is dropped from memory, OmniVoice and Whisper helpers are stopped). |
+| [duck.py](./duck.py) | Turns other programs down while the voice talks, and back up after. Settings `lower_others` and `others_volume` (Sound page). Old levels are kept in `volume-state.json` until restored. |
+| [mic_volume.py](./mic_volume.py) | Microphone volume: read, set, and watch for changes. |
+| [audio_thread.py](./audio_thread.py) | The one thread for all Windows sound calls. |
+| [ui_widgets.py](./ui_widgets.py) | The look of the window: colours, style sheet, and the custom controls (switch, cards, status dot, sound meter). Built with Qt (PySide6), following [design/design-spec.md](./design/design-spec.md). |
+| [overlay.py](./overlay.py) | The sign on top of the screen (red while recording, amber while processing) with the strip of heard words. A click-through Qt window. |
+| [icons.py](./icons.py), [clipboard.py](./clipboard.py), [settings.py](./settings.py) | The icon, clipboard copy, settings storage. |
+| `design/` | The design mockups and the design spec the window follows. The spec wins where a picture differs. |
+| `models/speech-to-text/`, `models/text-to-speech/` | The model files. Large, not for version history. |
+| `engines/omnivoice/` | OmniVoice with its own Python environment (about 8 GB). [worker.py](./engines/omnivoice/worker.py) is its helper process. |
+
+## Rules
+
+**Every behaviour the owner can feel has a setting.** A new feature gets a key in `settings.py` (`DEFAULTS`) and a control on the matching tab in `app.py`, so the owner can turn it off or tune it without touching code.
+
+- **Every Windows sound call goes through `audio_thread.call`.** Touching pycaw or COM sound objects from another thread crashes the whole app.
+- **Never use `ctypes.cast` on a Windows sound object; use `.QueryInterface(...)`.** A cast releases the object twice and crashes the app at random (this was a real bug, fixed 2026-12-09).
+- **Never block the window thread.** Slow work runs in a thread and reports back through `self._post(...)` in [app.py](./app.py).
+- **Sound must always come back.** Keep the write-before-mute order in [quiet.py](./quiet.py).
+- **Keep `sherpa-onnx` and `sherpa-onnx-core` at 1.13.8.** Version 2 cannot pronounce text for the Kokoro model.
+- **The API stays local.** It binds to 127.0.0.1, needs the key, and refuses requests that carry an `Origin` header.
+- Test with the real launcher (`pythonw`, no console) before saying a change works. Some bugs only appear without a console.
+
+## Known limits
+
+- English only for hearing. Neither speech model is set up for Arabic.
+- The talk shortcuts are settings (`dictate_button`, `request_button`; Shortcuts page, see [shortcuts.py](./shortcuts.py)). Defaults: Mouse 5 dictates, Mouse 4 sends a request. A shortcut button or key no longer reaches other programs while the app runs. Whatever the buttons are, `speech.finished` keeps `shortcut: "dictate"` or `"assistant"`. `GET /settings/shortcuts` returns them in words.
+- Typing does not reach windows that run as administrator.
+- OmniVoice needs almost all of a 4 GB graphics card and about 30 seconds to start.
+- Only CABLE Output is silenced, before device refresh through recording stop. Physical inputs bypass it. With hide_voice and warn_direct_mic enabled, direct_mic_users checks all active capture endpoints once at recording start and warns via the tray.
+- Models and engines are not in version history. See [docs/models.md](./docs/models.md).

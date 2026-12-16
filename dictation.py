@@ -1,0 +1,355 @@
+"""Records the microphone and types the words at the text cursor while you speak.
+
+Words appear as a live guess and are corrected in place (with Backspace) when the
+finished sentence turns out different.
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import wave
+import winsound
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import sounddevice as sd
+from pynput import keyboard
+
+from clipboard import copy_text
+from mic_bridge import real_microphone
+from transcriber import SAMPLE_RATE, Transcriber
+
+log = logging.getLogger("dictation")
+
+STOP = object()
+CANCEL = object()  # like STOP, but everything said is thrown away
+
+PREVIEW_INTERVAL = 0.25  # seconds between live guesses
+TRAILING_PUNCTUATION = ".,!?;:"
+# A recording stopped sooner than this is a double click by mistake: nothing is processed.
+# This is only the starting value; the app sets `too_short_seconds` from the settings.
+# Counted from the moment the microphone is open, so the start beep is not included.
+TOO_SHORT_SECONDS = 0.7
+
+
+class Dictation:
+    """`on_state(recording)` and `on_sentence(text)` are called from background threads."""
+
+    def __init__(
+        self,
+        transcriber: Transcriber,
+        on_state: Callable[[bool], None],
+        on_sentence: Callable[[str], None],
+        on_error: Callable[[str], None],
+        on_listen_start: Callable[[], None] = lambda: None,
+        on_listen_stop: Callable[[], None] = lambda: None,
+        on_finished: Callable[[str, bool], None] = lambda text, typed: None,
+        on_cancelled: Callable[[bool], None] = lambda typed: None,
+        on_processing: Callable[[bool], None] = lambda busy: None,
+        on_words: Callable[[str], None] = lambda text: None,
+        schedule_stop: Callable[[int, Callable[[], None]], None] | None = None,
+    ) -> None:
+        # `on_processing(True)` runs when recording stops and the last words are still being
+        # worked out, `on_processing(False)` when that is done.
+        self._on_processing = on_processing
+        # `on_words(text)` gets everything heard so far in this recording, as it grows.
+        self._on_words = on_words
+        self.show_words = False  # True: keep guessing while speaking even when nothing is typed live
+        # `on_cancelled(typed)` runs instead of `on_finished` when the recording was cancelled.
+        self._on_cancelled = on_cancelled
+        # `on_finished(whole text, typed)` runs after the last sentence of a recording.
+        self._on_finished = on_finished
+        self.typing = True  # False: the recording is only collected, not typed at the cursor
+        self.live = True  # False: nothing is typed while speaking; the whole text is typed once at the end
+        # `on_listen_start` runs once the microphone is open, `on_listen_stop` when it closes.
+        self._on_listen_start = on_listen_start
+        self._on_listen_stop = on_listen_stop
+        self._transcriber = transcriber
+        self.earlier_sound: Callable[[], np.ndarray] = lambda: np.zeros(0, dtype=np.float32)
+        self.start_sound = True  # a short high tone when the microphone is open
+        self._on_state = on_state
+        self._on_sentence = on_sentence
+        self._on_error = on_error
+        self._typer = keyboard.Controller()
+        self._audio: queue.Queue = queue.Queue()
+        self._stream: sd.InputStream | None = None
+        self._schedule_stop = schedule_stop  # run on the same thread as start, stop and cancel
+        self._stop_pending = False
+        self._worker: threading.Thread | None = None
+        self._started = 0.0  # when the microphone opened for the current recording
+        self.level = 0.0  # loudness of the microphone right now (0 to about 0.3 for speech)
+        self.too_short_seconds = TOO_SHORT_SECONDS  # 0 turns the rule off
+        self.stop_delay_ms = 0
+        self._first_sentence = True
+        self._spoken: list[str] = []
+        self._typed = ""  # what is on screen for the sentence being spoken
+        self._last_guess: list[str] = []  # words of the previous live guess
+        # When set, the sound of the last recording is saved here, to examine a bad result.
+        self.keep_sound_at: Path | None = None
+
+    @property
+    def recording(self) -> bool:
+        return self._stream is not None
+
+    @property
+    def model(self) -> str:
+        return self._transcriber.model
+
+    def set_groq(self, fallback: bool, at_end: bool) -> None:
+        """With a Groq model: use a local model when Groq fails; send everything once at the end."""
+        self._transcriber.fallback = fallback
+        self._transcriber.send_at_end = at_end
+
+    def use(self, transcriber: Transcriber) -> bool:
+        """Switch to another speech model. Refused (False) while a recording is running."""
+        if self.recording:
+            return False
+        if self._worker is not None:
+            self._worker.join()  # the last recording is still being typed
+        old, self._transcriber = self._transcriber, transcriber
+        old.close()
+        return True
+
+    def close(self) -> None:
+        """Stops the speech model's helper program, if it has one. Call when the app ends."""
+        self._transcriber.close()
+
+    def toggle(self, typing: bool = True) -> None:
+        if self.recording:
+            self.stop()
+        else:
+            self.start(typing)
+
+    def start(self, typing: bool = True) -> None:
+        if self.recording:
+            return
+        if self._worker is not None:
+            self._worker.join()  # the last recording is still being typed
+        self.typing = typing
+        self._transcriber.reset()
+        self._audio = queue.Queue()
+        self._first_sentence = True
+        self._spoken = []
+        self._typed = ""
+        self._last_guess = []
+        self._worker = threading.Thread(target=self._work, args=(self._audio,), daemon=True)
+        self._worker.start()
+        try:
+            microphone = real_microphone()  # never the virtual cable, even if it is the default
+            if microphone is None:
+                # Without this the default device would be used, and that can be the silent cable.
+                raise OSError("no microphone is connected")
+            self._stream = sd.InputStream(
+                device=microphone,
+                # Lets Windows convert the microphone's own rate to the 16 kHz the model needs.
+                extra_settings=sd.WasapiSettings(auto_convert=True),
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+                blocksize=self._transcriber.window_size,
+                callback=self._on_audio,
+            )
+            # Sound from just before the click goes first, so a word started early is not cut.
+            earlier = self.earlier_sound()
+            if len(earlier):
+                self._audio.put(earlier)
+            self._stream.start()
+        except Exception as error:
+            log.exception("could not open the microphone")
+            self._stream = None
+            self._audio.put(STOP)
+            winsound.Beep(300, 400)
+            self._on_error(f"Could not open the microphone: {error}")
+            return
+        if self.start_sound:
+            winsound.Beep(880, 120)
+        self._call(self._on_listen_start)
+        self._started = time.monotonic()
+        self._on_state(True)
+
+    def stop(self) -> None:
+        stream = self._stream
+        if stream is None or self._stop_pending:
+            return
+        if time.monotonic() - self._started < self.too_short_seconds:
+            log.info("recording shorter than %.1f s: treated as a mistake and cancelled", self.too_short_seconds)
+            self.cancel()
+            return
+        if self.stop_delay_ms <= 0 or self._schedule_stop is None:
+            self._end(STOP, 520)
+            return
+
+        def finish() -> None:
+            if self._stream is stream:  # Escape may have cancelled this recording already.
+                self._end(STOP, 520)
+
+        self._stop_pending = True
+        self._schedule_stop(self.stop_delay_ms, finish)
+
+    def cancel(self) -> None:
+        """Stop and throw away what was said: nothing more is typed, copied or sent."""
+        self._end(CANCEL, 260)
+
+    def _end(self, mark: object, tone: int) -> None:
+        stream, self._stream = self._stream, None
+        self._stop_pending = False
+        if stream is None:
+            return
+        stream.stop()
+        stream.close()
+        if mark is STOP:
+            # Before the worker hears about the stop: it can finish within the beep below,
+            # and "done" must never arrive before "busy".
+            self._on_processing(True)
+        self._audio.put(mark)
+        self._call(self._on_listen_stop)
+        winsound.Beep(tone, 120)
+        self._on_state(False)
+
+    def _call(self, hook: Callable[[], None]) -> None:
+        try:
+            hook()
+        except Exception:
+            log.exception("a listen hook failed")
+
+    def _on_audio(self, indata, frames, time_info, status) -> None:
+        sound = indata[:, 0].copy()
+        self.level = float(np.sqrt(np.mean(sound * sound)))  # for the sound meter on screen
+        self._audio.put(sound)
+
+    def _work(self, audio: queue.Queue) -> None:
+        last_preview = 0.0
+        heard: list = []  # the raw sound of this recording
+        try:
+            while True:
+                # Take everything that is waiting, so a slow moment never builds a backlog.
+                chunks = [audio.get()]
+                while True:
+                    try:
+                        chunks.append(audio.get_nowait())
+                    except queue.Empty:
+                        break
+                sentences: list[str] = []
+                if any(chunk is CANCEL for chunk in chunks):
+                    self._transcriber.reset()
+                    log.info("recording cancelled")
+                    self._on_cancelled(self.typing)
+                    return
+                for chunk in chunks:
+                    if chunk is STOP:
+                        stopped = time.monotonic()
+                        self._finish_sentences(sentences + self._transcriber.finish())
+                        self._deliver(" ".join(self._spoken))
+                        self._report(heard, time.monotonic() - stopped)
+                        self._on_processing(False)
+                        self._on_finished(" ".join(self._spoken), self.typing)
+                        return
+                    heard.append(chunk)
+                    sentences += self._transcriber.feed(chunk)
+                if sentences:
+                    self._finish_sentences(sentences)
+                elif not ((self.typing and self.live) or self.show_words):
+                    pass  # nothing is shown while speaking, so do not spend time guessing
+                elif time.monotonic() - last_preview >= PREVIEW_INTERVAL:
+                    self._preview(self._transcriber.partial())
+                    last_preview = time.monotonic()
+        except Exception as error:
+            log.exception("transcription failed")
+            self._on_processing(False)
+            self._on_error(f"Transcription failed: {error}")
+
+    def _report(self, heard: list, wait: float) -> None:
+        """Writes one log line about the recording that just ended, and keeps its sound."""
+        try:
+            sound = np.concatenate(heard) if heard else np.zeros(0, dtype=np.float32)
+            seconds = len(sound) / SAMPLE_RATE
+            loud = float(np.abs(sound).max()) if len(sound) else 0.0
+            # Share of the time the sound was above a whisper: tells a silent microphone from a bad model.
+            active = float((np.abs(sound) > 0.02).mean()) if len(sound) else 0.0
+            log.info(
+                "recording ended: %.0f s of sound, loudest %.2f, %.0f%% above quiet, %d sentences, %d words, model %s, "
+                "%.1f s to finish after stop, mode %s",
+                seconds, loud, active * 100, len(self._spoken), len(" ".join(self._spoken).split()),
+                self._transcriber.model, wait, "live" if self.live else "at the end" if self.typing else "send only",
+            )
+            if self.keep_sound_at is not None and len(sound):
+                with wave.open(str(self.keep_sound_at), "wb") as file:
+                    file.setnchannels(1)
+                    file.setsampwidth(2)
+                    file.setframerate(SAMPLE_RATE)
+                    file.writeframes((np.clip(sound, -1, 1) * 32767).astype(np.int16).tobytes())
+        except Exception:
+            log.exception("could not write the report of the recording")
+
+    def _lead(self) -> str:
+        return "" if self._first_sentence else " "
+
+    def _preview(self, guess: str | None) -> None:
+        if not guess:
+            self._last_guess = []
+            return
+        # Only type the words that came out the same in two guesses in a row. A word
+        # that is still changing stays off the screen, so there is little to correct.
+        guessed = guess.rstrip(TRAILING_PUNCTUATION).split()
+        words = []
+        for before, now in zip(self._last_guess, guessed):
+            if before != now:
+                break
+            words.append(now)
+        self._last_guess = guessed
+        if not words:
+            return
+        target = self._lead() + " ".join(words)
+        if self._typed.startswith(target):
+            return  # never delete words only because the guess got shorter
+        self._put(target)
+
+    def _finish_sentences(self, sentences: list[str]) -> None:
+        for sentence in sentences:
+            self._put(self._lead() + sentence)
+            self._typed = ""
+            self._last_guess = []
+            self._first_sentence = False
+            self._spoken.append(sentence)
+            self._on_sentence(sentence)
+
+    def _deliver(self, text: str) -> None:
+        """The recording is over: put the whole text on the clipboard, once.
+
+        The clipboard is left alone while the user is still speaking. With live typing
+        off, the text is then pasted in one go, so it appears at once and not key by key.
+        """
+        if not text:
+            return
+        copied = True
+        try:
+            copy_text(text)
+        except OSError:
+            copied = False
+            log.exception("could not copy the text to the clipboard")
+        if not self.typing or self.live:
+            return
+        if not copied:
+            self._typer.type(text)  # slower, but the text still arrives
+            return
+        time.sleep(0.05)  # give Windows a moment to publish the new clipboard
+        with self._typer.pressed(keyboard.Key.ctrl):
+            # The letter "v" becomes Unicode text on layouts without a Latin V.
+            self._typer.tap(keyboard.KeyCode.from_vk(0x56))  # Windows V key
+
+    def _put(self, target: str) -> None:
+        """Change the text on screen for the current sentence into `target`."""
+        same = 0
+        for old, new in zip(self._typed, target):
+            if old != new:
+                break
+            same += 1
+        if self.typing and self.live:
+            for _ in range(len(self._typed) - same):
+                self._typer.tap(keyboard.Key.backspace)
+            self._typer.type(target[same:])
+        self._typed = target
+        self._on_words(" ".join(self._spoken + [target.strip()]))

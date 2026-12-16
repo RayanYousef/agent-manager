@@ -1,0 +1,628 @@
+"""Says text out loud with a voice model that runs on this computer.
+
+Four engines are available:
+- Kokoro: light, runs on the processor, always ready.
+- Windows: the voices built into Windows. The lightest and fastest, but the most robotic.
+- OmniVoice: bigger and more natural, runs on the graphics card in a helper
+  process that is started only while one of its voices is selected.
+- Groq: runs on Groq's servers; nothing is loaded here.
+
+Text is split into sentences. Each sentence is turned into sound and played while
+the next one is being prepared, so speech starts quickly even for a long text.
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import io
+import json
+import logging
+import os
+import queue
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+import sherpa_onnx
+import sounddevice as sd
+
+import groq
+from events import EventHub
+
+log = logging.getLogger("speaker")
+
+ROOT = Path(__file__).resolve().parent
+KOKORO_DIR = ROOT / "models" / "text-to-speech" / "kokoro-multi-lang-v1_0"
+OMNIVOICE_DIR = ROOT / "engines" / "omnivoice"
+OMNIVOICE_PYTHON = OMNIVOICE_DIR / ".venv" / "Scripts" / "python.exe"
+
+KOKORO = "Kokoro: "
+OMNIVOICE = "OmniVoice: "
+WINDOWS = "Windows: "
+
+# The English voices inside Kokoro 1.0 and their numbers in the model.
+KOKORO_VOICES = {
+    "Heart (American, female)": 3, "Bella (American, female)": 2, "Nicole (American, female)": 6,
+    "Aoede (American, female)": 1, "Kore (American, female)": 5, "Sarah (American, female)": 9,
+    "Alloy (American, female)": 0, "Jessica (American, female)": 4, "Nova (American, female)": 7,
+    "River (American, female)": 8, "Sky (American, female)": 10,
+    "Michael (American, male)": 16, "Fenrir (American, male)": 14, "Puck (American, male)": 18,
+    "Adam (American, male)": 11, "Echo (American, male)": 12, "Eric (American, male)": 13,
+    "Liam (American, male)": 15, "Onyx (American, male)": 17, "Santa (American, male)": 19,
+    "Emma (British, female)": 21, "Isabella (British, female)": 22, "Alice (British, female)": 20,
+    "Lily (British, female)": 23,
+    "George (British, male)": 26, "Fable (British, male)": 25, "Daniel (British, male)": 24,
+    "Lewis (British, male)": 27,
+}
+# OmniVoice builds a voice from a description: (file name for its reference clip, description).
+OMNIVOICE_VOICES = {
+    "Female, American": ("female-american", "female, american accent"),
+    "Female, British, low": ("female-british-low", "female, low pitch, british accent"),
+    "Female, American, young": ("female-american-young", "female, young adult, american accent"),
+    "Male, American": ("male-american", "male, american accent"),
+    "Male, British, low": ("male-british-low", "male, low pitch, british accent"),
+    "Male, American, low": ("male-american-low", "male, low pitch, american accent"),
+}
+DEFAULT_VOICE = KOKORO + "Bella (American, female)"
+
+OUTPUT_TRIES = 6  # about 3 seconds for a new speaker to take over
+CHUNK = 2400  # samples written at a time; small, so stopping feels instant
+SENTENCE_END = re.compile(r"(?<=[.!?:;])\s+|\n+")
+OMNIVOICE_START_SECONDS = 180
+OMNIVOICE_SENTENCE_SECONDS = 120
+
+
+def kokoro_available() -> bool:
+    return (KOKORO_DIR / "model.onnx").is_file()
+
+
+def omnivoice_available() -> bool:
+    return OMNIVOICE_PYTHON.is_file() and (OMNIVOICE_DIR / "worker.py").is_file()
+
+
+def voice_names() -> list[str]:
+    """Every voice that can be used on this computer, Kokoro first."""
+    names = [KOKORO + name for name in KOKORO_VOICES] if kokoro_available() else []
+    names += [WINDOWS + name for name in windows_voices()]
+    if omnivoice_available():
+        names += [OMNIVOICE + name for name in OMNIVOICE_VOICES]
+    names += [f"{source}: {name}" for source, (_, voices) in groq.VOICE_MODELS.items() for name in voices]
+    return names
+
+
+@functools.cache
+def windows_voices() -> dict[str, str]:
+    """The voices built into this Windows, as {name shown: Windows' own name}. English ones first."""
+    try:
+        from winrt.windows.media.speechsynthesis import SpeechSynthesizer
+
+        found = sorted(SpeechSynthesizer.all_voices, key=lambda voice: (not voice.language.startswith("en"), voice.display_name))
+        return {f"{voice.display_name.replace('Microsoft ', '')} ({voice.language})": voice.display_name for voice in found}
+    except Exception:
+        log.exception("could not list the Windows voices")
+        return {}
+
+
+async def _windows_wav(text: str, voice_name: str, speed: float) -> bytes:
+    from winrt.windows.media.speechsynthesis import SpeechSynthesizer
+    from winrt.windows.storage.streams import DataReader
+
+    synthesizer = SpeechSynthesizer()
+    for voice in SpeechSynthesizer.all_voices:
+        if voice.display_name == voice_name:
+            synthesizer.voice = voice
+            break
+    synthesizer.options.speaking_rate = max(0.5, min(6.0, speed))
+    stream = await synthesizer.synthesize_text_to_stream_async(text)
+    reader = DataReader(stream.get_input_stream_at(0))
+    await reader.load_async(stream.size)
+    data = bytearray(stream.size)
+    reader.read_bytes(data)
+    return bytes(data)
+
+
+def windows_speech(text: str, voice_name: str, speed: float) -> tuple[np.ndarray, int]:
+    """One sentence spoken by a Windows voice, as (samples, sample rate)."""
+    with wave.open(io.BytesIO(asyncio.run(_windows_wav(text, voice_name, speed)))) as wav:
+        frames = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
+        if wav.getnchannels() > 1:
+            frames = frames.reshape(-1, wav.getnchannels()).mean(axis=1)
+        return frames.astype(np.float32) / 32768, wav.getframerate()
+
+
+SOURCE_NOTES = {
+    "Windows": "The voices built into Windows. The fastest and lightest, but they sound the most like a machine.",
+    "Kokoro": "Light and fast. Runs on the processor and is always ready. Best for everyday use.",
+    "OmniVoice": "More natural, but heavy. Takes about half a minute to get ready and is slower.",
+    "Groq (English)": "Runs on Groq's servers, so it uses no memory here. Needs the internet and a Groq key. "
+                      "The text is sent to Groq. The speed setting does not change it.",
+    "Groq (Arabic)": "Saudi Arabic voices on Groq's servers. Uses no memory here. Needs the internet and a Groq key. "
+                     "The text is sent to Groq. Costs about twice as much as English. The speed setting does not change it.",
+}
+# Graphics card memory a source needs while it speaks, in GB. Sources not listed need none.
+SOURCE_GRAPHICS_GB = {"OmniVoice": 3.9}
+
+
+def graphics_card() -> tuple[str, float, float] | None:
+    """Name, total memory and free memory (GB) of the NVIDIA graphics card, or None without one."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+            # Without a console the app has no input to hand on, and the tool then hangs.
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW,
+        ).stdout.strip().splitlines()[0]
+        name, total, free = (part.strip() for part in out.split(","))
+        return name.replace("NVIDIA GeForce ", ""), float(total) / 1024, float(free) / 1024
+    except Exception:
+        return None
+
+
+def source_cost(source: str) -> tuple[str, str]:
+    """What a source costs on this PC, as (message, level). Level is "ok", "warning" or "problem"."""
+    need = SOURCE_GRAPHICS_GB.get(source)
+    if source in groq.VOICE_MODELS:
+        return "Cost on this PC: none. Nothing is loaded here; the local voice models are unloaded.", "ok"
+    if need is None:
+        return "Cost on this PC: low. It does not use the graphics card.", "ok"
+    card = graphics_card()
+    if card is None:
+        return f"Cost on this PC: it needs a graphics card with {need:.1f} GB of memory, and none was found. It will not work well.", "problem"
+    name, total, free = card
+    have = f"Your {name} has {total:.1f} GB, with {free:.1f} GB free right now."
+    if total < need:
+        return f"Too heavy for this PC: it needs {need:.1f} GB of graphics memory. {have} It will be very slow.", "problem"
+    if total < need * 1.5 or free < need:
+        tight = "Close other programs that use the graphics card first. " if free < need else ""
+        return (f"Heavy for this PC: it needs {need:.1f} GB of graphics memory. {have} {tight}"
+                "It takes nearly the whole card, so games and video tools will slow down while it is selected."), "warning"
+    return f"Cost on this PC: it uses {need:.1f} GB of graphics memory. {have}", "ok"
+
+
+def voice_sources() -> list[str]:
+    """The voice sources that are installed."""
+    installed = (("Kokoro", kokoro_available()), ("Windows", bool(windows_voices())), ("OmniVoice", omnivoice_available()),
+                 *((source, True) for source in groq.VOICE_MODELS))
+    return [source for source, ok in installed if ok]
+
+
+def voices_of(source: str) -> list[str]:
+    if source in groq.VOICE_MODELS:
+        return list(groq.VOICE_MODELS[source][1])
+    return list({"OmniVoice": OMNIVOICE_VOICES, "Windows": windows_voices()}.get(source, KOKORO_VOICES))
+
+
+def current_name(voice: str) -> str:
+    """A voice name saved before there were two Groq voice models still works."""
+    return "Groq (English): " + voice[len("Groq: "):] if voice.startswith("Groq: ") else voice
+
+
+def split_voice(full: str) -> tuple[str, str]:
+    """'Kokoro: Bella (American, female)' -> ('Kokoro', 'Bella (American, female)')."""
+    source, _, name = full.partition(": ")
+    return source, name
+
+
+def join_voice(source: str, name: str) -> str:
+    return f"{source}: {name}"
+
+
+def split_sentences(text: str) -> list[str]:
+    return [part.strip() for part in SENTENCE_END.split(text) if part.strip()]
+
+
+class OmniVoiceWorker:
+    """Owns the helper process. All calls come from the speaker's one making thread."""
+
+    def __init__(self) -> None:
+        self._process: subprocess.Popen | None = None
+        self._answers: queue.Queue = queue.Queue()
+        self._next_id = 0
+        self._folder = Path(tempfile.mkdtemp(prefix="voice-hub-omnivoice-"))
+
+    @property
+    def running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def _start(self) -> None:
+        log.info("starting the OmniVoice helper (this takes a while the first time)")
+        log_file = open(Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "voice-hub" / "omnivoice.log", "a", encoding="utf-8")
+        self._answers = queue.Queue()
+        self._process = subprocess.Popen(
+            [str(OMNIVOICE_PYTHON), str(OMNIVOICE_DIR / "worker.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log_file,
+            text=True, encoding="utf-8", bufsize=1, cwd=str(OMNIVOICE_DIR),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        threading.Thread(target=self._read, args=(self._process, self._answers), daemon=True).start()
+        if not self._wait(OMNIVOICE_START_SECONDS).get("ready"):
+            raise RuntimeError("the OmniVoice helper did not start")
+        log.info("OmniVoice helper ready")
+
+    @staticmethod
+    def _read(process: subprocess.Popen, answers: queue.Queue) -> None:
+        for line in process.stdout:
+            if line.startswith("@@"):
+                answers.put(json.loads(line[2:]))
+        answers.put({"closed": True})
+
+    def _wait(self, seconds: float) -> dict:
+        try:
+            return self._answers.get(timeout=seconds)
+        except queue.Empty:
+            self.close()
+            raise TimeoutError("the OmniVoice helper took too long") from None
+
+    def make(self, text: str, voice: str, instruct: str, speed: float) -> tuple[np.ndarray, int]:
+        if not self.running:
+            self._start()
+        self._next_id += 1
+        out = self._folder / f"{self._next_id}.npy"
+        request = {"id": self._next_id, "text": text, "voice": voice, "instruct": instruct, "speed": speed, "out": str(out)}
+        self._process.stdin.write(json.dumps(request) + "\n")
+        self._process.stdin.flush()
+        answer = self._wait(OMNIVOICE_SENTENCE_SECONDS)
+        if answer.get("id") != self._next_id or "error" in answer:
+            raise RuntimeError(f"OmniVoice could not make the sentence: {answer}")
+        samples = np.load(out)
+        out.unlink(missing_ok=True)
+        return samples, int(answer["rate"])
+
+    def close(self) -> None:
+        """Stops the helper, which frees the graphics card's memory."""
+        process, self._process = self._process, None
+        if process is not None and process.poll() is None:
+            log.info("stopping the OmniVoice helper")
+            process.kill()
+
+
+@dataclass(eq=False)
+class _Speech:
+    sentences: list[str]
+    voice: str
+    speed: float
+    speech_id: str = ""
+    audio: queue.Queue[tuple[np.ndarray, int] | None] = field(default_factory=queue.Queue)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    synthesis_failed: bool = False
+
+
+CEILING = 0.95  # the strongest the voice may get; above 1.0 the speaker would crackle
+LEVEL_BLOCK = 0.005  # seconds; how finely the strength of the voice is followed
+
+
+def strength(samples: np.ndarray, rate: int) -> np.ndarray:
+    """How strong the sound is around each sample: a smooth line over its peaks."""
+    if len(samples) == 0:
+        return np.zeros(0, dtype=np.float32)
+    block = max(1, int(rate * LEVEL_BLOCK))
+    count = -(-len(samples) // block)
+    padded = np.zeros(count * block, dtype=np.float32)
+    padded[: len(samples)] = np.abs(samples)
+    peaks = padded.reshape(count, block).max(axis=1)
+    # Each block also looks at its two neighbours on both sides, so a rise is met in time.
+    wide = np.pad(peaks, 2, mode="edge")
+    peaks = np.max([wide[shift : shift + count] for shift in range(5)], axis=0)
+    centres = np.arange(count) * block + block / 2
+    return np.interp(np.arange(len(samples)), centres, peaks).astype(np.float32)
+
+
+def louder(samples: np.ndarray, level: np.ndarray, times: float) -> np.ndarray:
+    """Makes sound up to `times` as strong without ever passing the ceiling.
+
+    Quiet parts get the whole boost. Parts that are already strong get only as much as fits,
+    so the shape of the voice is kept and nothing crackles. `level` comes from `strength`.
+    """
+    if times == 1.0:
+        return samples
+    gain = np.minimum(times, CEILING / np.maximum(level, 1e-4))
+    return np.clip(samples * gain, -1.0, 1.0).astype(np.float32)
+
+
+class Speaker:
+    def __init__(self, hub: EventHub | None = None) -> None:
+        self.voice = DEFAULT_VOICE
+        self.speed = 1.0
+        self.loudness = 1.0  # 1.0 is the voice model's own level, which is quiet next to music
+        self.fallback = True  # with Groq: speak with Kokoro when Groq cannot be reached
+        # "speak": out loud. "show": no sound, the text goes to `on_text` (for meetings). "both".
+        self.output = "speak"
+        self.on_text = lambda text: None  # called with the whole text when it should be shown
+        self.speaking = False
+        self.on_talking = lambda talking: None  # called when sound starts and when it ends
+        self._hub = hub if hub is not None else EventHub()
+        self._kokoro: sherpa_onnx.OfflineTts | None = None
+        self._omnivoice = OmniVoiceWorker()
+        self._texts: queue.Queue[_Speech] = queue.Queue()
+        self._sounds: queue.Queue[_Speech] = queue.Queue()
+        self._pending: set[_Speech] = set()
+        self._lock = threading.Lock()
+        self._engine = threading.Lock()  # one sentence is made at a time, whoever asks
+        self._stream: sd.OutputStream | None = None  # the speaker that is open now
+        self._stream_rate = 0
+        self._output = threading.Lock()  # held for every touch of the output stream
+        threading.Thread(target=self._make, name="speaker-make", daemon=True).start()
+        threading.Thread(target=self._play, name="speaker-play", daemon=True).start()
+
+    @property
+    def busy(self) -> bool:
+        """Talking, or about to: a reply is being made or played."""
+        return bool(self._pending)
+
+    @property
+    def available(self) -> bool:
+        return bool(voice_names())
+
+    def say(
+        self, text: str, interrupt: bool = False, *,
+        voice: str | None = None, speed: float | None = None, speech_id: str | None = None,
+    ) -> int:
+        """Queues `text` for speaking. With `interrupt`, cuts off what is being said now.
+
+        Returns the number of sentences queued.
+        """
+        sentences = split_sentences(text)
+        output = self.output
+        if sentences and output in ("show", "both"):
+            try:
+                self.on_text(" ".join(sentences))
+            except Exception:
+                log.exception("could not show the text")
+        if output == "show":
+            # Nothing is played. Listeners still hear "started" and "finished", marked as shown.
+            with self._lock:
+                if interrupt:
+                    self._stop_locked()
+            if sentences:
+                fields = {"speech_id": speech_id if speech_id is not None else uuid4().hex,
+                          "voice": self.voice if voice is None else voice, "shown": True}
+                self._hub.publish("speaking.started", **fields)
+                self._hub.publish("speaking.finished", status="completed", **fields)
+            return len(sentences)
+        with self._lock:
+            if interrupt:
+                self._stop_locked()
+            if sentences:
+                speech = _Speech(
+                    sentences,
+                    self.voice if voice is None else voice,
+                    self.speed if speed is None else speed,
+                    speech_id if speech_id is not None else uuid4().hex,
+                )
+                self._pending.add(speech)
+                self._texts.put(speech)
+                self._sounds.put(speech)
+        return len(sentences)
+
+    def stop(self) -> None:
+        """Stops speaking at once and forgets everything that was still waiting."""
+        with self._lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
+        for speech in self._pending:
+            speech.cancelled.set()
+            speech.audio.put(None)  # wake playback if it is waiting for a sentence
+        self._pending.clear()
+        for waiting in (self._texts, self._sounds):
+            while True:
+                try:
+                    waiting.get_nowait()
+                except queue.Empty:
+                    break
+
+    def _tell(self, talking: bool) -> None:
+        try:
+            self.on_talking(talking)
+        except Exception:
+            log.exception("the listener for talking failed")
+
+    def swap_output(self, reload) -> None:
+        """The speakers changed: close the old one, run `reload`, and go on with the new default.
+
+        Speech that is playing continues on the new speaker from where it was.
+        """
+        if not self._output.acquire(timeout=3):
+            # The old speaker is stuck in a write. Reloading under it could crash, so leave it.
+            log.warning("the old speaker did not let go: the sound devices were not reloaded")
+            return
+        try:
+            self._close_output()
+            reload()
+        finally:
+            self._output.release()
+
+    def _close_output(self, wait: bool = False) -> None:
+        """Call with `_output` held."""
+        stream, self._stream = self._stream, None
+        if stream is None:
+            return
+        try:
+            if wait:
+                stream.stop()  # lets the device play the samples it still holds
+            else:
+                stream.abort()
+            stream.close()
+        except Exception:
+            log.exception("could not close speech output")
+
+    def _write(self, samples: np.ndarray, rate: int) -> None:
+        """Plays one small piece on the speaker that works now. Raises when none takes it."""
+        for attempt in range(OUTPUT_TRIES):
+            with self._output:
+                try:
+                    if self._stream is not None and rate != self._stream_rate:
+                        self._close_output(wait=True)
+                    if self._stream is None:
+                        stream = sd.OutputStream(samplerate=rate, channels=1, dtype="float32")
+                        stream.start()
+                        self._stream, self._stream_rate = stream, rate
+                    self._stream.write(samples)
+                    return
+                except Exception:
+                    # Most likely the speaker was pulled out. Windows tells the app, the app
+                    # reloads the devices, and the next try opens the new default speaker.
+                    self._close_output()
+                    if attempt == OUTPUT_TRIES - 1:
+                        raise
+            time.sleep(0.5)
+
+    def render(self, text: str, voice: str | None = None, speed: float | None = None) -> tuple[np.ndarray, int]:
+        """Turns a whole text into one sound without playing it. Returns (samples, sample rate)."""
+        voice = voice if voice in voice_names() else self.voice
+        speed = self.speed if speed is None else speed
+        parts: list[np.ndarray] = []
+        rate = 24000
+        for sentence in split_sentences(text):
+            with self._engine:
+                made = self._make_one(sentence, voice, speed)
+            if made is not None and len(made[0]):
+                parts.append(made[0])
+                rate = made[1]
+                parts.append(np.zeros(int(rate * 0.18), dtype=np.float32))  # a short breath between sentences
+        if not parts:
+            raise ValueError("there is no text to speak")
+        return np.concatenate(parts[:-1]), rate
+
+    def warm_up(self) -> None:
+        """Loads the selected voice's engine ahead of time, so the first reply is not slow."""
+        self._texts.put(_Speech([""], self.voice, 1.0))
+
+    def close(self) -> None:
+        self.stop()
+        self._omnivoice.close()
+
+    # ---- making thread ----
+
+    def _load_kokoro(self) -> sherpa_onnx.OfflineTts:
+        if self._kokoro is None:
+            config = sherpa_onnx.OfflineTtsConfig(
+                model=sherpa_onnx.OfflineTtsModelConfig(
+                    kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                        model=str(KOKORO_DIR / "model.onnx"),
+                        voices=str(KOKORO_DIR / "voices.bin"),
+                        tokens=str(KOKORO_DIR / "tokens.txt"),
+                        data_dir=str(KOKORO_DIR / "espeak-ng-data"),
+                        dict_dir=str(KOKORO_DIR / "dict"),
+                        lexicon=f"{KOKORO_DIR / 'lexicon-us-en.txt'},{KOKORO_DIR / 'lexicon-zh.txt'}",
+                    ),
+                    num_threads=4,
+                )
+            )
+            self._kokoro = sherpa_onnx.OfflineTts(config)
+            self._kokoro.generate("Ready.", sid=3, speed=1.0)  # the first run is slow; do it now
+            log.info("Kokoro voice model loaded")
+        return self._kokoro
+
+    def _unload_kokoro(self) -> None:
+        """Frees Kokoro's memory while another source speaks. It loads again when it is picked."""
+        if self._kokoro is not None:
+            self._kokoro = None
+            log.info("Kokoro voice model unloaded")
+
+    def _make_one(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
+        """Turns one sentence into sound. An empty sentence only loads the engine."""
+        if voice.startswith(OMNIVOICE) and voice[len(OMNIVOICE):] in OMNIVOICE_VOICES and omnivoice_available():
+            self._unload_kokoro()
+            name, instruct = OMNIVOICE_VOICES[voice[len(OMNIVOICE):]]
+            made = self._omnivoice.make(sentence or "Ready.", name, instruct, speed)
+            return made if sentence else None
+        # OmniVoice is not needed for the other sources, so free the graphics card.
+        self._omnivoice.close()
+        source, name = split_voice(voice)
+        if source in groq.VOICE_MODELS and name in groq.VOICE_MODELS[source][1]:
+            if not sentence:
+                return None
+            try:
+                made = groq.speak(sentence, source, name)
+                self._unload_kokoro()  # only once Groq works; while it fails, Kokoro stays ready for the fallback
+                return made
+            except groq.GroqError as error:
+                if not (self.fallback and kokoro_available()):
+                    raise
+                log.warning("Groq failed (%s): speaking with Kokoro instead", error)
+                voice = DEFAULT_VOICE
+        if voice.startswith(WINDOWS) and voice[len(WINDOWS):] in windows_voices():
+            self._unload_kokoro()
+            return windows_speech(sentence, windows_voices()[voice[len(WINDOWS):]], speed) if sentence else None
+        tts = self._load_kokoro()
+        if not sentence:
+            return None
+        voice_id = KOKORO_VOICES.get(voice[len(KOKORO):], KOKORO_VOICES["Bella (American, female)"])
+        audio = tts.generate(sentence, sid=voice_id, speed=speed)
+        return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
+
+    def _make(self) -> None:
+        while True:
+            speech = self._texts.get()
+            for sentence in speech.sentences:
+                try:
+                    with self._engine:
+                        if speech.cancelled.is_set():
+                            break
+                        made = self._make_one(sentence, speech.voice, speech.speed)
+                except Exception:
+                    log.exception("could not make speech")
+                    made = None
+                if sentence:
+                    if made is not None and len(made[0]):
+                        speech.audio.put(made)
+                    else:
+                        speech.synthesis_failed = True
+            speech.audio.put(None)
+
+    # ---- playing thread ----
+
+    def _play(self) -> None:
+        while True:
+            self._play_speech(self._sounds.get())
+
+    def _play_speech(self, speech: _Speech) -> None:
+        started = False
+        status = "completed"
+        fields = {"speech_id": speech.speech_id, "voice": speech.voice}
+        try:
+            while not speech.cancelled.is_set():
+                made = speech.audio.get()
+                if made is None:
+                    break
+                samples, rate = made
+                if not started:
+                    with self._lock:
+                        if speech.cancelled.is_set():
+                            break
+                        started = self.speaking = True
+                        self._hub.publish("speaking.started", **fields)
+                    self._tell(True)
+                level = strength(samples, rate)
+                for offset in range(0, len(samples), CHUNK):
+                    if speech.cancelled.is_set():
+                        break
+                    piece = slice(offset, offset + CHUNK)
+                    self._write(louder(samples[piece], level[piece], self.loudness), rate)
+            if speech.synthesis_failed:
+                status = "failed"
+        except Exception:
+            log.exception("could not play speech")
+            status = "failed"
+        finally:
+            with self._output:
+                self._close_output(wait=not speech.cancelled.is_set() and status == "completed")
+            with self._lock:
+                self._pending.discard(speech)
+                if started:
+                    self.speaking = False
+                    if speech.cancelled.is_set():
+                        status = "interrupted"
+                    self._hub.publish("speaking.finished", status=status, **fields)
+                if status == "failed":
+                    speech.cancelled.set()  # stop making any remaining sentences for this output
+            if started:
+                self._tell(False)

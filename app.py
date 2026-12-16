@@ -1,0 +1,1689 @@
+"""Voice Hub: a small window plus a tray icon for dictation on Mouse 5.
+
+Click Mouse 5 to start recording, speak, click Mouse 5 again to stop.
+The text is typed at the text cursor. Closing the window hides it in the system
+tray; the app keeps running. The look follows `design/design-spec.md`.
+"""
+from __future__ import annotations
+
+import ctypes
+import faulthandler
+import html
+import logging
+import os
+import secrets
+import sys
+import threading
+import winsound
+from datetime import datetime
+from pathlib import Path
+
+from pynput import keyboard, mouse
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QScrollArea,
+    QSlider,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+import audio_thread
+import mic_volume
+import speak_server
+from clipboard import copy_text
+from dictation import Dictation
+from events import EventHub, post
+from icons import ICON_PATH, draw_icon
+from duck import Duck
+from mic_bridge import MicBridge, reload_devices
+from caption import PLACES as CAPTION_PLACES, UNTIL_CLOSED, Caption
+from overlay import DROPPED, PLACES, Overlay
+from quiet import Quiet
+from settings import Settings
+from speaker import DEFAULT_VOICE, SOURCE_NOTES, Speaker, join_voice, source_cost, split_voice, voice_names, voice_sources, voices_of
+import groq
+import shortcuts
+from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber, speech_models
+from ui_widgets import (
+    WheelGuard,
+    HERO,
+    Badge,
+    Banner,
+    Card,
+    HeroCard,
+    StatusDot,
+    Sweep,
+    SwitchRow,
+    Waveform,
+    app_tile,
+    button,
+    divider,
+    glyph,
+    label,
+    style_sheet,
+    ui_font,
+    write_chevron,
+)
+
+APP_NAME = "Voice Hub"
+LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "voice-hub"
+
+WM_XBUTTONDOWN = 0x020B
+WM_XBUTTONUP = 0x020C
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+VK_ESCAPE = 0x1B
+WM_MBUTTONDOWN = 0x0207
+WM_MBUTTONUP = 0x0208
+LLKHF_INJECTED = 0x10  # a key sent by a program (such as our own Ctrl+V), not pressed by a person
+SHORTCUT_ROWS = (("dictate_button", "Dictation (typed at the cursor)"), ("request_button", "Request (sent to programs)"))
+MOUSE_5 = 2  # XBUTTON2, the "Forward" side button
+MOUSE_4 = 1  # XBUTTON1, the "Back" side button
+ERROR_ALREADY_EXISTS = 183
+
+SIGN_NOT_MOVED = -100000  # the saved place of the sign when it was never dragged
+NO_MICROPHONE = "No microphone is connected."
+OUTPUTS = {"Speak out loud": "speak", "Show on screen, no sound": "show", "Speak and show": "both"}
+SILENT = "Show on screen, no sound"
+CAPTION_TIMES = {"Long enough to read it": -1, "10 seconds": 10, "30 seconds": 30, "Until I close it": UNTIL_CLOSED}
+TABS = ("Home", "Shortcuts", "Models", "Dictation", "Sign", "Sound", "Voice", "Microphone", "Connections")
+OLD_TAB_NAMES = {"While dictating": "Dictation", "Speaking": "Voice"}  # names used before the tabs were regrouped
+TAB_ICONS = ("home", "keys", "sliders", "mic", "sign", "speaker", "voice", "bars", "plug")
+
+log = logging.getLogger("app")
+
+
+class _Courier(QObject):
+    """Carries work from background threads to the window's thread."""
+
+    deliver = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deliver.connect(self._run, Qt.QueuedConnection)
+
+    def _run(self, work) -> None:
+        try:
+            work()
+        except Exception:
+            log.exception("window update failed")
+
+
+class Window(QWidget):
+    """The frameless, rounded main window. Closing it only hides it."""
+
+    def __init__(self) -> None:
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Window)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle(APP_NAME)
+        self.setFixedSize(820, 700)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0, QColor("#13161E"))
+        gradient.setColorAt(1, QColor("#0E1016"))
+        p.setPen(QPen(QColor("#262C3A"), 1))
+        p.setBrush(gradient)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+        p.setPen(QPen(QColor("#1E2330"), 1))
+        p.drawLine(QPointF(1, 40.5), QPointF(self.width() - 1, 40.5))  # under the title bar
+
+    def closeEvent(self, event) -> None:
+        event.ignore()
+        self.hide()
+
+    def mousePressEvent(self, event) -> None:
+        # Dragging the title bar moves the window.
+        if event.button() == Qt.LeftButton and event.position().y() <= 40:
+            self.windowHandle().startSystemMove()
+
+
+class App:
+    def __init__(self, qt: QApplication, start_hidden: bool = False, open_tab: str = "") -> None:
+        self._qt = qt
+        self._courier = _Courier()
+        self._dictation: Dictation | None = None
+        self._processing = False
+        self._problem = ""  # an error message shown on the home page until the next recording
+        self._no_microphone = False
+        self._escape_held = False  # an Escape that stopped the voice is still down
+        self._capture: str | None = None  # the shortcut being recorded now: "dictate_button" or "request_button"
+        self._swallow_keys: set[int] = set()  # keys taken by a shortcut; their repeats and key-up are hidden too
+        self._swallow_mouse: set[int] = set()  # the same for mouse buttons
+        self._settings = Settings(LOG_DIR / "settings.json")
+        self._quiet = Quiet(LOG_DIR / "sound-state.json")
+        self._quiet.recover()  # brings sound back if an earlier run was killed while muted
+        self._mic_seen: int | None = None  # the microphone volume at the last check
+        self._mic_before: int | None = None  # the volume before dictation raised it
+        self._mic_changes: list[str] = []
+        self._bridge = MicBridge()
+        self._bridge.start()
+        self._hub = EventHub()
+        self._speaker = Speaker(self._hub)
+        self._duck = Duck(LOG_DIR / "volume-state.json")
+        self._duck.recover()  # puts volumes back if an earlier run was killed while they were down
+        self._duck_timer = QTimer()
+        self._duck_timer.setSingleShot(True)
+        self._duck_timer.timeout.connect(self._raise_others)
+        self._speaker.on_talking = lambda talking: self._post(lambda: self._on_talking(talking))
+        saved_voice = self._settings.get("voice")
+        if saved_voice.startswith("Groq: "):  # the name before there were two Groq voice models
+            saved_voice = "Groq (English): " + saved_voice[len("Groq: "):]
+            self._settings.set("voice", saved_voice)
+        if self._settings.get("speech_model") in OLD_SPEECH_NAMES:
+            self._settings.set("speech_model", OLD_SPEECH_NAMES[self._settings.get("speech_model")])
+        self._speaker.voice = saved_voice if saved_voice in voice_names() else DEFAULT_VOICE
+        self._speaker.speed = self._settings.get("voice_speed") / 100
+        self._speaker.loudness = self._settings.get("voice_loudness") / 100
+        self._speaker.fallback = bool(self._settings.get("groq_fallback"))
+        for key, default in (("dictate_button", shortcuts.DEFAULT_DICTATE), ("request_button", shortcuts.DEFAULT_REQUEST)):
+            if not shortcuts.valid(self._settings.get(key)):
+                self._settings.set(key, default)
+        self._speaker.output = OUTPUTS.get(self._settings.get("voice_output"), "speak")
+        self._caption_open = False  # read by the keyboard hook, so Escape can close the text box
+        self._caption = Caption()
+        self._caption.place = self._settings.get("caption_place")
+        self._caption.seconds = self._settings.get("caption_seconds")
+        self._caption.on_closed = lambda: setattr(self, "_caption_open", False)
+        self._speaker.on_text = lambda text: self._post(lambda: self._show_caption(text))
+        self._speak_error = ""
+        if not self._settings.get("speak_key"):
+            self._settings.set("speak_key", secrets.token_urlsafe(24))
+        if self._speaker.available:
+            self._speaker.warm_up()
+            try:
+                speak_server.start(self._speaker, self._settings.get("speak_port"), self._settings.get("speak_key"), self._hub,
+                                   self._shortcuts_in_words)
+            except OSError as error:
+                log.exception("could not open the speak address")
+                self._speak_error = str(error)
+
+        chevron = LOG_DIR / "ui-cache" / "chevron.png"
+        write_chevron(chevron)
+        qt.setStyleSheet(style_sheet(chevron))
+        qt.setFont(ui_font())
+        if ICON_PATH.is_file():
+            qt.setWindowIcon(QIcon(str(ICON_PATH)))
+
+        self._window = Window()
+        self._build_window()
+        if open_tab:
+            open_tab = OLD_TAB_NAMES.get(open_tab, open_tab)
+            if open_tab in TABS:
+                self._open_tab(TABS.index(open_tab))
+            else:
+                log.warning("there is no tab called %s", open_tab)
+        self._overlay = Overlay(self._level)
+        if self._settings.get("sign_x") != SIGN_NOT_MOVED:
+            self._overlay.place = (self._settings.get("sign_x"), self._settings.get("sign_y"))
+        place = self._settings.get("sign_place")
+        self._overlay.corner = place if place in PLACES and (place != DROPPED or self._overlay.place) else PLACES[0]
+        self._overlay.on_moved = self._on_sign_dropped
+
+        self._tray = QSystemTrayIcon(self._tray_icon(False), qt)
+        self._tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        menu.addAction("Open", self._show)
+        self._tray_toggle = QAction("Start dictation", menu)
+        self._tray_toggle.triggered.connect(lambda: self._toggle())
+        menu.addAction(self._tray_toggle)
+        menu.addAction("Stop the voice", self._stop_voice)
+        self._tray_silent = QAction("Silent: show replies as text", menu)
+        self._tray_silent.setCheckable(True)
+        self._tray_silent.setChecked(self._settings.get("voice_output") == SILENT)
+        self._tray_silent.toggled.connect(lambda on: self._set_output(SILENT if on else "Speak out loud"))
+        menu.addAction(self._tray_silent)
+        menu.addSeparator()
+        menu.addAction("Quit", self._quit)
+        self._tray_menu = menu  # the tray does not keep it alive by itself
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(lambda reason: self._show() if reason != QSystemTrayIcon.Context else None)
+        self._tray.show()
+
+        if not start_hidden:  # started with Windows: stay in the tray until the user opens the window
+            self._show()
+
+        self._mouse = mouse.Listener(win32_event_filter=self._on_mouse_message)
+        self._mouse.start()
+        self._keys = keyboard.Listener(win32_event_filter=self._on_key_message)
+        self._keys.start()
+
+        threading.Thread(target=self._load_model, daemon=True).start()
+        QTimer.singleShot(500, self._start_mic_watch)
+        self._devices_mark = ""
+        # Windows tells us when a device comes or goes. One plug gives several messages in a row,
+        # so wait for them to settle. The same timer tries again when a change had to wait.
+        self._devices_timer = QTimer()
+        self._devices_timer.setSingleShot(True)
+        self._devices_timer.timeout.connect(self._on_devices_settled)
+        try:
+            audio_thread.call(lambda: mic_volume.listen_devices(lambda: self._post(lambda: self._devices_timer.start(400))))
+        except Exception:
+            log.exception("could not watch for sound devices being plugged in or pulled out")
+        self._devices_timer.start(400)  # the first look
+
+    def _post(self, work) -> None:
+        """Run `work` on the window's thread. Safe to call from any thread."""
+        self._courier.deliver.emit(work)
+
+    def _level(self) -> float:
+        """Loudness of the microphone for the meters, 0 to 1."""
+        if self._dictation is None or not self._dictation.recording:
+            return 0.0
+        return min(1.0, (self._dictation.level * 7) ** 0.7)
+
+    # ---- window ----
+
+    def _build_window(self) -> None:
+        root = QVBoxLayout(self._window)
+        root.setContentsMargins(1, 1, 1, 1)
+        root.setSpacing(0)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(15, 0, 6, 0)
+        bar.setSpacing(8)
+        tile = QLabel()
+        tile.setPixmap(app_tile())
+        tile.setAttribute(Qt.WA_TransparentForMouseEvents)
+        name = label(APP_NAME, "title")
+        name.setAttribute(Qt.WA_TransparentForMouseEvents)
+        bar.addWidget(tile)
+        bar.addWidget(name)
+        bar.addStretch(1)
+        for text, kind, tip in (("–", "chrome", "Hide in the tray"), ("✕", "chromeClose", "Hide in the tray")):
+            control = button(text, kind)
+            control.setToolTip(tip)
+            control.setCursor(Qt.ArrowCursor)
+            control.clicked.connect(self._window.hide)
+            bar.addWidget(control)
+        holder = QWidget()
+        holder.setFixedHeight(40)
+        holder.setLayout(bar)
+        holder.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+        root.addWidget(holder)
+
+        nav = QFrame()
+        nav.setStyleSheet("QFrame#navTrack { background: #161A23; border: 1px solid #252B38; border-radius: 12px; }")
+        nav.setObjectName("navTrack")
+        nav.setFixedWidth(168)
+        column = QVBoxLayout(nav)
+        column.setContentsMargins(6, 6, 6, 6)
+        column.setSpacing(2)
+        self._nav = QButtonGroup(nav)
+        self._pages = QStackedWidget()
+        for index, (name_, icon) in enumerate(zip(TABS, TAB_ICONS)):
+            tab = button("  " + name_, "nav")
+            tab.setCheckable(True)
+            both = QIcon()
+            both.addPixmap(glyph(icon, "#8F9BB0", 14).pixmap(QSize(14, 14)), QIcon.Normal, QIcon.Off)
+            both.addPixmap(glyph(icon, "#60A5FA", 14).pixmap(QSize(14, 14)), QIcon.Normal, QIcon.On)
+            tab.setIcon(both)
+            tab.setIconSize(QSize(14, 14))
+            self._nav.addButton(tab, index)
+            column.addWidget(tab)
+            if index == 0:  # Home is the daily page; the rest are settings
+                column.addSpacing(6)
+                column.addWidget(divider())
+                column.addSpacing(6)
+        column.addStretch(1)
+        self._nav.idClicked.connect(self._pages.setCurrentIndex)
+
+        for build in (self._page_home, self._page_shortcuts, self._page_models, self._page_dictation, self._page_sign, self._page_sound,
+                      self._page_voice, self._page_microphone, self._page_connections):
+            self._pages.addWidget(build())
+        middle = QHBoxLayout()
+        middle.setContentsMargins(15, 12, 0, 0)
+        middle.setSpacing(0)
+        middle.addWidget(nav)
+        middle.addWidget(self._pages, 1)
+        root.addLayout(middle, 1)
+        self._nav.button(0).setChecked(True)
+
+        # The wheel changes a slider or a list only after a click on it (see WheelGuard).
+        self._wheel_guard = WheelGuard(self._window)
+        for kind in (QSlider, QComboBox):
+            for control in self._window.findChildren(kind):
+                control.setFocusPolicy(Qt.StrongFocus)
+                control.installEventFilter(self._wheel_guard)
+
+        footer = label("Closing this window keeps the app running in the tray.", "footer")
+        footer.setAlignment(Qt.AlignCenter)
+        footer.setContentsMargins(16, 8, 16, 10)
+        root.addWidget(footer)
+
+    def _open_tab(self, index: int) -> None:
+        self._nav.button(index).setChecked(True)
+        self._pages.setCurrentIndex(index)
+
+    @staticmethod
+    def _page(intro: str = "", scroll: bool = False) -> tuple[QWidget, QVBoxLayout]:
+        """An empty page with the standard margins. Returns the page and the layout to fill."""
+        inner = QWidget()
+        column = QVBoxLayout(inner)
+        column.setContentsMargins(15, 0, 15, 0)
+        column.setSpacing(12)
+        if intro:
+            column.addWidget(label(intro, "intro", wrap=True))
+        if not scroll:
+            return inner, column
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # Named, so the rule does not also wipe the fill of the buttons inside.
+        area.viewport().setObjectName("pageView")
+        area.viewport().setStyleSheet("QWidget#pageView { background: transparent; }")
+        inner.setStyleSheet("QWidget#pageInner { background: transparent; }")
+        inner.setObjectName("pageInner")
+        area.setWidget(inner)
+        return area, column
+
+    def _page_home(self) -> QWidget:
+        page, column = self._page()
+
+        self._hero = HeroCard()
+        hero = QVBoxLayout(self._hero)
+        hero.setContentsMargins(20, 20, 20, 20)
+        hero.setSpacing(0)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self._dot = StatusDot()
+        self._status = QLabel("Loading model...")
+        self._status_badge = Badge("Mouse 5")
+        top.addWidget(self._dot)
+        top.addWidget(self._status)
+        top.addStretch(1)
+        top.addWidget(self._status_badge)
+        hero.addLayout(top)
+        hero.addSpacing(6)
+        self._hint = QLabel("Please wait a moment.")
+        self._hint.setWordWrap(True)
+        hero.addWidget(self._hint)
+        self._wave = Waveform(self._level)
+        self._wave_gap = QWidget()
+        self._wave_gap.setFixedHeight(12)
+        self._sweep = Sweep()
+        hero.addWidget(self._wave_gap)
+        hero.addWidget(self._wave)
+        hero.addWidget(self._sweep)
+        hero.addSpacing(16)
+        self._button = button("Start dictation", "primary", "mic")
+        self._button.setProperty("cta", True)
+        self._button.setMinimumHeight(44)
+        self._button.setEnabled(False)
+        self._button.clicked.connect(lambda: self._open_sound_settings() if self._no_microphone else self._toggle())
+        hero.addWidget(self._button)
+        column.addWidget(self._hero)
+
+        history = Card()
+        history.body.addWidget(label("What you said", "strong"))
+        history.body.addSpacing(10)
+        self._history = QTextEdit()
+        self._history.setReadOnly(True)
+        self._history.setPlaceholderText("Your dictated sentences will appear here.")
+        history.body.addWidget(self._history, 1)
+        column.addWidget(history, 1)
+
+        self._paint_home("loading")
+        return page
+
+    def _cards(self, column: QVBoxLayout):
+        """Two helpers for a settings page: `card(title)` adds a card, `switch(...)` adds an on/off row to it."""
+        column.setSpacing(8)
+
+        def card(title: str) -> Card:
+            made = Card(title, radius=12, margins=(16, 12, 16, 8))
+            column.addWidget(made)
+            return made
+
+        def switch(into: Card, key: str, title: str, note: str = "", enabled: bool = True, first: bool = False) -> SwitchRow:
+            if not first:
+                into.body.addWidget(divider())
+            row = SwitchRow(title, note, bool(self._settings.get(key)), enabled, below=bool(note))
+            row.toggled.connect(lambda on: self._settings.set(key, on))
+            into.body.addWidget(row)
+            return row
+
+        return card, switch
+
+    def _page_shortcuts(self) -> QWidget:
+        page, column = self._page("The buttons that start and stop recording. Press Record, then the mouse button, "
+                                  "key or key combination you want.", scroll=True)
+        card, switch = self._cards(column)
+        talk = card("Talk buttons")
+        self._shortcut_values: dict[str, QLabel] = {}
+        self._shortcut_buttons: dict[str, QPushButton] = {}
+        for index, (key, title) in enumerate(SHORTCUT_ROWS):
+            if index:
+                talk.body.addWidget(divider())
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            row.addWidget(label(title, "rowTitle"))
+            row.addStretch(1)
+            value = label(self._shortcut_name(key), "value")
+            row.addWidget(value)
+            record = button("Record", "secondary")
+            record.setFixedWidth(150)
+            record.setFocusPolicy(Qt.NoFocus)  # Space or Enter must reach the recording, not press the button again
+            record.clicked.connect(lambda _=False, key=key: self._record_shortcut(key))
+            row.addWidget(record)
+            talk.body.addLayout(row)
+            talk.body.addSpacing(4)
+            self._shortcut_values[key] = value
+            self._shortcut_buttons[key] = record
+        switch(talk, "assistant_shortcut", "The request shortcut is on",
+               "Off: that button or key works as usual in other programs")
+        self._shortcut_note = label("Allowed: any mouse button but left and right, any key, or a key with Ctrl, Alt, "
+                                    "Shift or Win. Escape cancels while recording.", "rowSub", wrap=True)
+        talk.body.addSpacing(6)
+        talk.body.addWidget(self._shortcut_note)
+        talk.body.addSpacing(6)
+        column.addStretch(1)
+        return page
+
+    def _shortcut_name(self, key: str) -> str:
+        return shortcuts.describe(self._settings.get(key))
+
+    def _shortcuts_in_words(self) -> dict:
+        """For GET /settings/shortcuts. Called from the speak server's thread; only reads settings."""
+        return {"dictate": self._shortcut_name("dictate_button"), "assistant": self._shortcut_name("request_button"),
+                "assistant_enabled": bool(self._settings.get("assistant_shortcut"))}
+
+    def _record_shortcut(self, key: str) -> None:
+        """Record button: the next mouse button or key becomes this shortcut. Pressing it again cancels."""
+        if self._capture == key:
+            self._captured(key, None)
+            return
+        self._capture = key
+        for other, record in self._shortcut_buttons.items():
+            record.setText("Press it now..." if other == key else "Record")
+        self._shortcut_note.setText("Press the mouse button, key or key combination now. Escape cancels.")
+
+        def give_up() -> None:
+            if self._capture == key:
+                self._captured(key, None)
+
+        QTimer.singleShot(15000, self._courier, give_up)
+
+    def _captured(self, key: str, picked: dict | None) -> None:
+        """A shortcut was recorded (or not: None). Saves it unless the other shortcut has it already."""
+        self._capture = None
+        for record in self._shortcut_buttons.values():
+            record.setText("Record")
+        other = next(name for name, _ in SHORTCUT_ROWS if name != key)
+        other_title = dict(SHORTCUT_ROWS)[other].split(" (")[0].lower()
+        if picked is None:
+            message = "Nothing changed."
+        elif not shortcuts.valid(picked):
+            message = "That cannot be a shortcut. Choose another key or button."
+        elif shortcuts.same(picked, self._settings.get(other)):
+            message = f"{shortcuts.describe(picked)} is already the {other_title} shortcut. Nothing changed."
+        else:
+            self._settings.set(key, picked)
+            log.info("shortcut %s is now %s", key, shortcuts.describe(picked))
+            message = f"Saved: {shortcuts.describe(picked)}."
+            if "key" in picked and not picked.get("mods") and (0x30 <= picked["key"] <= 0x5A or picked["key"] == 0x20):
+                message += " Note: that key no longer types anywhere while Voice Hub runs."
+        self._shortcut_values[key].setText(self._shortcut_name(key))
+        self._shortcut_note.setText(message)
+        self._refresh()
+
+    def _page_models(self) -> QWidget:
+        page, column = self._page("Which model does each job. Groq runs on Groq's servers and uses no memory "
+                                  "on this PC; the local model it replaces is unloaded.", scroll=True)
+        card, switch = self._cards(column)
+
+        model = card("Dictation (speech to text)")
+        row = QHBoxLayout()
+        row.addWidget(label("Model", "rowTitle"))
+        row.addStretch(1)
+        self._model_menu = QComboBox()
+        self._model_menu.setMinimumWidth(360)
+        models = speech_models()
+        self._model_menu.addItems(models)
+        wanted = self._settings.get("speech_model")
+        if models:
+            self._model_menu.setCurrentText(wanted if wanted in models else models[0])
+        self._model_menu.textActivated.connect(self._on_speech_model)
+        row.addWidget(self._model_menu)
+        model.body.addLayout(row)
+        model.body.addSpacing(6)
+
+        source, name = split_voice(self._speaker.voice)
+        voice_card = card("Voice")
+        row = QHBoxLayout()
+        row.addWidget(label("Source", "rowTitle"))
+        row.addStretch(1)
+        self._source_menu = QComboBox()
+        self._source_menu.setFixedWidth(280)
+        self._source_menu.addItems(voice_sources())
+        self._source_menu.setCurrentText(source)
+        self._source_menu.textActivated.connect(self._on_source)
+        row.addWidget(self._source_menu)
+        voice_card.body.addLayout(row)
+        voice_card.body.addSpacing(10)
+        self._source_note = label(SOURCE_NOTES.get(source, ""), "intro", wrap=True)
+        voice_card.body.addWidget(self._source_note)
+        voice_card.body.addSpacing(12)
+        self._source_cost = Banner()
+        voice_card.body.addWidget(self._source_cost)
+        self._show_source_cost(source)
+
+        online = card("Groq")
+        online.body.addWidget(label("Your recordings and the text to speak are sent to Groq while a Groq model "
+                                    "is selected. Get a key at console.groq.com.", "intro", wrap=True))
+        online.body.addSpacing(8)
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        key_box = QLineEdit()
+        key_box.setEchoMode(QLineEdit.Password)
+        key_box.setPlaceholderText("Paste your Groq key here")
+        save = button("Save", "primary")
+        save.setFixedWidth(76)
+        test = button("Test", "secondary")
+        test.setFixedWidth(76)
+        line.addWidget(key_box, 1)
+        line.addWidget(save)
+        line.addWidget(test)
+        online.body.addLayout(line)
+        key_state = label(" ", "saved")
+        online.body.addWidget(key_state)
+
+        def show_key_state(message: str = "") -> None:
+            key_state.setText(message or ("A key is saved in the Windows password store." if groq.has_key() else "No key saved yet."))
+
+        def save_key() -> None:
+            try:
+                groq.save_key(key_box.text())
+            except OSError as error:
+                show_key_state(str(error))
+                return
+            key_box.clear()
+            show_key_state("Saved in the Windows password store." if groq.has_key() else "The key was removed.")
+
+        def test_key() -> None:
+            show_key_state("Checking...")
+            threading.Thread(target=lambda: (lambda result: self._post(lambda: show_key_state(
+                f"Not working: {result}" if result else "The key works.")))(groq.check()), daemon=True).start()
+
+        save.clicked.connect(save_key)
+        key_box.returnPressed.connect(save_key)
+        test.clicked.connect(test_key)
+        show_key_state()
+        fallback = switch(online, "groq_fallback", "Use the local model when Groq fails",
+                          "No internet or a bad key: dictation and the voice keep working on this PC")
+        fallback.toggled.connect(lambda on: self._apply_fallback())
+        at_end = switch(online, "groq_at_end", "Send the whole recording at the end",
+                        "One request per recording uses less of your Groq allowance. Off: each sentence is sent when you pause")
+        at_end.toggled.connect(lambda on: self._apply_fallback())
+        online.body.addSpacing(4)
+        column.addStretch(1)
+        return page
+
+    def _apply_fallback(self) -> None:
+        on = bool(self._settings.get("groq_fallback"))
+        self._speaker.fallback = on
+        if self._dictation is not None:
+            self._dictation.set_groq(on, bool(self._settings.get("groq_at_end")))
+
+    def _page_dictation(self) -> QWidget:
+        page, column = self._page("How your speech becomes text.", scroll=True)
+        card, switch = self._cards(column)
+
+        starting = card("Starting")
+        before_row = QHBoxLayout()
+        before_row.setSpacing(12)
+        before_title = "Keep what I said just before"
+        before_row.addWidget(label(before_title, "rowTitle"))
+        before = QSlider(Qt.Horizontal)
+        before.setAccessibleName(before_title)
+        before.setRange(0, 8)  # steps of 250 ms: off to 2 seconds
+        before.setValue(round(self._settings.get("catch_before_ms") / 250))
+        before_row.addWidget(before, 1)
+        before_value = label("2000 ms", "value")
+        before_value.setMinimumWidth(before_value.sizeHint().width())
+        before_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        before_row.addWidget(before_value)
+        starting.body.addLayout(before_row)
+        starting.body.addWidget(label("Starting to talk a moment before the microphone opens no longer cuts the first word. "
+                                      "Needs the CABLE bridge; the sound stays in memory only.", "rowSub", wrap=True))
+        starting.body.addSpacing(6)
+
+        def show_before(step: int) -> None:
+            before_value.setText(f"{step * 250} ms" if step else "Off")
+            self._settings.set("catch_before_ms", step * 250)
+
+        before.valueChanged.connect(show_before)
+        show_before(before.value())
+        switch(starting, "start_sound", "Beep when recording starts", "A short high tone once the microphone is open")
+
+        typing = card("Typing")
+        switch(typing, "type_live", "Type while I speak", "Off: everything is typed once, when you stop", first=True)
+
+        safety = card("Stopping")
+        delay_row = QHBoxLayout()
+        delay_row.setSpacing(12)
+        delay_title = "Keep recording after I click Stop"
+        delay_row.addWidget(label(delay_title, "rowTitle"))
+        delay = QSlider(Qt.Horizontal)
+        delay.setAccessibleName(delay_title)
+        delay.setRange(0, 20)
+        delay.setValue(round(self._settings.get("stop_delay_ms") / 100))
+        delay_row.addWidget(delay, 1)
+        delay_value = label("2000 ms", "value")
+        delay_value.setMinimumWidth(delay_value.sizeHint().width())
+        delay_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        delay_row.addWidget(delay_value)
+        safety.body.addLayout(delay_row)
+
+        def show_delay(step: int) -> None:
+            delay_value.setText(f"{step * 100} ms" if step else "Off")
+
+        delay.valueChanged.connect(show_delay)
+        delay.valueChanged.connect(lambda step: self._settings.set("stop_delay_ms", step * 100))
+        show_delay(delay.value())
+
+
+        switch(safety, "escape_cancels", "Escape cancels the recording", "Nothing is typed, copied, or sent")
+        ignore = switch(safety, "ignore_short", "Ignore a recording stopped almost at once", "Prevents accidental clicks")
+        short_box = QWidget()
+        short_layout = QVBoxLayout(short_box)
+        short_layout.setContentsMargins(14, 0, 0, 8)
+        short_layout.setSpacing(2)
+        heads = QHBoxLayout()
+        heads.addWidget(label("Almost at once means:", "rowSub"))
+        heads.addStretch(1)
+        short_value = label("", "value")
+        heads.addWidget(short_value)
+        short_layout.addLayout(heads)
+        short = QSlider(Qt.Horizontal)
+        short.setRange(3, 30)
+        short.setValue(round(self._settings.get("short_seconds") * 10))
+        short_layout.addWidget(short)
+
+        def on_short(value: int) -> None:
+            self._settings.set("short_seconds", value / 10)
+            short_value.setText(f"under {value / 10:.1f} seconds")
+
+        short.valueChanged.connect(on_short)
+        on_short(short.value())
+        short_box.setEnabled(bool(self._settings.get("ignore_short")))
+        ignore.toggled.connect(short_box.setEnabled)
+        safety.body.addWidget(short_box)
+
+        problems = card("Finding problems")
+        switch(problems, "keep_last_sound", "Keep the sound of my last recording on this PC", "Only the newest one is kept", first=True)
+
+        column.addStretch(1)
+        return page
+
+    def _page_sign(self) -> QWidget:
+        page, column = self._page("The small sign on the screen that shows Voice Hub is recording or working.", scroll=True)
+        card, switch = self._cards(column)
+
+        show = card("What it shows")
+        switch(show, "show_indicator", "Show the sign", "Red while recording, amber while processing", first=True)
+        switch(show, "show_words", "Show the words it hears", "A line of text next to the sign, while you speak")
+
+        where = card("Where it sits")
+        row = QHBoxLayout()
+        row.addWidget(label("Place", "rowTitle"))
+        row.addStretch(1)
+        self._sign_place = QComboBox()
+        self._sign_place.setMinimumWidth(240)
+        self._sign_place.addItems(PLACES)
+        self._sign_place.setCurrentText(self._settings.get("sign_place"))
+        self._sign_place.textActivated.connect(self._on_sign_place)
+        row.addWidget(self._sign_place)
+        where.body.addLayout(row)
+        where.body.addSpacing(4)
+        where.body.addWidget(label("You can also drag the sign with the mouse. It stays where you drop it.", "rowSub"))
+        where.body.addSpacing(8)
+        switch(where, "sign_locked", "Lock the sign in place", "It cannot be dragged, and mouse clicks pass through it")
+
+        column.addStretch(1)
+        return page
+
+    def _page_sound(self) -> QWidget:
+        page, column = self._page("What happens to the other sound on your PC.", scroll=True)
+        card, switch = self._cards(column)
+
+        record = card("While I record")
+        switch(record, "pause_media", "Pause music and videos", "They continue when you stop", first=True)
+        switch(record, "mute_sound", "Mute all other sound", "Calls, games, and notifications")
+        switch(record, "hide_voice", "Silence CABLE Output",
+               "Choose CABLE Output in each call app. Physical mics stay live." if self._bridge.available
+               else "VB-CABLE unavailable. Physical mics stay live.", enabled=self._bridge.available)
+        switch(record, "warn_direct_mic", "Warn when apps bypass CABLE Output",
+               "When silencing the cable, check for other mic users at the start")
+
+        talk = card("While the voice talks")
+        lower = switch(talk, "lower_others", "Turn other programs down", "Music, videos and calls get quieter, then come back", first=True)
+        lower.toggled.connect(lambda on: None if on else self._duck.end())
+        others_row = QHBoxLayout()
+        others_row.setSpacing(12)
+        others_title = "How loud they stay"
+        others_row.addWidget(label(others_title, "rowTitle"))
+        others = QSlider(Qt.Horizontal)
+        others.setAccessibleName(others_title)
+        others.setRange(0, 20)  # steps of 5%
+        others.setValue(round(self._settings.get("others_volume") / 5))
+        others_value = label(f"{self._settings.get('others_volume')}%", "value")
+        others_value.setFixedWidth(44)
+
+        def on_others(step: int) -> None:
+            self._settings.set("others_volume", step * 5)
+            others_value.setText(f"{step * 5}%")
+            self._duck.adjust(step * 5)  # heard at once when the voice is talking
+
+        others.valueChanged.connect(on_others)
+        others_row.addWidget(others, 1)
+        others_row.addWidget(others_value)
+        talk.body.addLayout(others_row)
+        talk.body.addSpacing(8)
+
+        column.addStretch(1)
+        return page
+
+    def _page_voice(self) -> QWidget:
+        page, column = self._page("The voice the app uses to read text out loud, for you and for other programs.", scroll=True)
+        if not self._speaker.available:
+            missing = Card()
+            missing.body.addWidget(label("The voice model is not installed.", "quiet"))
+            column.addWidget(missing)
+            column.addStretch(1)
+            return page
+
+        source, name = split_voice(self._speaker.voice)
+        output = Card("Speak or show", margins=(18, 16, 18, 12))
+        output.body.addWidget(label("In a meeting, show the replies as text on the screen instead of playing them. "
+                                    "Also in the tray menu: Silent.", "intro", wrap=True))
+        output.body.addSpacing(10)
+
+        def menu_row(title: str, items, current: str, on_pick) -> QComboBox:
+            row = QHBoxLayout()
+            row.addWidget(label(title, "rowTitle"))
+            row.addStretch(1)
+            menu = QComboBox()
+            menu.setFixedWidth(280)
+            menu.addItems(list(items))
+            menu.setCurrentText(current)
+            menu.textActivated.connect(on_pick)
+            row.addWidget(menu)
+            output.body.addLayout(row)
+            output.body.addSpacing(8)
+            return menu
+
+        self._output_menu = menu_row("Replies", OUTPUTS, self._settings.get("voice_output"), self._set_output)
+
+        def on_place(place: str) -> None:
+            self._settings.set("caption_place", place)
+            self._caption.place = place
+
+        menu_row("Where the text appears", CAPTION_PLACES, self._settings.get("caption_place"), on_place)
+        seconds = self._settings.get("caption_seconds")
+        shown_time = next((name for name, value in CAPTION_TIMES.items() if value == seconds), "Long enough to read it")
+
+        def on_time(name: str) -> None:
+            self._settings.set("caption_seconds", CAPTION_TIMES[name])
+            self._caption.seconds = CAPTION_TIMES[name]
+
+        menu_row("How long it stays", CAPTION_TIMES, shown_time, on_time)
+        column.addWidget(output)
+
+        second = Card("Voice and speed", margins=(18, 16, 18, 16))
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        voice_label = label("Voice", "strong")
+        voice_label.setFixedWidth(56)
+        row.addWidget(voice_label)
+        self._voice_menu = QComboBox()
+        self._voice_menu.addItems(voices_of(source))
+        self._voice_menu.setCurrentText(name)
+        self._voice_menu.textActivated.connect(self._on_voice)
+        row.addWidget(self._voice_menu, 1)
+        test = button("Test", "primary", "play")
+        test.clicked.connect(self._test_voice)
+        stop = button("Stop", "secondary", "stop", "#E8ECF4")
+        stop.clicked.connect(self._stop_voice)
+        row.addWidget(test)
+        row.addWidget(stop)
+        second.body.addLayout(row)
+        second.body.addSpacing(14)
+        second.body.addWidget(divider())
+        second.body.addSpacing(14)
+        heads = QHBoxLayout()
+        heads.addWidget(label("Speed", "strong"))
+        heads.addStretch(1)
+        self._speed_label = label(f"{self._settings.get('voice_speed')}%", "value")
+        heads.addWidget(self._speed_label)
+        second.body.addLayout(heads)
+        speed = QSlider(Qt.Horizontal)
+        speed.setRange(14, 30)  # steps of 5%: 70 to 150
+        speed.setValue(round(self._settings.get("voice_speed") / 5))
+        speed.valueChanged.connect(self._on_speed)
+        second.body.addWidget(speed)
+        ticks = QHBoxLayout()
+        ticks.addWidget(label("70%", "tick"))
+        ticks.addStretch(3)
+        ticks.addWidget(label("100%", "tick"))
+        ticks.addStretch(5)
+        ticks.addWidget(label("150%", "tick"))
+        second.body.addLayout(ticks)
+        second.body.addSpacing(8)
+        loud_heads = QHBoxLayout()
+        loud_heads.addWidget(label("Loudness", "strong"))
+        loud_heads.addStretch(1)
+        loud_value = label(f"{self._settings.get('voice_loudness')}%", "value")
+        loud_heads.addWidget(loud_value)
+        second.body.addLayout(loud_heads)
+        loud = QSlider(Qt.Horizontal)
+        loud.setAccessibleName("Loudness of the voice")
+        loud.setRange(4, 40)  # steps of 25%: 100 to 1000
+        loud.setValue(round(self._settings.get("voice_loudness") / 25))
+
+        def on_loud(step: int) -> None:
+            self._settings.set("voice_loudness", step * 25)
+            self._speaker.loudness = step * 25 / 100  # heard at once, also in the middle of a sentence
+            loud_value.setText(f"{step * 25}%")
+
+        loud.valueChanged.connect(on_loud)
+        second.body.addWidget(loud)
+        column.addWidget(second)
+
+        third = Card("Stopping", margins=(18, 12, 18, 10))
+        escape = SwitchRow("Escape stops the voice", "Press Escape while it talks. Other apps do not see that Escape", bool(self._settings.get("escape_stops_voice")), below=True)
+        escape.toggled.connect(lambda on: self._settings.set("escape_stops_voice", on))
+        third.body.addWidget(escape)
+        column.addWidget(third)
+        column.addStretch(1)
+        return page
+
+    def _page_connections(self) -> QWidget:
+        page, column = self._page("Other programs on this PC can listen for speech and send text to be spoken.")
+        if self._speak_error:
+            problem = Banner()
+            problem.set(f"The connection is not working: {self._speak_error}", "problem")
+            column.addWidget(problem)
+
+        first = Card("Requests", margins=(18, 16, 18, 16))
+        first.body.addWidget(label("Send requests to", "strong"))
+        first.body.addSpacing(2)
+        first.body.addWidget(label("Leave empty if programs listen on their own.", "quiet"))
+        first.body.addSpacing(8)
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        send_to = QLineEdit(self._settings.get("send_to"))
+        send_to.setPlaceholderText("http://127.0.0.1:3080/api/...")
+        save = button("Save", "primary")
+        save.setFixedWidth(76)
+        line.addWidget(send_to, 1)
+        line.addWidget(save)
+        first.body.addLayout(line)
+        saved = label(" ", "saved")
+        first.body.addWidget(saved)
+
+        def save_address() -> None:
+            self._settings.set("send_to", send_to.text().strip())
+            saved.setText("Saved.")
+            QTimer.singleShot(2000, lambda: saved.setText(" "))
+
+        save.clicked.connect(save_address)
+        send_to.returnPressed.connect(save_address)
+        send_to.editingFinished.connect(lambda: self._settings.set("send_to", send_to.text().strip()))
+        column.addWidget(first)
+
+        second = Card("Local address and key", margins=(18, 16, 18, 16))
+        row = QHBoxLayout()
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        texts.addWidget(label("Local address", "rowSub"))
+        address = label(f"http://127.0.0.1:{self._settings.get('speak_port')}", "mono")
+        address.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        texts.addWidget(address)
+        row.addLayout(texts, 1)
+        copy = button("Copy the key", "secondary", "copy", "#E8ECF4")
+
+        def copy_key() -> None:
+            copy_text(self._settings.get("speak_key"))
+            copy.setText("Copied")
+            copy.setIcon(glyph("check", "#4ADE80"))
+            QTimer.singleShot(1500, lambda: (copy.setText("Copy the key"), copy.setIcon(glyph("copy", "#E8ECF4"))))
+
+        copy.clicked.connect(copy_key)
+        row.addWidget(copy, 0, Qt.AlignVCenter)
+        second.body.addLayout(row)
+        second.body.addSpacing(12)
+        box = QFrame()
+        box.setObjectName("inset")
+        grid = QGridLayout(box)
+        grid.setContentsMargins(14, 12, 14, 12)
+        grid.setVerticalSpacing(6)
+        grid.setColumnMinimumWidth(0, 126)
+        for index, (path, what) in enumerate((("/events", "Hear what you say, live"), ("/speak", "Say text out loud"), ("/synthesize", "Get text as a sound file"))):
+            grid.addWidget(label(path, "path"), index, 0)
+            grid.addWidget(label(what, "intro"), index, 1)
+        grid.setColumnStretch(1, 1)
+        second.body.addWidget(box)
+        second.body.addSpacing(10)
+        second.body.addWidget(label("Every request needs the key in the X-Voice-Key header.", "quiet"))
+        column.addWidget(second)
+        column.addStretch(1)
+        return page
+
+    def _page_microphone(self) -> QWidget:
+        page, column = self._page("The Windows volume of your microphone. Voice Hub can hold it steady when another program changes it.")
+
+        first = Card("Microphone level", margins=(18, 16, 18, 16))
+        row = QHBoxLayout()
+        self._mic_label = QLabel()
+        self._mic_label.setStyleSheet("color: #F3F5F8; font-size: 14px; font-weight: 600;")
+        self._mic_now = Badge("Now: ...")
+        row.addWidget(self._mic_label)
+        row.addStretch(1)
+        row.addWidget(self._mic_now)
+        first.body.addLayout(row)
+        first.body.addSpacing(10)
+        self._mic_slider = QSlider(Qt.Horizontal)
+        self._mic_slider.setRange(0, 100)
+        self._mic_slider.setValue(self._settings.get("mic_level"))
+        self._mic_slider.valueChanged.connect(self._on_mic_slider)
+        first.body.addWidget(self._mic_slider)
+        ticks = QHBoxLayout()
+        ticks.addWidget(label("0%", "tick"))
+        ticks.addStretch(1)
+        ticks.addWidget(label("100%", "tick"))
+        first.body.addLayout(ticks)
+        first.body.addSpacing(14)
+        first.body.addWidget(divider())
+        first.body.addSpacing(8)
+        keep = SwitchRow("Keep this volume", "Put it back when another program changes it", bool(self._settings.get("keep_mic_level")), below=True)
+        keep.toggled.connect(lambda on: self._settings.set("keep_mic_level", on))
+        first.body.addWidget(keep)
+        first.body.addWidget(divider())
+        raise_row = SwitchRow("Raise it to 100% while I record", "So faint speech is heard clearly, then back to this volume", bool(self._settings.get("raise_mic_while_dictating")), below=True)
+        raise_row.toggled.connect(lambda on: self._settings.set("raise_mic_while_dictating", on))
+        first.body.addWidget(raise_row)
+        column.addWidget(first)
+
+        second = Card("Recent volume changes", margins=(18, 16, 18, 16))
+        self._mic_log = QTextEdit()
+        self._mic_log.setReadOnly(True)
+        self._mic_log.setPlaceholderText("No other app has changed the microphone volume since Voice Hub started.")
+        second.body.addWidget(self._mic_log, 1)
+        column.addWidget(second, 1)
+        self._show_mic(self._settings.get("mic_level"))
+        return page
+
+    # ---- the home page ----
+
+    def _paint_home(self, state: str, hint: str = "") -> None:
+        """Dress the big status card for one state: loading, ready, recording, processing, problem."""
+        _top, _bottom, _border, dot, title_color, hint_color = HERO[state]
+        escape = bool(self._settings.get("escape_cancels"))
+        titles = {"loading": "Loading model...", "ready": "Ready", "recording": "Recording...", "processing": "Processing...", "problem": "Problem"}
+        hints = {
+            "loading": "Please wait a moment.",
+            "ready": f"Press {self._shortcut_name('dictate_button')} to start. Text is typed where your cursor is.",
+            "recording": f"Press {self._shortcut_name('dictate_button')} again to stop." + (" Press Escape to cancel." if escape else ""),
+            "processing": "Turning your speech into text.",
+            "problem": "",
+        }
+        self._hero.set_state(state)
+        self._dot.set(dot, pulsing=state == "recording")
+        self._status.setText(titles[state])
+        self._status.setStyleSheet(f"color: {title_color}; font-size: 23px; font-weight: 700;")
+        self._hint.setText(hint or hints[state])
+        self._hint.setStyleSheet(f"color: {hint_color}; font-size: 13px;")
+        self._wave.setVisible(state == "recording")
+        self._sweep.setVisible(state == "processing")
+        self._wave_gap.setVisible(state in ("recording", "processing"))
+        if state == "recording" and escape:
+            self._status_badge.setText("Esc to cancel")
+            self._status_badge.set_tone(("#33191F", "#6B272E", "", "#FCA5A5"))
+            self._status_badge.show()
+        elif state == "ready":
+            self._status_badge.setText(self._shortcut_name("dictate_button"))
+            self._status_badge.set_tone(None)
+            self._status_badge.show()
+        else:
+            self._status_badge.hide()
+        recording = state == "recording"
+        self._button.setText("Stop dictation" if recording else "Start dictation")
+        self._button.setIcon(glyph("stop" if recording else "mic", "#FFFFFF"))
+        self._button.setObjectName("danger" if recording else "primary")
+        self._button.style().unpolish(self._button)
+        self._button.style().polish(self._button)
+        self._button.setEnabled(self._dictation is not None)
+        if self._no_microphone and not recording:
+            # Nothing to record from: the button leads to where a microphone is turned on.
+            self._button.setText("Open Windows sound settings")
+            self._button.setIcon(glyph("sliders", "#FFFFFF"))
+            self._button.setEnabled(True)
+
+    @staticmethod
+    def _open_sound_settings() -> None:
+        os.startfile("ms-settings:sound")
+
+    def _refresh(self) -> None:
+        """Show the right state everywhere: the home page, the sign on screen and the tray."""
+        recording = self._recording()
+        if recording:
+            self._problem = ""
+        if self._dictation is None:
+            self._paint_home("problem" if self._problem else "loading", self._problem)
+        elif recording:
+            self._paint_home("recording")
+        elif self._processing:
+            self._paint_home("processing")
+        elif self._problem:
+            self._paint_home("problem", self._problem)
+        else:
+            self._paint_home("ready")
+        sign = bool(self._settings.get("show_indicator"))
+        self._overlay.movable = not self._settings.get("sign_locked")
+        if recording and sign:
+            self._overlay.show_sign()
+        elif self._processing and sign:
+            self._overlay.show_sign(processing=True)
+        else:
+            self._overlay.hide_sign()
+        self._tray.setIcon(self._tray_icon(recording))
+        self._tray.setToolTip(f"{APP_NAME}: recording" if recording else APP_NAME)
+        self._tray_toggle.setText("Stop dictation" if recording else "Start dictation")
+
+    @staticmethod
+    def _tray_icon(recording: bool) -> QIcon:
+        image = draw_icon(recording, size=64).convert("RGBA")
+        data = image.tobytes("raw", "RGBA")
+        return QIcon(QPixmap.fromImage(QImage(data, image.width, image.height, QImage.Format_RGBA8888).copy()))
+
+    def _set_state(self, recording: bool) -> None:
+        if recording:
+            self._overlay.set_words("")
+        self._refresh()
+
+    def _set_processing(self, busy: bool) -> None:
+        """Recording stopped and the last words are being worked out (busy), or that is done."""
+        self._processing = busy
+        self._refresh()
+
+    def _show_words(self, text: str) -> None:
+        if self._settings.get("show_indicator") and self._settings.get("show_words") and (self._recording() or self._processing):
+            self._overlay.set_words(text)
+
+    def _add_sentence(self, sentence: str) -> None:
+        self._history.append(
+            f'<span style="color:#6F7B91; font-family:Cascadia Mono, Consolas; font-size:12.5px;">{datetime.now():%H:%M}</span>'
+            f'&nbsp;&nbsp;<span style="color:#E8ECF4;">{html.escape(sentence)}</span>'
+        )
+        bar = self._history.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _show_error(self, message: str) -> None:
+        self._problem = message
+        self._refresh()
+
+    def _show(self) -> None:
+        self._window.show()
+        self._window.setWindowState(self._window.windowState() & ~Qt.WindowMinimized)
+        self._window.raise_()
+        self._window.activateWindow()
+
+    # ---- speaking ----
+
+    def _on_source(self, source: str) -> None:
+        """Another voice source was picked: show its voices and go back to the one last used there."""
+        names = voices_of(source)
+        remembered = self._settings.get("voice_by_source").get(source)
+        name = remembered if remembered in names else names[0]
+        self._voice_menu.clear()
+        self._voice_menu.addItems(names)
+        self._voice_menu.setCurrentText(name)
+        self._source_note.setText(SOURCE_NOTES.get(source, ""))
+        self._show_source_cost(source)
+        self._use_voice(source, name)
+
+    def _show_source_cost(self, source: str) -> None:
+        """Says what this source costs on this PC, measured now, so the user can decide."""
+        self._source_cost.set("Checking what this costs on your PC...", "checking")
+
+        def measure() -> None:
+            # Asking the graphics card can take a moment, so it never runs on the window's thread.
+            message, level = source_cost(source)
+
+            def show() -> None:
+                if self._source_menu.currentText() == source:
+                    self._source_cost.set(message, level)
+
+            self._post(show)
+
+        threading.Thread(target=measure, daemon=True).start()
+
+    def _on_voice(self, name: str) -> None:
+        self._use_voice(self._source_menu.currentText(), name)
+
+    def _use_voice(self, source: str, name: str) -> None:
+        full = join_voice(source, name)
+        self._settings.set("voice", full)
+        self._settings.set("voice_by_source", {**self._settings.get("voice_by_source"), source: name})
+        self._speaker.voice = full
+        self._speaker.warm_up()  # load that source now, not at the first reply
+
+    def _on_speed(self, step: int) -> None:
+        percent = step * 5
+        self._settings.set("voice_speed", percent)
+        self._speaker.speed = percent / 100
+        self._speed_label.setText(f"{percent}%")
+
+    def _on_sign_dropped(self, x: int, y: int) -> None:
+        """The user dragged the sign somewhere."""
+        self._settings.set("sign_x", x)
+        self._settings.set("sign_y", y)
+        self._settings.set("sign_place", DROPPED)
+        self._sign_place.setCurrentText(DROPPED)
+
+    def _on_sign_place(self, place: str) -> None:
+        if place == DROPPED and self._overlay.place is None:
+            place = PLACES[0]  # it was never dropped anywhere
+            self._sign_place.setCurrentText(place)
+        self._settings.set("sign_place", place)
+        self._overlay.put(place)
+
+    def _on_talking(self, talking: bool) -> None:
+        """The voice started or ended: turn the other programs down, or back up."""
+        if talking:
+            self._duck_timer.stop()
+            if self._settings.get("lower_others"):
+                self._duck.begin(self._settings.get("others_volume"))
+        else:
+            self._duck_timer.start(400)  # the next sentence may follow at once: no up and down between them
+
+    def _raise_others(self) -> None:
+        if self._speaker.busy:
+            self._duck_timer.start(400)
+        else:
+            self._duck.end()
+
+    def _stop_voice(self) -> None:
+        if self._speaker.busy:
+            log.info("the voice was stopped by the owner")
+        self._speaker.stop()
+        self._caption.close_now()
+
+    def _show_caption(self, text: str) -> None:
+        self._caption_open = True
+        self._caption.title.setText("Voice reply  ·  sound is off" if self._speaker.output == "show" else "Voice reply")
+        self._caption.show_text(text)
+
+    def _set_output(self, name: str) -> None:
+        """Speak, show the text with no sound, or both. Used by the Voice page and the tray."""
+        if name not in OUTPUTS or name == self._settings.get("voice_output"):
+            return
+        self._settings.set("voice_output", name)
+        self._speaker.output = OUTPUTS[name]
+        if OUTPUTS[name] == "show":
+            self._speaker.stop()  # going silent also silences what is playing now
+        log.info("voice output: %s", name)
+        if hasattr(self, "_tray_silent"):
+            self._tray_silent.blockSignals(True)
+            self._tray_silent.setChecked(name == SILENT)
+            self._tray_silent.blockSignals(False)
+        menu = getattr(self, "_output_menu", None)
+        if menu is not None and menu.currentText() != name:
+            menu.setCurrentText(name)
+
+    def _test_voice(self) -> None:
+        self._speaker.say("Hello. This is how I sound when I answer you. The timer is running.", interrupt=True)
+
+    # ---- microphone volume ----
+
+    def _on_mic_slider(self, level: int) -> None:
+        self._settings.set("mic_level", level)
+        if not self._recording():
+            self._set_mic(level)
+        self._show_mic(self._mic_seen if self._mic_seen is not None else level)
+
+    def _set_mic(self, level: int) -> None:
+        try:
+            audio_thread.call(lambda: mic_volume.set_level(level))
+            self._mic_seen = level  # our own change, not something to report
+        except Exception:
+            log.exception("could not set the microphone volume")
+
+    def _show_mic(self, now: int) -> None:
+        wanted = self._settings.get("mic_level")
+        self._mic_label.setText(f"Microphone volume: {wanted}%")
+        self._mic_now.setText(f"Now: {now}%")
+        self._mic_now.set_tone("ok" if now == wanted or self._recording() else "warning")
+
+    def _wanted_mic(self) -> tuple[int, bool]:
+        """The level the microphone should have right now, and whether to enforce it."""
+        if self._recording() and self._settings.get("raise_mic_while_dictating"):
+            return 100, True
+        return self._settings.get("mic_level"), self._settings.get("keep_mic_level")
+
+    def _start_mic_watch(self) -> None:
+        """Reads the volume once, then lets Windows tell us about every later change."""
+        try:
+            audio_thread.call(
+                lambda: mic_volume.listen(lambda level, mark: self._post(lambda: self._on_mic_changed(level, mark)))
+            )
+            self._on_mic_changed(audio_thread.call(mic_volume.get_level))
+        except Exception:
+            log.exception("could not watch the microphone volume")
+
+    def _on_devices_settled(self) -> None:
+        if not self._follow_devices():
+            self._devices_timer.start(1000)  # recording now: try again when that is over
+
+    def _follow_devices(self) -> bool:
+        """Notices a microphone or speaker that was plugged in or pulled out, and moves to what works now.
+
+        Returns False when a change is waiting because a recording is running.
+        """
+        try:
+            mark = audio_thread.call(mic_volume.devices_mark)
+        except Exception:
+            log.exception("could not read the list of sound devices")
+            return True
+        if mark == self._devices_mark:
+            return True
+        first = not self._devices_mark
+        if not first:
+            if self._recording():
+                return False  # the next check does it
+            log.info("the sound devices changed: moving to the ones that work now")
+            self._bridge.stop()
+            try:
+                audio_thread.call(mic_volume.stop_listening)
+            except Exception:
+                log.exception("could not stop watching the old microphone")
+            try:
+                # Speech that is playing goes on from the new default speaker.
+                self._speaker.swap_output(reload_devices)
+            except Exception:
+                log.exception("could not reload the sound devices")
+            self._bridge.start()
+            self._mic_seen = None  # another microphone: its volume is not a change to report
+            self._start_mic_watch()
+        self._devices_mark = mark
+        was_missing = self._no_microphone
+        self._no_microphone = not audio_thread.call(mic_volume.has_microphone)
+        if self._no_microphone:
+            off = audio_thread.call(mic_volume.switched_off_microphones)
+            log.warning("no microphone is connected; turned off in Windows: %s", ", ".join(off) or "none")
+            if off:
+                names = " and ".join(f'"{name}"' for name in off)
+                self._show_error(f"{NO_MICROPHONE} {names} {'is' if len(off) == 1 else 'are'} turned off in Windows. Turn one on, or plug a microphone in.")
+            else:
+                self._show_error(f"{NO_MICROPHONE} Plug one in.")
+        elif was_missing:
+            self._show_error("")
+        return True
+
+    def _on_mic_changed(self, level: int, mark: str = "") -> None:
+        """The microphone volume is now `level`. Report it if another app did it, and put it back."""
+        try:
+            changed_by_other = self._mic_seen is not None and level != self._mic_seen
+            before = self._mic_seen
+            self._mic_seen = level
+            wanted, enforce = self._wanted_mic()
+            restored = enforce and level != wanted
+            if changed_by_other:
+                ours = ("pythonw.exe", "python.exe")
+                active, idle = audio_thread.call(mic_volume.apps_using_microphone)
+                active = [name for name in active if name not in ours]
+                idle = [name for name in idle if name not in ours]
+                front = _front_window()
+                note = (
+                    f"{datetime.now():%d %b %H:%M:%S}: something changed the microphone from "
+                    f"{before}% to {level}%. Recording then: {', '.join(active) or 'none'}. "
+                    f"Had the microphone open: {', '.join(idle) or 'none'}."
+                )
+                log.warning("%s Mark of the changer: %s. Window in front: %s.", note, mark, front)
+                suspects = ", ".join(active) or front
+                self._mic_log.append(
+                    f'<span style="color:#6F7B91; font-family:Cascadia Mono, Consolas; font-size:12.5px;">{datetime.now():%H:%M}</span>'
+                    f'&nbsp;&nbsp;<span style="color:#E8ECF4;">Changed from {before}% to {level}%'
+                    f'{" and put back to " + str(wanted) + "%" if restored else ""}. '
+                    f"Using the microphone then: {html.escape(suspects)}.</span>"
+                )
+            if restored:
+                self._set_mic(wanted)
+            self._show_mic(self._mic_seen)
+        except Exception:
+            log.exception("could not handle the microphone volume change")
+
+    # ---- actions ----
+
+    def _recording(self) -> bool:
+        return self._dictation is not None and self._dictation.recording
+
+    def _toggle(self, typing: bool = True) -> None:
+        if self._dictation is None:
+            return
+        if self._dictation.recording:
+            self._dictation.toggle(typing)  # keep silence through the stop delay
+            return
+
+        # Guard the cable before device refresh, stream startup and the start tone.
+        self._bridge.hidden = self._settings.get("hide_voice")
+        try:
+            self._follow_devices()  # a headset plugged in a second ago must already work
+            if self._no_microphone:
+                winsound.Beep(300, 400)  # the same low tone as any failed start
+                return
+            self._dictation.live = self._settings.get("type_live")  # fixed for the whole recording
+            self._dictation.show_words = self._settings.get("show_indicator") and self._settings.get("show_words")
+            self._dictation.stop_delay_ms = self._settings.get("stop_delay_ms")
+            self._dictation.start_sound = bool(self._settings.get("start_sound"))
+            before = self._settings.get("catch_before_ms") / 1000
+            self._dictation.earlier_sound = lambda: self._bridge.recent(before, SAMPLE_RATE)
+            self._dictation.too_short_seconds = self._settings.get("short_seconds") if self._settings.get("ignore_short") else 0
+            self._dictation.keep_sound_at = LOG_DIR / "last-recording.wav" if self._settings.get("keep_last_sound") else None
+            self._dictation.toggle(typing)
+        finally:
+            if not self._dictation.recording:
+                self._bridge.hidden = False
+
+    def _check_call_privacy(self) -> None:
+        try:
+            users = audio_thread.call(mic_volume.direct_mic_users)
+        except Exception:
+            log.exception("could not check for direct microphone capture")
+            message = "Could not check microphone use. Check that calls use CABLE Output."
+        else:
+            if not users:
+                return
+            message = f"{', '.join(users)} may hear you. Select CABLE Output in your call app."
+        log.warning("Call privacy: %s", message)
+        self._post(lambda: self._tray.showMessage("Voice Hub microphone privacy", message,
+                                                 QSystemTrayIcon.MessageIcon.Warning))
+
+    def _on_speech_model(self, name: str) -> None:
+        """The user picked another speech model: load it in the background, then switch."""
+        if self._dictation is None or self._recording():
+            self._model_menu.setCurrentText(self._dictation.model if self._dictation is not None else self._settings.get("speech_model"))
+            self._hint.setText("Stop dictating first, then change the speech model.")
+            return
+        if name == self._dictation.model:
+            return
+        self._hint.setText(f"Loading {name}...")
+        self._button.setEnabled(False)
+        self._model_menu.setEnabled(False)
+
+        def load() -> None:
+            try:
+                transcriber = Transcriber(name)
+            except Exception as error:
+                log.exception("could not load the speech model %s", name)
+                message = str(error)
+
+                def failed() -> None:
+                    self._model_menu.setEnabled(True)
+                    self._model_menu.setCurrentText(self._dictation.model)
+                    self._show_error(message)
+
+                self._post(failed)
+                return
+
+            def switch() -> None:
+                if self._dictation.use(transcriber):
+                    self._apply_fallback()
+                    self._settings.set("speech_model", name)
+                    log.info("speech model changed to %s", name)
+                else:
+                    transcriber.close()  # a recording started meanwhile; keep the old model
+                self._model_menu.setEnabled(True)
+                self._model_menu.setCurrentText(self._dictation.model)
+                self._refresh()
+
+            self._post(switch)
+
+        threading.Thread(target=load, daemon=True).start()
+
+    def _cancel(self) -> None:
+        if self._dictation is not None:
+            self._dictation.cancel()
+
+    def _shortcut(self) -> str:
+        return "dictate" if self._dictation is None or self._dictation.typing else "assistant"
+
+    def _on_finished(self, text: str, typed: bool) -> None:
+        """A recording ended: tell the listeners, and deliver a Mouse 4 request to its address."""
+        shortcut = "dictate" if typed else "assistant"
+        body = self._hub.publish("speech.finished", shortcut=shortcut, text=text)
+        if typed or not text:
+            return
+        url = self._settings.get("send_to").strip()
+        if not url:
+            if not self._hub.listeners:
+                self._post(lambda: self._show_error("Nothing received your request: no program is listening and no address is set."))
+            return
+        post(url, body, self._settings.get("speak_key"),
+             lambda ok, detail: None if ok else self._post(lambda: self._show_error(f"Your request was not delivered: {detail}")))
+
+    def _listen_start(self) -> None:
+        if self._bridge.hidden and self._settings.get("warn_direct_mic"):
+            threading.Thread(target=self._check_call_privacy, daemon=True).start()
+        self._speaker.stop()  # never record the app's own voice
+        self._hub.publish("listening.started", shortcut=self._shortcut())
+        if self._settings.get("raise_mic_while_dictating"):
+            self._mic_before = self._mic_seen
+            self._set_mic(100)
+        self._quiet.begin(self._settings.get("pause_media"), self._settings.get("mute_sound"))
+
+    def _listen_stop(self) -> None:
+        try:
+            self._quiet.end()
+        finally:
+            self._bridge.hidden = False
+        if self._settings.get("raise_mic_while_dictating"):
+            before = self._settings.get("mic_level") if self._settings.get("keep_mic_level") else self._mic_before
+            if before is not None:
+                self._set_mic(before)
+
+    def _quit(self) -> None:
+        if self._dictation is not None:
+            self._dictation.cancel()
+            self._dictation.close()
+        self._devices_timer.stop()
+        self._bridge.stop()
+        self._speaker.close()
+        self._duck.end()
+        try:
+            audio_thread.call(mic_volume.stop_listening_devices)
+            audio_thread.call(mic_volume.stop_listening)
+        except Exception:
+            log.exception("could not stop watching the microphone")
+        self._mouse.stop()
+        self._keys.stop()
+        self._tray.hide()
+        self._qt.quit()
+
+    # ---- background threads; they only hand work to the window's thread ----
+
+    def _load_model(self) -> None:
+        try:
+            models = speech_models()
+            wanted = self._settings.get("speech_model")
+            transcriber = Transcriber(wanted if wanted in models else (models[0] if models else wanted))
+        except Exception as error:
+            log.exception("could not load the speech model")
+            message = str(error)
+            self._post(lambda: self._show_error(message))
+            return
+        dictation = Dictation(
+            transcriber,
+            on_state=lambda recording: self._post(lambda: self._set_state(recording)),
+            on_sentence=lambda sentence: (
+                self._hub.publish("speech.sentence", shortcut=self._shortcut(), text=sentence),
+                self._post(lambda: self._add_sentence(sentence)),
+            ),
+            on_finished=self._on_finished,
+            on_processing=lambda busy: self._post(lambda: self._set_processing(busy)),
+            on_words=lambda text: self._post(lambda: self._show_words(text)),
+            on_cancelled=lambda typed: self._hub.publish("speech.cancelled", shortcut="dictate" if typed else "assistant"),
+            on_error=lambda message: self._post(lambda: self._show_error(message)),
+            on_listen_start=self._listen_start,
+            on_listen_stop=self._listen_stop,
+            schedule_stop=lambda delay_ms, finish: QTimer.singleShot(delay_ms, self._courier, finish),
+        )
+
+        def ready() -> None:
+            self._dictation = dictation
+            self._apply_fallback()
+            self._model_menu.setCurrentText(dictation.model)
+            self._refresh()
+
+        self._post(ready)
+
+    def _on_key_message(self, message, data) -> bool:
+        # Runs inside the Windows keyboard hook, so it must return quickly.
+        # Note: suppress_event() raises, so nothing after it runs.
+        vk = data.vkCode
+        down = message in (WM_KEYDOWN, WM_SYSKEYDOWN)
+        if not data.flags & LLKHF_INJECTED and vk != shortcuts.MASK_KEY:
+            if vk in self._swallow_keys:  # a shortcut key still held: hide its repeats and its key-up
+                if not down:
+                    self._swallow_keys.discard(vk)
+                self._keys.suppress_event()
+            if self._capture is not None and down and vk not in shortcuts.MODIFIER_KEYS:
+                target, self._capture = self._capture, None
+                picked = None if vk == VK_ESCAPE else {"key": vk, "mods": shortcuts.held_modifiers()}
+                self._swallow_keys.add(vk)
+                self._post(lambda: self._captured(target, picked))
+                self._keys.suppress_event()
+            if down and vk != VK_ESCAPE and vk not in shortcuts.MODIFIER_KEYS:
+                mods = shortcuts.held_modifiers()
+                for key, typing in (("dictate_button", True), ("request_button", False)):
+                    if not typing and not self._settings.get("assistant_shortcut"):
+                        continue
+                    if shortcuts.matches_key(self._settings.get(key), vk, mods):
+                        self._swallow_keys.add(vk)
+                        if "Alt" in mods or "Win" in mods:
+                            self._post(shortcuts.tap_mask_key)  # no Start menu or menu bar on release
+                        self._post(lambda typing=typing: self._toggle(typing))
+                        self._keys.suppress_event()
+        # Escape while recording cancels the recording, and while the voice talks it stops the voice.
+        # At any other time Escape is left alone.
+        if data.vkCode == VK_ESCAPE and self._recording() and self._settings.get("escape_cancels"):
+            if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                self._post(self._cancel)
+            self._keys.suppress_event()  # the app in front does not see this Escape
+        elif data.vkCode == VK_ESCAPE and (self._speaker.busy or self._escape_held or self._caption_open) and self._settings.get("escape_stops_voice"):
+            # Escape while the voice is talking stops it. The key going up again is hidden too,
+            # so the app in front never sees half an Escape.
+            if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                self._escape_held = True
+                self._post(self._stop_voice)
+            else:
+                self._escape_held = False
+            self._keys.suppress_event()
+        return True
+
+    def _on_mouse_message(self, message, data) -> bool:
+        # Runs inside the Windows mouse hook, so it must return quickly.
+        # Only the middle and side buttons can be shortcuts; left, right and the wheel pass untouched.
+        if message in (WM_XBUTTONDOWN, WM_XBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP):
+            if message in (WM_MBUTTONDOWN, WM_MBUTTONUP):
+                number = 3
+            else:
+                number = 4 if data.mouseData >> 16 == MOUSE_4 else 5
+            if message in (WM_XBUTTONUP, WM_MBUTTONUP):
+                if number in self._swallow_mouse:
+                    self._swallow_mouse.discard(number)
+                    self._mouse.suppress_event()  # other apps do not see this button
+                return True
+            if self._capture is not None:
+                target, self._capture = self._capture, None
+                self._swallow_mouse.add(number)
+                self._post(lambda: self._captured(target, {"mouse": number}))
+                self._mouse.suppress_event()
+            for key, typing in (("dictate_button", True), ("request_button", False)):
+                if not typing and not self._settings.get("assistant_shortcut"):
+                    continue
+                if shortcuts.matches_mouse(self._settings.get(key), number):
+                    self._swallow_mouse.add(number)
+                    self._post(lambda typing=typing: self._toggle(typing))  # dictation types; a request is only sent out
+                    self._mouse.suppress_event()
+        return True
+
+
+def _front_window() -> str:
+    """Title and program of the window the user is working in, for the microphone log."""
+    try:
+        import psutil
+
+        window = ctypes.windll.user32.GetForegroundWindow()
+        title = ctypes.create_unicode_buffer(120)
+        ctypes.windll.user32.GetWindowTextW(window, title, 120)
+        process_id = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(window, ctypes.byref(process_id))
+        return f"{psutil.Process(process_id.value).name()} ({title.value})"
+    except Exception:
+        return "unknown"
+
+
+def already_running() -> bool:
+    """True when another copy of the app holds the lock. Two copies would fight over Mouse 5."""
+    ctypes.windll.kernel32.CreateMutexW(None, False, "voice-hub-single-instance")
+    return ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS
+
+
+def main() -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        filename=LOG_DIR / "app.log",
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    # If Windows ever kills the app, this file says which line of the app was running.
+    global _crash_file
+    crash_log = LOG_DIR / "crash.log"
+    if crash_log.exists() and crash_log.stat().st_size > 2_000_000:
+        crash_log.replace(LOG_DIR / "crash-old.log")  # Windows writes harmless notes here too; keep it small
+    _crash_file = open(crash_log, "a", encoding="utf-8")
+    _crash_file.write(f"\n--- started {datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
+    _crash_file.flush()
+    faulthandler.enable(_crash_file)
+    if already_running():
+        ctypes.windll.user32.MessageBoxW(None, "Voice Hub is already running. Look for its icon in the tray.", APP_NAME, 0x40)
+        sys.exit(0)
+    try:
+        # So Windows shows this app's own icon in the taskbar, not Python's.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("voice-hub.app")
+        qt = QApplication(sys.argv[:1])
+        qt.setApplicationName(APP_NAME)
+        qt.setQuitOnLastWindowClosed(False)
+        # `--tab=Speaking` opens the window on that tab.
+        tab = next((arg.split("=", 1)[1] for arg in sys.argv[1:] if arg.startswith("--tab=")), "")
+        app = App(qt, start_hidden="--tray" in sys.argv[1:], open_tab=tab)  # noqa: F841 (must stay alive)
+        code = qt.exec()
+        logging.shutdown()
+        # Leave at once: a helper thread that is slow to end must never keep a hidden copy
+        # of the app alive, because that copy would block the next start.
+        os._exit(code)
+    except Exception:
+        log.exception("the app stopped with an error")
+        raise
+
+
+if __name__ == "__main__":
+    main()

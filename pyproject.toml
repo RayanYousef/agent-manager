@@ -1,0 +1,21 @@
+[project]
+name = "voice-hub"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.4.6",
+    "pillow>=13.0.0",
+    "pycaw>=20260927",
+    "pynput>=1.8.2",
+    "pyside6-essentials>=6.12.1",
+    "sherpa-onnx==1.13.8",
+    "sherpa-onnx-core==1.13.8",
+    "sounddevice>=0.5.6",
+    "winrt-runtime>=4.2.1",
+    "winrt-windows-foundation>=4!10.0.28000.2957",
+    "winrt-windows-foundation-collections>=4!10.0.28000.2957",
+    "winrt-windows-media-control>=4!10.0.28000.2957",
+    "winrt-windows-media-core>=4!10.0.28000.2957",
+    "winrt-windows-media-speechsynthesis>=4!10.0.28000.2957",
+    "winrt-windows-storage-streams>=4!10.0.28000.2957",
+]

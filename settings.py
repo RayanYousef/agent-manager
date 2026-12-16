@@ -1,0 +1,77 @@
+"""The app's settings, kept in a small file so they survive a restart."""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+log = logging.getLogger("settings")
+
+DEFAULTS = {
+    "speech_model": "Parakeet (more accurate, English)",  # the model that turns speech into text
+    "type_live": True,  # type while speaking; False types everything once when dictation stops
+    "show_indicator": True,
+    "show_words": True,  # show the heard words under the sign on top of the screen
+    "stop_delay_ms": 500,  # keep the microphone open briefly after a normal stop; 0 turns this off
+    "sign_place": "Top centre",  # one of overlay.PLACES
+    "sign_locked": False,  # locked: the sign cannot be dragged and mouse clicks pass through it
+    "sign_x": -100000,  # where the sign was dragged to; this value means "top centre"
+    "sign_y": -100000,
+    "escape_cancels": True,  # Escape while recording throws the recording away
+    "escape_stops_voice": True,  # Escape while the voice talks stops it
+    "voice_loudness": 300,  # percent of the voice model's own level, up to 1000
+    "lower_others": True,  # turn other programs down while the voice talks
+    "others_volume": 20,  # how loud they sound next to the voice, in percent
+    "ignore_short": True,  # a recording stopped almost at once is a mistake: do not process it
+    "short_seconds": 0.7,  # how short "almost at once" is
+    "keep_last_sound": True,  # keep the sound of the last recording, to examine a bad result
+    "pause_media": True,
+    "mute_sound": True,
+    "hide_voice": True,
+    "warn_direct_mic": True,
+    "catch_before_ms": 750,  # sound kept from just before the click, so the first word is not cut; 0 is off
+    "start_sound": True,  # a short tone when recording starts
+    "voice_output": "Speak out loud",  # or "Show on screen, no sound" or "Speak and show"
+    "caption_place": "Bottom centre",  # where the text box appears
+    "caption_seconds": -1,  # -1: time to read it; 0: until closed; else seconds
+    "groq_fallback": True,  # Groq fails: use a local model instead
+    "groq_at_end": True,  # Groq dictation: one request when recording stops, not one per sentence
+    "mic_level": 100,  # the microphone volume the user wants, 0 to 100
+    "keep_mic_level": True,  # put the volume back when something else changes it
+    "raise_mic_while_dictating": True,  # 100% while recording
+    "voice": "Kokoro: Bella (American, female)",  # the voice used for speaking
+    "voice_by_source": {},  # the voice last used in each source, e.g. {"Kokoro": "Heart (American, female)"}
+    "voice_speed": 100,  # percent of normal speed
+    "speak_port": 47800,  # other programs send text to speak to this local port
+    "assistant_shortcut": True,  # the request shortcut is on: it records a request that is sent out, not typed
+    "dictate_button": {"mouse": 5},  # the dictation shortcut, see shortcuts.py
+    "request_button": {"mouse": 4},  # the request shortcut, see shortcuts.py
+    "send_to": "",  # web address that gets the finished Mouse 4 request; empty = only the live stream
+    "speak_key": "",  # secret those programs must send; made on first start
+}
+
+
+class Settings:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._values = dict(DEFAULTS)
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            for key, default in DEFAULTS.items():
+                if key in saved:
+                    self._values[key] = type(default)(saved[key])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            log.exception("the settings file could not be read, using the defaults")
+
+    def get(self, key: str):
+        return self._values[key]
+
+    def set(self, key: str, value) -> None:
+        self._values[key] = type(DEFAULTS[key])(value)
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(self._values, indent=2), encoding="utf-8")
+        except OSError:
+            log.exception("the settings file could not be saved")

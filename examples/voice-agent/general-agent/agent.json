@@ -1,0 +1,8 @@
+{
+  "name": "general-agent",
+  "description": "You handle everything the user asks for.",
+  "extraFolders": [],
+  "access": "own-folders",
+  "voice": "Kokoro: Heart (female, American)",
+  "preset": "standard"
+}
