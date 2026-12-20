@@ -62,6 +62,12 @@ class ServiceStatusTest(unittest.TestCase):
         self.status.report(VOICE, None)
         self.assertEqual(self.changes, [VOICE])
 
+    def test_what_is_in_use_is_told_when_it_changes(self) -> None:
+        self.status.set_in_use("voice", "Kokoro: Michael (American, male)")
+        self.status.set_in_use("voice", "Kokoro: Michael (American, male)")
+        self.assertEqual(self.status.in_use("voice"), "Kokoro: Michael (American, male)")
+        self.assertEqual(self.changes, [service_status.IN_USE])
+
     def test_checking_is_shown_while_a_check_runs(self) -> None:
         self.status.checking(SPEECH)
         self.assertEqual(self.status.get(SPEECH).state, "checking")

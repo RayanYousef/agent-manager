@@ -33,7 +33,11 @@ DEFAULTS = {
     "voice_muted": False,  # the reply box's Voice off: speech plays at volume 0
     "caption_place": "Bottom centre",  # where the text box appears
     "caption_seconds": -1,  # -1: time to read it; 0: until closed; else seconds
-    "groq_fallback": True,  # Groq fails: use a local model instead
+    "groq_fallback": True,  # a voice or speech model fails: go down the fallback order (the chains below)
+    # The voices tried in order when the one a reply asks for cannot be used (speaker.DEFAULT_VOICE_CHAIN).
+    "voice_chain": ["Groq (English): Austin (male)", "Kokoro: Michael (American, male)"],
+    # The speech models tried after the chosen one; empty: the first local model.
+    "speech_chain": [],
     "groq_at_end": True,  # Groq dictation: one request when recording stops, not one per sentence
     "microphone": "",  # the microphone to use, by name; empty: the Windows default one
     "mic_level": 100,  # the microphone volume the user wants, 0 to 100

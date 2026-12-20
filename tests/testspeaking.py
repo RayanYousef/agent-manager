@@ -63,8 +63,10 @@ class SpeakingTest(unittest.TestCase):
         self.output = AudioOutput()
         self.enterContext(patch.object(speaker.sd, "OutputStream", return_value=self.output))
         self.enterContext(patch.object(speaker.Speaker, "_make_one", autospec=True, side_effect=self.make_sound))
+        self.enterContext(patch.object(speaker, "installed", return_value=True))
         self.voice = speaker.Speaker(self.hub)
         self.voice.voice = DEFAULT
+        self.voice.chain = []  # these tests are about one voice; the fallback chain has its own
         self.voice.speed = 0.85
         self.server = speak_server.start(self.voice, 0, "test-key", self.hub)
         self.addCleanup(self.server.server_close)
@@ -237,39 +239,72 @@ class SpeakingTest(unittest.TestCase):
 AUSTIN = "Groq (English): Austin (male)"
 
 
-class GroqStandInTest(unittest.TestCase):
+MICHAEL = speaker.KOKORO + "Michael (American, male)"
+THIRD = "Windows: David (en-US)"
+
+
+class FallbackChainTest(unittest.TestCase):
     def setUp(self):
         self.voice = speaker.Speaker()
         self.addCleanup(self.voice.close)
-        self.voices_used = []
-        tts = type("Tts", (), {"generate": lambda _self, text, sid, speed: (
-            self.voices_used.append(sid), type("Audio", (), {"samples": [0.1] * 100, "sample_rate": 24000})())[1]})()
-        self.enterContext(patch.object(self.voice, "_load_kokoro", return_value=tts))
-        self.enterContext(patch.object(speaker, "kokoro_available", return_value=True))
         self.enterContext(patch.object(speaker.sd, "OutputStream", return_value=AudioOutput()))
+        self.enterContext(patch.object(speaker, "installed", return_value=True))
+        self.tried = []
+        self.broken = set()
 
-    def test_every_groq_voice_has_a_stand_in_of_the_same_kind(self):
-        for name in speaker.groq.VOICE_MODELS["Groq (English)"][1]:
-            stand_in = speaker.kokoro_stand_in("Groq (English): " + name)
-            self.assertIn(stand_in[len(speaker.KOKORO):], speaker.KOKORO_VOICES)
-            self.assertEqual("(male)" in name, ", male)" in stand_in, name)
-        self.assertEqual(speaker.kokoro_stand_in(AUSTIN), speaker.KOKORO + "Michael (American, male)")
+        def make_with(_speaker, sentence, voice, speed):
+            self.tried.append(voice)
+            if voice in self.broken:
+                raise (speaker.groq.GroqLimit("Groq answered 429", 300) if voice == AUSTIN else RuntimeError("broken"))
+            return np.full(100, 0.1, dtype=np.float32), 24000
+        self.enterContext(patch.object(speaker.Speaker, "_make_with", autospec=True, side_effect=make_with))
+        self.in_use = []
+        self.voice.on_voice = self.in_use.append
 
-    def test_a_used_up_limit_speaks_the_male_stand_in_and_holds_groq_back(self):
-        limit = speaker.groq.GroqLimit("Groq answered 429: try again in 5m", 300)
-        with patch.object(speaker.groq, "speak", side_effect=limit) as asked:
-            self.voice._make_one("The answer.", AUSTIN, 1.0)
-            self.assertEqual(self.voices_used, [speaker.KOKORO_VOICES["Michael (American, male)"]])
-            self.assertEqual(self.voice._voice_for(AUSTIN), speaker.KOKORO + "Michael (American, male)")
-            self.assertGreaterEqual(self.voice._groq_until - speaker.time.monotonic(), speaker.GROQ_LIMIT_HOLD_SECONDS - 5)
-            self.voice.say("On it.", voice=AUSTIN)
-            self.voice.say("Here is the longer answer. It has two sentences.", voice=AUSTIN)
-            for _ in range(100):
-                if len(self.voices_used) >= 3:
-                    break
-                speaker.time.sleep(0.02)
-        self.assertEqual(asked.call_count, 1)  # held back: no more requests that only end in a refusal
-        self.assertEqual(set(self.voices_used), {speaker.KOKORO_VOICES["Michael (American, male)"]})
+    def test_the_default_chain_is_groq_austin_then_kokoro_michael(self):
+        self.assertEqual(speaker.DEFAULT_VOICE_CHAIN, [AUSTIN, MICHAEL])
+        self.assertEqual(self.voice.chain, [AUSTIN, MICHAEL])
+
+    def test_each_voice_that_fails_hands_over_to_the_next_in_order(self):
+        self.voice.chain = [AUSTIN, MICHAEL, THIRD]
+        self.broken = {AUSTIN, MICHAEL}
+        self.voice._make_one("Hello.", AUSTIN, 1.0)
+        self.assertEqual(self.tried, [AUSTIN, MICHAEL, THIRD])
+        self.assertEqual(self.voice.last_voice, THIRD)
+        self.assertEqual(self.in_use, [THIRD])
+
+    def test_a_used_up_limit_holds_groq_back_for_later_replies(self):
+        self.broken = {AUSTIN}
+        self.voice._make_one("The answer.", AUSTIN, 1.0)
+        self.assertGreaterEqual(self.voice._groq_until - speaker.time.monotonic(), speaker.GROQ_LIMIT_HOLD_SECONDS - 5)
+        self.tried.clear()
+        self.voice.say("On it.", voice=AUSTIN)
+        self.voice.say("Here is the longer answer. It has two sentences.", voice=AUSTIN)
+        for _ in range(100):
+            if len(self.tried) >= 3:
+                break
+            speaker.time.sleep(0.02)
+        self.assertEqual(self.tried, [MICHAEL] * 3)  # Groq is not asked while it is on hold
+        self.assertEqual(self.voice._voice_for(AUSTIN), MICHAEL)
+
+    def test_a_voice_that_is_not_on_this_pc_is_skipped(self):
+        self.voice.chain = [AUSTIN, MICHAEL, THIRD]
+        with patch.object(speaker, "installed", side_effect=lambda voice: voice != MICHAEL):
+            self.broken = {AUSTIN}
+            self.voice._make_one("Hello.", AUSTIN, 1.0)
+        self.assertEqual(self.tried, [AUSTIN, THIRD])
+
+    def test_a_voice_outside_the_chain_is_tried_first_then_the_chain(self):
+        self.broken = {THIRD}
+        self.voice._make_one("Hello.", THIRD, 1.0)
+        self.assertEqual(self.tried, [THIRD, AUSTIN])
+
+    def test_with_fallbacks_off_only_the_asked_voice_is_tried(self):
+        self.voice.fallback = False
+        self.broken = {AUSTIN}
+        with self.assertRaises(speaker.groq.GroqLimit):
+            self.voice._make_one("Hello.", AUSTIN, 1.0)
+        self.assertEqual(self.tried, [AUSTIN])
 
     def test_groq_is_asked_again_when_the_hold_is_over(self):
         self.voice._groq_until = speaker.time.monotonic() - 1
@@ -279,6 +314,11 @@ class GroqStandInTest(unittest.TestCase):
         self.assertEqual(speaker.groq.retry_seconds("Please try again in 24m24s. Need more?"), 1464)
         self.assertEqual(speaker.groq.retry_seconds("no time given", "12"), 12)
         self.assertIsNone(speaker.groq.retry_seconds("no time given"))
+
+    def test_only_voices_this_pc_can_use_are_offered(self):
+        with patch.object(speaker, "installed", side_effect=lambda voice: not voice.startswith(speaker.WINDOWS)):
+            offered = speaker.chain_voices()
+        self.assertFalse(any(voice.startswith(speaker.WINDOWS) for voice in offered))
 
 
 class JoinSentencesTest(unittest.TestCase):

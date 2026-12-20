@@ -78,6 +78,22 @@ def local_speech_models() -> list[str]:
     return [name for name in speech_models() if name not in groq.SPEECH_TO_TEXT_MODELS]
 
 
+def chain_speech_models() -> list[str]:
+    """The speech models a fallback list may hold: the local ones here, and Groq's when a key is saved."""
+    return [name for name in speech_models() if name not in groq.SPEECH_TO_TEXT_MODELS or groq.has_key()]
+
+
+def default_speech_chain() -> list[str]:
+    """Without a chain in the settings: the first local model, as before there was a chain (Whisper last)."""
+    local = [name for name in local_speech_models() if name != WHISPER] or local_speech_models()
+    return local[:1]
+
+
+# After Groq refuses for its limit it is not asked again for this long at least; 2 minutes after other failures.
+GROQ_LIMIT_HOLD_SECONDS = 30 * 60
+GROQ_FAILURE_HOLD_SECONDS = 2 * 60
+
+
 class WhisperHelper:
     """Runs Whisper in a helper program (whisper.cpp) that keeps the model on the graphics card.
 
@@ -235,8 +251,12 @@ class Transcriber:
         self._recognizer = None
         self._threads = threads
         self._language = language
-        self._backup: Transcriber | None = None  # a local model, loaded only when Groq cannot be reached
-        self.fallback = True  # with Groq: use a local model when Groq fails
+        self._backups: dict[str, Transcriber] = {}  # fallback models, loaded only when one is needed
+        self.fallback = True  # a model that fails hands over to the next one of `chain`
+        self.chain: list[str] = []  # fallbacks in order (settings: speech_chain); empty: default_speech_chain()
+        self.on_model = lambda name: None  # called when the model in use changes
+        self.last_model = ""
+        self._groq_until = 0.0  # time.monotonic() before which Groq is not asked
         self.online = model in groq.SPEECH_TO_TEXT_MODELS
         # With Groq: send the whole recording once at the end (one request, less quota)
         # instead of each sentence when the speaker pauses.
@@ -370,24 +390,69 @@ class Transcriber:
         if self._whisper is not None:
             self._whisper.close()
             self._whisper = None
-        if self._backup is not None:
-            self._backup.close()
-            self._backup = None
+        for backup in self._backups.values():
+            backup.close()
+        self._backups = {}
+
+    def _candidates(self) -> list[str]:
+        """This model, then the fallback chain in order. Only this model with fallbacks off."""
+        if not self.fallback:
+            return [self.model]
+        return [self.model] + [name for name in (self.chain or default_speech_chain()) if name != self.model]
+
+    def _usable(self, name: str) -> bool:
+        if name in groq.SPEECH_TO_TEXT_MODELS:
+            return time.monotonic() >= self._groq_until and groq.has_key()
+        return name == self.model or name in speech_models()
 
     def _recognize(self, samples: np.ndarray) -> str:
-        if self.online:
+        """Speech to text with this model, or the next usable model of the chain when it fails."""
+        error: Exception | None = None
+        for name in self._candidates():
+            if not self._usable(name):
+                continue
             try:
-                return groq.transcribe(samples, SAMPLE_RATE, self.model, self._language)
-            except groq.GroqError as error:
-                if not self.fallback:
-                    raise
-                local = [name for name in local_speech_models() if name != WHISPER] or local_speech_models()
-                if not local:
-                    raise
-                if self._backup is None:
-                    log.warning("Groq failed (%s): using %s on this computer instead", error, local[0])
-                    self._backup = Transcriber(local[0], self._language, self._threads)
-                return self._backup._recognize(samples)
+                text = self._recognize_with(name, samples)
+            except Exception as failure:
+                error = failure
+                if name in groq.SPEECH_TO_TEXT_MODELS and isinstance(failure, groq.GroqError):
+                    limited = isinstance(failure, groq.GroqLimit)
+                    hold = max(GROQ_LIMIT_HOLD_SECONDS, failure.retry_after or 0) if limited else GROQ_FAILURE_HOLD_SECONDS
+                    self._groq_until = time.monotonic() + hold
+                    log.warning("Groq failed (%s): Groq is not asked for %d minutes", failure, round(hold / 60))
+                else:
+                    log.warning("%s failed (%s): trying the next model", name, failure)
+                continue
+            if name != self.last_model:
+                self.last_model = name
+                try:
+                    self.on_model(name)
+                except Exception:
+                    log.exception("the listener for the model in use failed")
+            return text
+        if error is not None:
+            raise error
+        raise RuntimeError(f"no speech model can be used: {self.model} and the fallbacks are all unavailable")
+
+    def hold_groq(self, seconds: float) -> None:
+        self._groq_until = max(self._groq_until, time.monotonic() + seconds)
+
+    def groq_works(self) -> None:
+        self._groq_until = 0.0
+
+    def _recognize_with(self, name: str, samples: np.ndarray) -> str:
+        if name == self.model:
+            return self._recognize_own(samples)
+        if name in groq.SPEECH_TO_TEXT_MODELS:
+            return groq.transcribe(samples, SAMPLE_RATE, name, self._language)
+        if name not in self._backups:
+            log.info("loading %s as a fallback", name)
+            self._backups[name] = Transcriber(name, self._language, self._threads)
+        return self._backups[name]._recognize_own(samples)
+
+    def _recognize_own(self, samples: np.ndarray) -> str:
+        if self.online:
+            return groq.transcribe(samples, SAMPLE_RATE, self.model, self._language)
         if self._whisper is not None:
             return self._whisper.recognize(samples)
         stream = self._recognizer.create_stream()

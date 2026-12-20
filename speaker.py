@@ -71,13 +71,8 @@ OMNIVOICE_VOICES = {
     "Male, American, low": ("male-american-low", "male, low pitch, american accent"),
 }
 DEFAULT_VOICE = KOKORO + "Bella (American, female)"
-# The Kokoro voice that stands in for each Groq voice when Groq cannot be used, so a reply
-# keeps a voice of the same kind instead of turning into the default female voice.
-GROQ_STAND_INS = {
-    "Austin (male)": "Michael (American, male)", "Daniel (male)": "Adam (American, male)",
-    "Troy (male)": "Eric (American, male)", "Autumn (female)": "Heart (American, female)",
-    "Diana (female)": "Bella (American, female)", "Hannah (female)": "Nicole (American, female)",
-}
+# The voices tried in order when the one a reply asks for cannot be used (settings: voice_chain).
+DEFAULT_VOICE_CHAIN = ["Groq (English): Austin (male)", KOKORO + "Michael (American, male)"]
 # After Groq refuses for its limit, it is not asked again for this long at least (or as long as
 # Groq says), so replies do not wait for a refusal first and do not switch voices back and forth.
 GROQ_LIMIT_HOLD_SECONDS = 30 * 60
@@ -232,12 +227,27 @@ def join_voice(source: str, name: str) -> str:
     return f"{source}: {name}"
 
 
-def kokoro_stand_in(voice: str) -> str:
-    """The Kokoro voice spoken instead of a Groq voice: the same kind, male or female."""
-    _, name = split_voice(voice)
-    if name in GROQ_STAND_INS:
-        return KOKORO + GROQ_STAND_INS[name]
-    return KOKORO + ("Michael (American, male)" if "(male)" in name else "Bella (American, female)")
+def is_groq_voice(voice: str) -> bool:
+    source, name = split_voice(voice)
+    return source in groq.VOICE_MODELS and name in groq.VOICE_MODELS[source][1]
+
+
+def installed(voice: str) -> bool:
+    """Whether `voice` can be made on this computer at all: its engine is here, or for Groq a key is saved."""
+    if is_groq_voice(voice):
+        return groq.has_key()
+    if voice.startswith(KOKORO):
+        return voice[len(KOKORO):] in KOKORO_VOICES and kokoro_available()
+    if voice.startswith(WINDOWS):
+        return voice[len(WINDOWS):] in windows_voices()
+    if voice.startswith(OMNIVOICE):
+        return voice[len(OMNIVOICE):] in OMNIVOICE_VOICES and omnivoice_available()
+    return False
+
+
+def chain_voices() -> list[str]:
+    """The voices a fallback list may hold: every voice that can be used on this computer."""
+    return [voice for voice in voice_names() if installed(voice)]
 
 
 def split_sentences(text: str) -> list[str]:
@@ -374,7 +384,7 @@ class Speaker:
         # Voice off: speech still plays, at volume 0, so switching it back on is heard at once.
         # Read for every small piece, and `loudness` is left as it is for when it comes back.
         self.muted = False
-        self.fallback = True  # with Groq: speak with Kokoro when Groq cannot be reached
+        self.fallback = True  # a voice that cannot be used hands over to the next one of `chain`
         # "speak": out loud. "show": no sound, the text goes to `on_text` (for meetings). "both".
         self.output = "speak"
         self.on_text = lambda text: None  # called with the whole text when it should be shown
@@ -391,6 +401,10 @@ class Speaker:
         self._stream: sd.OutputStream | None = None  # the speaker that is open now
         self._stream_rate = 0
         self._groq_until = 0.0  # time.monotonic() before which Groq is not asked
+        self.chain: list[str] = list(DEFAULT_VOICE_CHAIN)  # fallbacks, in order (settings: voice_chain)
+        self.last_voice = ""  # the voice that made the last piece
+        self._told_voice = ""
+        self.on_voice = lambda voice: None  # called when the voice in use changes
         self._output = threading.Lock()  # held for every touch of the output stream
         threading.Thread(target=self._make, name="speaker-make", daemon=True).start()
         threading.Thread(target=self._play, name="speaker-play", daemon=True).start()
@@ -571,8 +585,8 @@ class Speaker:
             self._kokoro = None
             log.info("Kokoro voice model unloaded")
 
-    def _make_one(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
-        """Turns one sentence into sound. An empty sentence only loads the engine."""
+    def _make_with(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
+        """Turns one sentence into sound with exactly `voice`. Raises when it cannot. An empty sentence only loads the engine."""
         if voice.startswith(OMNIVOICE) and voice[len(OMNIVOICE):] in OMNIVOICE_VOICES and omnivoice_available():
             self._unload_kokoro()
             name, instruct = OMNIVOICE_VOICES[voice[len(OMNIVOICE):]]
@@ -580,22 +594,13 @@ class Speaker:
             return made if sentence else None
         # OmniVoice is not needed for the other sources, so free the graphics card.
         self._omnivoice.close()
-        source, name = split_voice(voice)
-        if source in groq.VOICE_MODELS and name in groq.VOICE_MODELS[source][1]:
+        if is_groq_voice(voice):
             if not sentence:
                 return None
-            try:
-                made = groq.speak(sentence, source, name)
-                self._unload_kokoro()  # only once Groq works; while it fails, Kokoro stays ready for the fallback
-                return made
-            except groq.GroqError as error:
-                if not self._stand_in_ready():
-                    raise
-                limited = isinstance(error, groq.GroqLimit)
-                hold = max(GROQ_LIMIT_HOLD_SECONDS, error.retry_after or 0) if limited else GROQ_FAILURE_HOLD_SECONDS
-                self._groq_until = time.monotonic() + hold
-                voice = kokoro_stand_in(voice)
-                log.warning("Groq failed (%s): speaking with %s for the next %d minutes", error, voice, round(hold / 60))
+            source, name = split_voice(voice)
+            made = groq.speak(sentence, source, name)
+            self._unload_kokoro()  # only once Groq works; while it fails, Kokoro stays ready for a fallback
+            return made
         if voice.startswith(WINDOWS) and voice[len(WINDOWS):] in windows_voices():
             self._unload_kokoro()
             return windows_speech(sentence, windows_voices()[voice[len(WINDOWS):]], speed) if sentence else None
@@ -606,26 +611,71 @@ class Speaker:
         audio = tts.generate(sentence, sid=voice_id, speed=speed)
         return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
 
+    def _make_one(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
+        """Turns one sentence into sound: with `voice`, or the next usable voice of the chain when it fails.
+
+        `last_voice` tells which voice made it.
+        """
+        error: Exception | None = None
+        for candidate in self._candidates(voice):
+            if not self._usable(candidate):
+                continue
+            try:
+                made = self._make_with(sentence, candidate, speed)
+            except Exception as failure:
+                error = failure
+                if is_groq_voice(candidate) and isinstance(failure, groq.GroqError):
+                    limited = isinstance(failure, groq.GroqLimit)
+                    hold = max(GROQ_LIMIT_HOLD_SECONDS, failure.retry_after or 0) if limited else GROQ_FAILURE_HOLD_SECONDS
+                    self._groq_until = time.monotonic() + hold
+                    log.warning("Groq failed (%s): Groq is not asked for %d minutes", failure, round(hold / 60))
+                else:
+                    log.warning("%s failed (%s): trying the next voice", candidate, failure)
+                continue
+            if sentence:  # warming up an engine says nothing about the voice in use
+                self._used(candidate)
+            return made
+        if error is not None:
+            raise error
+        raise RuntimeError(f"no voice can be used: {voice} and the fallbacks are all unavailable")
+
+    def _candidates(self, voice: str) -> list[str]:
+        """The asked-for voice, then the fallback chain in order. Only the voice itself with fallbacks off."""
+        if not self.fallback:
+            return [voice]
+        return [voice] + [other for other in self.chain if other != voice]
+
+    def _usable(self, voice: str) -> bool:
+        """Can be tried now: installed here, and for Groq not on hold after a failure."""
+        if is_groq_voice(voice) and time.monotonic() < self._groq_until:
+            return False
+        return installed(voice)
+
+    def _used(self, voice: str) -> None:
+        self.last_voice = voice
+        if voice != self._told_voice:
+            self._told_voice = voice
+            try:
+                self.on_voice(voice)
+            except Exception:
+                log.exception("the listener for the voice in use failed")
+
     def hold_groq(self, seconds: float) -> None:
-        """Groq's limit is known to be used up (a check found it): replies use the stand-in for `seconds`."""
+        """Groq's limit is known to be used up (a check found it): replies skip Groq for `seconds`."""
         self._groq_until = max(self._groq_until, time.monotonic() + seconds)
 
     def groq_works(self) -> None:
         """Groq answered again (a check by the owner): the next reply asks it, without waiting out the hold."""
         self._groq_until = 0.0
 
-    def _stand_in_ready(self) -> bool:
-        return self.fallback and kokoro_available()
-
     def _voice_for(self, voice: str) -> str:
-        """The voice a whole reply is made with: a Groq voice's Kokoro stand-in while Groq is held back.
+        """The voice a whole reply starts with: the first usable one of `voice` and the chain.
 
-        Chosen once per reply, so one reply never changes voice when the hold ends in the middle of it.
+        Chosen once per reply, so one reply never changes voice when a hold ends in the middle of it.
         """
-        source, name = split_voice(voice)
-        is_groq = source in groq.VOICE_MODELS and name in groq.VOICE_MODELS[source][1]
-        if is_groq and time.monotonic() < self._groq_until and self._stand_in_ready():
-            return kokoro_stand_in(voice)
+        for candidate in self._candidates(voice):
+            if self._usable(candidate):
+                return candidate
         return voice
 
     @staticmethod
@@ -647,7 +697,8 @@ class Speaker:
                         if speech.cancelled.is_set():
                             break
                         made = self._make_one(sentence, voice, speech.speed)
-                        voice = self._voice_for(voice)  # Groq failed just now: the rest of the reply uses the stand-in too
+                        if sentence:
+                            voice = self.last_voice  # a fallback took over: the rest of the reply keeps it
                 except Exception:
                     log.exception("could not make speech")
                     made = None

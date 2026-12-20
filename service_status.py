@@ -17,6 +17,7 @@ import groq
 VOICE = "groq-voice"
 SPEECH = "groq-speech"
 NAMES = {VOICE: "Groq voice", SPEECH: "Groq speech to text"}
+IN_USE = "in-use"  # told to listeners when the voice or speech model in use changes
 WHAT = {VOICE: "speaks the replies", SPEECH: "turns what you say into text"}
 
 
@@ -36,6 +37,7 @@ class ServiceStatus:
         self._now = now
         self._lock = threading.Lock()
         self._states = {name: Status("unknown") for name in NAMES}
+        self._in_use = {"voice": "", "speech": ""}
         self._listeners: list[Callable[[str], None]] = []
 
     def subscribe(self, listener: Callable[[str], None]) -> None:
@@ -56,6 +58,19 @@ class ServiceStatus:
         else:
             new = Status("down", str(error), None, now)
         self._set(service, new)
+
+    def in_use(self, kind: str) -> str:
+        """The voice ("voice") or speech model ("speech") that did the last piece of work; empty before any."""
+        with self._lock:
+            return self._in_use[kind]
+
+    def set_in_use(self, kind: str, name: str) -> None:
+        with self._lock:
+            if self._in_use[kind] == name:
+                return
+            self._in_use[kind] = name
+        for listener in self._listeners:
+            listener(IN_USE)
 
     def checking(self, service: str) -> None:
         self._set(service, Status("checking", "", None, self._now()))

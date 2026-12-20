@@ -63,8 +63,10 @@ import groq
 import service_status
 import shortcuts
 from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber, speech_models
-from service_status import NAMES as SERVICE_NAMES, VOICE as GROQ_VOICE, ServiceStatus
-from speaker import GROQ_LIMIT_HOLD_SECONDS
+from chain_editor import ChainEditor
+from service_status import IN_USE, NAMES as SERVICE_NAMES, SPEECH as GROQ_SPEECH, VOICE as GROQ_VOICE, ServiceStatus
+from speaker import GROQ_LIMIT_HOLD_SECONDS, chain_voices
+from transcriber import chain_speech_models, default_speech_chain
 from ui_widgets import (
     TONES,
     WheelGuard,
@@ -244,6 +246,8 @@ class App:
         self._services = ServiceStatus()
         groq.report = self._services.report
         self._services.subscribe(lambda key: self._post(lambda key=key: self._on_service(key)))
+        self._speaker.chain = list(self._settings.get("voice_chain"))
+        self._speaker.on_voice = lambda voice: self._services.set_in_use("voice", voice)
 
         self._window = Window()
         self._build_window()
@@ -343,15 +347,26 @@ class App:
         pill.setAccessibleName(pill.text())
         self._paint_pill(pill, self.SERVICE_TONES.get(found.state))
 
+    def _paint_in_use(self) -> None:
+        voice = self._services.in_use("voice") or "none yet"
+        speech = self._services.in_use("speech") or (self._dictation.model if self._dictation is not None else "loading")
+        self._in_use.setText(f"In use now: voice {voice}  ·  speech to text {speech}")
+
     def _on_service(self, key: str) -> None:
-        """A service's status changed. The voice also follows it: on hold while Groq's limit is used up."""
+        """A service's status changed. The voice and dictation follow it: Groq on hold while its limit is used up."""
+        if key == IN_USE:
+            self._paint_in_use()
+            return
         self._paint_service(key)
         found = self._services.get(key)
-        if key == GROQ_VOICE and found.state == "limited":
+        hold, works = ((self._speaker.hold_groq, self._speaker.groq_works) if key == GROQ_VOICE
+                       else (self._dictation.hold_groq, self._dictation.groq_works) if self._dictation is not None
+                       else (None, None))
+        if hold is not None and found.state == "limited":
             left = (found.until - time.time()) if found.until else 0
-            self._speaker.hold_groq(max(GROQ_LIMIT_HOLD_SECONDS, left))
-        elif key == GROQ_VOICE and found.state == "up":
-            self._speaker.groq_works()
+            hold(max(GROQ_LIMIT_HOLD_SECONDS, left))
+        elif works is not None and found.state == "up":
+            works()
 
     def _check_services(self, keys: list[str]) -> None:
         """Ask each service once, off the window's thread. The answers come back through `report`."""
@@ -518,6 +533,12 @@ class App:
         services.addWidget(again)
         self._paint_pill(again, None)
         hero.addLayout(services)
+        hero.addSpacing(4)
+        self._in_use = label("", "quiet")
+        self._in_use.setToolTip("What did the last piece of work. When one cannot be used, the next in the "
+                                "fallback order on the Models page takes over.")
+        hero.addWidget(self._in_use)
+        self._paint_in_use()
         self._wave = Waveform(self._level)
         self._wave_gap = QWidget()
         self._wave_gap.setFixedHeight(12)
@@ -688,6 +709,8 @@ class App:
         voice_card.body.addWidget(self._source_cost)
         self._show_source_cost(source)
 
+        self._fallback_card(card)
+
         online = card("Groq")
         online.body.addWidget(label("Your recordings and the text to speak are sent to Groq while a Groq model "
                                     "is selected. Get a key at console.groq.com.", "intro", wrap=True))
@@ -729,8 +752,8 @@ class App:
         key_box.returnPressed.connect(save_key)
         test.clicked.connect(test_key)
         show_key_state()
-        fallback = switch(online, "groq_fallback", "Use the local model when Groq fails",
-                          "No internet or a bad key: dictation and the voice keep working on this PC")
+        fallback = switch(online, "groq_fallback", "Use the fallback order when one fails",
+                          "No internet, a bad key or Groq's limit used up: dictation and the voice go on with the next in the list")
         fallback.toggled.connect(lambda on: self._apply_fallback())
         at_end = switch(online, "groq_at_end", "Send the whole recording at the end",
                         "One request per recording uses less of your Groq allowance. Off: each sentence is sent when you pause")
@@ -742,8 +765,43 @@ class App:
     def _apply_fallback(self) -> None:
         on = bool(self._settings.get("groq_fallback"))
         self._speaker.fallback = on
+        self._speaker.chain = list(self._settings.get("voice_chain"))
         if self._dictation is not None:
-            self._dictation.set_groq(on, bool(self._settings.get("groq_at_end")))
+            self._dictation.set_groq(on, bool(self._settings.get("groq_at_end")), list(self._settings.get("speech_chain")),
+                                     lambda name: self._services.set_in_use("speech", name))
+            self._post(self._paint_in_use)
+
+    def _fallback_card(self, card) -> None:
+        """The fallback order of the voice and of dictation, which the owner can change."""
+        order = card("Fallback order")
+        order.body.addWidget(label("When one cannot be used (no internet, Groq's limit used up, not installed), "
+                                   "Voice Hub moves to the next. Only what this PC can use is offered.", "intro", wrap=True))
+        order.body.addSpacing(12)
+        order.body.addWidget(label("Voice (text to speech)", "strong"))
+        order.body.addWidget(label("The voice a reply asks for is tried first, then this list from the top. "
+                                   "Keep them one kind, male or female, so a fallback sounds alike.", "rowSub", wrap=True))
+        order.body.addSpacing(6)
+
+        def save_voices(chain: list[str]) -> None:
+            self._settings.set("voice_chain", chain)
+            self._apply_fallback()
+            log.info("voice fallback order: %s", " > ".join(chain))
+
+        self._voice_chain_editor = ChainEditor(chain_voices(), list(self._settings.get("voice_chain")), save_voices)
+        order.body.addWidget(self._voice_chain_editor)
+        order.body.addSpacing(14)
+        order.body.addWidget(label("Dictation (speech to text)", "strong"))
+        order.body.addWidget(label("The model chosen above comes first, then this list from the top.", "rowSub", wrap=True))
+        order.body.addSpacing(6)
+
+        def save_models(chain: list[str]) -> None:
+            self._settings.set("speech_chain", chain)
+            self._apply_fallback()
+            log.info("speech fallback order: %s", " > ".join(chain))
+
+        speech_chain = list(self._settings.get("speech_chain")) or default_speech_chain()
+        self._speech_chain_editor = ChainEditor(chain_speech_models(), speech_chain, save_models)
+        order.body.addWidget(self._speech_chain_editor)
 
     def _page_dictation(self) -> QWidget:
         page, column = self._page("How your speech becomes text.", scroll=True)

@@ -98,10 +98,25 @@ class Dictation:
     def model(self) -> str:
         return self._transcriber.model
 
-    def set_groq(self, fallback: bool, at_end: bool) -> None:
-        """With a Groq model: use a local model when Groq fails; send everything once at the end."""
+    def set_groq(self, fallback: bool, at_end: bool, chain: list[str] | None = None,
+                 on_model: Callable[[str], None] | None = None) -> None:
+        """Go down `chain` when the model fails; with a Groq model, send everything once at the end.
+
+        `on_model` hears which model is in use whenever that changes.
+        """
         self._transcriber.fallback = fallback
         self._transcriber.send_at_end = at_end
+        if chain is not None:
+            self._transcriber.chain = list(chain)
+        if on_model is not None:
+            self._transcriber.on_model = on_model
+
+    def hold_groq(self, seconds: float) -> None:
+        """Groq's limit is used up: skip Groq models for `seconds`."""
+        self._transcriber.hold_groq(seconds)
+
+    def groq_works(self) -> None:
+        self._transcriber.groq_works()
 
     def use(self, transcriber: Transcriber) -> bool:
         """Switch to another speech model. Refused (False) while a recording is running."""
