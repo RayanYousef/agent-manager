@@ -29,8 +29,11 @@ class AudioOutput:
         self.allow_drain = threading.Event()
         self.allow_drain.set()
         self.aborted = False
+        self.opened = 0
+        self.latency = 0.0
 
     def start(self):
+        self.opened += 1
         pass
 
     def write(self, _samples):
@@ -113,7 +116,7 @@ class SpeakingTest(unittest.TestCase):
         self.assertTrue(self.output.writing.wait(2))  # the first piece is playing, at volume 0
         self.voice.muted = False  # switched back on in the middle of the sentence
         self.output.allow_write.set()
-        self.assertTrue(self.output.draining.wait(2))
+        self.assertTrue(self.output.draining.wait(speaker.LINGER_SECONDS + 2))
         self.assertEqual(written[0], 0.0)
         self.assertGreater(written[-1], 0.0)
         events = [self.events.get(timeout=2)["event"] for _ in range(2)]
@@ -138,20 +141,54 @@ class SpeakingTest(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("speed", response["error"])
 
-    def test_started_and_completed_wrap_the_whole_request_and_audio_drain(self):
-        self.output.allow_drain.clear()
+    def test_started_and_completed_wrap_the_whole_request_and_the_sound_still_held(self):
+        self.output.latency = 0.4  # the speaker still holds this much sound after the last write
         status, response = self.post("/speak", {"text": "First. Second."})
         self.assertEqual(status, 200)
         self.assertEqual(response["sentences"], 2)
-        self.assertTrue(self.output.draining.wait(2), "playback never drained at the end of the request")
         started = self.events.get(timeout=2)
         self.assertEqual(started["event"], "speaking.started")
         self.assertEqual(started["speech_id"], response["speech_id"])
-        self.assertTrue(self.events.empty())
-        self.output.allow_drain.set()
+        self.assertEqual(self.synthesized.get(timeout=2)[0], "First.")
+        self.assertEqual(self.synthesized.get(timeout=2)[0], "Second.")
         ended = self.events.get(timeout=2)
         self.assertEqual((ended["event"], ended["speech_id"], ended["status"]),
                          ("speaking.finished", response["speech_id"], "completed"))
+        self.assertTrue(self.output.draining.wait(speaker.LINGER_SECONDS + 2), "the speaker was never closed")
+
+    def test_replies_close_together_play_on_one_open_speaker(self):
+        self.output.allow_write.clear()
+        self.voice.say("One.")
+        self.assertTrue(self.output.writing.wait(2))
+        self.voice.say("Two.")
+        self.output.allow_write.set()
+        events = [self.events.get(timeout=2) for _ in range(4)]
+        self.assertEqual([event["event"] for event in events],
+                         ["speaking.started", "speaking.finished", "speaking.started", "speaking.finished"])
+        self.assertEqual(self.output.opened, 1)
+        self.assertFalse(self.output.draining.is_set(), "the speaker was closed between the replies")
+        self.assertTrue(self.output.draining.wait(speaker.LINGER_SECONDS + 2))
+
+    def test_a_reply_after_the_speaker_closed_opens_it_again(self):
+        with patch.object(speaker, "LINGER_SECONDS", 0.1):
+            self.voice.say("One.")
+            self.assertTrue(self.output.draining.wait(2))
+            self.output.draining.clear()
+            self.voice.say("Two.")
+            self.assertTrue(self.output.draining.wait(2))
+        self.assertEqual(self.output.opened, 2)
+
+    def test_a_groq_voice_is_asked_for_joined_sentences(self):
+        text = "On it. " + " ".join(f"This is sentence number {n} of the reply." for n in range(1, 9))
+        self.voice.say(text, voice="Groq (English): Autumn (female)")
+        made = [self.synthesized.get(timeout=2)[0] for _ in range(3)]
+        self.assertEqual(" ".join(made), " ".join(speaker.split_sentences(text)))
+        self.assertTrue(self.synthesized.empty())
+        self.assertTrue(all(len(piece) <= speaker.groq.MOST_LETTERS for piece in made))
+
+    def test_other_voices_are_still_made_a_sentence_at_a_time(self):
+        self.voice.say("One. Two. Three.")
+        self.assertEqual([self.synthesized.get(timeout=2)[0] for _ in range(3)], ["One.", "Two.", "Three."])
 
     def test_stop_reports_interruption_and_drops_waiting_speech(self):
         self.output.allow_write.clear()
@@ -195,6 +232,37 @@ class SpeakingTest(unittest.TestCase):
             self.voice.say("One.")
             self.assertTrue(working.draining.wait(2))
         self.assertTrue(broken.aborted)
+
+
+class JoinSentencesTest(unittest.TestCase):
+    def test_the_first_piece_is_short_and_the_rest_fill_up_to_the_limit(self):
+        sentences = ["Okay."] + [f"Sentence {n} has a few more words in it." for n in range(12)]
+        pieces = speaker.join_sentences(sentences, first=50, most=120)
+        self.assertEqual(" ".join(pieces), " ".join(sentences))
+        self.assertLessEqual(len(pieces[0]), 50)
+        self.assertTrue(all(len(piece) <= 120 for piece in pieces))
+        self.assertGreater(len(pieces[1]), 80)  # pieces after the first are filled, not one sentence each
+
+    def test_a_sentence_over_the_limit_stays_whole(self):
+        long = "word " * 60
+        self.assertEqual(speaker.join_sentences(["Hi.", long.strip(), "Bye."], first=50, most=120),
+                         ["Hi.", long.strip(), "Bye."])
+
+
+class TrimTest(unittest.TestCase):
+    def test_groq_silence_around_the_words_is_cut_to_a_short_pause(self):
+        rate = 1000
+        words = np.full(500, 0.3, dtype=np.float32)
+        clip = np.concatenate([np.zeros(730, dtype=np.float32), words, np.zeros(440, dtype=np.float32)])
+        trimmed = speaker.groq.trim(clip, rate)
+        kept_before = int(rate * speaker.groq.KEEP_BEFORE)
+        kept_after = int(rate * speaker.groq.KEEP_AFTER)
+        self.assertEqual(len(trimmed), kept_before + len(words) + kept_after)
+        self.assertAlmostEqual(float(np.abs(trimmed[kept_before:kept_before + len(words)]).min()), 0.3, places=5)  # no word is cut
+
+    def test_silence_only_is_left_alone(self):
+        quiet = np.zeros(100, dtype=np.float32)
+        self.assertEqual(len(speaker.groq.trim(quiet, 1000)), 100)
 
 
 if __name__ == "__main__":

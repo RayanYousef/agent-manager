@@ -30,6 +30,8 @@ The sign on the screen has a place (`sign_place`: six fixed places or "Where I d
 
 The voice loudness (`voice_loudness`, 100 to 1000%) lifts the quiet parts of the voice up to that much and holds the strong parts under the ceiling, so it gets louder without crackling (`louder` in speaker.py). The voice plays through the Windows default speaker, FxSound included; the owner wants it that way.
 
+A Groq voice is asked for sentences joined into pieces of up to 200 letters, the first piece short (`join_sentences`), and Groq's silence around each answer is cut to a short pause (`trim` in groq.py); one request per sentence left about 1.2 s of silence between sentences. After a reply the speaker stays open for `LINGER_SECONDS`, so a reply that follows plays on without closing and reopening it, and the other programs stay turned down for that long.
+
 Speech that is playing moves to the new default speaker and goes on (`swap_output` in speaker.py). With no microphone at all it shows a message instead of recording silence. It never records from the virtual cable.
 
 After a normal stop, Voice Hub keeps the microphone open for 500 ms by default. Set the delay on the Dictation page. The same setting applies to dictation and voice requests.

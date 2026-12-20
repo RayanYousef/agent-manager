@@ -56,7 +56,7 @@ from minichat import MiniChat
 from overlay import DROPPED, PLACES, Overlay
 from quiet import Quiet
 from settings import Settings
-from speaker import DEFAULT_VOICE, SOURCE_NOTES, Speaker, join_voice, source_cost, split_voice, voice_names, voice_sources, voices_of
+from speaker import DEFAULT_VOICE, LINGER_SECONDS, SOURCE_NOTES, Speaker, join_voice, source_cost, split_voice, voice_names, voice_sources, voices_of
 import groq
 import shortcuts
 from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber, speech_models
@@ -1243,7 +1243,8 @@ class App:
             if self._settings.get("lower_others") and not self._speaker.muted:  # a muted voice needs no room
                 self._duck.begin(self._settings.get("others_volume"))
         else:
-            self._duck_timer.start(400)  # the next sentence may follow at once: no up and down between them
+            # The next reply may follow soon: the others stay down as long as the speaker waits for it.
+            self._duck_timer.start(int(LINGER_SECONDS * 1000) + 100)
 
     def _raise_others(self) -> None:
         if self._speaker.busy:

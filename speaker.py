@@ -75,6 +75,13 @@ DEFAULT_VOICE = KOKORO + "Bella (American, female)"
 OUTPUT_TRIES = 6  # about 3 seconds for a new speaker to take over
 CHUNK = 2400  # samples written at a time; small, so stopping feels instant
 SENTENCE_END = re.compile(r"(?<=[.!?:;])\s+|\n+")
+# Groq is asked one piece at a time, and each answer takes 0.5 to 2 seconds. Single short sentences
+# play for less than that, so the voice stops between them. Sentences are joined into pieces near
+# Groq's limit instead; the first piece stays short, so speech still starts quickly.
+GROQ_FIRST_PIECE = 100
+# How long the speaker stays open after a reply, waiting for the next one. Replies that come
+# this close together play on, without closing and reopening the speaker between them.
+LINGER_SECONDS = 1.5
 OMNIVOICE_START_SECONDS = 180
 OMNIVOICE_SENTENCE_SECONDS = 120
 
@@ -216,6 +223,20 @@ def join_voice(source: str, name: str) -> str:
 
 def split_sentences(text: str) -> list[str]:
     return [part.strip() for part in SENTENCE_END.split(text) if part.strip()]
+
+
+def join_sentences(sentences: list[str], first: int = GROQ_FIRST_PIECE, most: int = groq.MOST_LETTERS) -> list[str]:
+    """Joins sentences into pieces of at most `most` letters, the first of at most `first`.
+
+    A sentence longer than the limit stays a piece of its own; Groq's `speak` cuts it.
+    """
+    pieces: list[str] = []
+    for sentence in sentences:
+        if pieces and len(pieces[-1]) + 1 + len(sentence) <= (first if len(pieces) == 1 else most):
+            pieces[-1] += " " + sentence
+        else:
+            pieces.append(sentence)
+    return pieces
 
 
 class OmniVoiceWorker:
@@ -562,10 +583,19 @@ class Speaker:
         audio = tts.generate(sentence, sid=voice_id, speed=speed)
         return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
 
+    @staticmethod
+    def _pieces(speech: _Speech) -> list[str]:
+        """What is made at a time: whole sentences, or for a Groq voice several joined together."""
+        source, name = split_voice(speech.voice)
+        if source in groq.VOICE_MODELS and name in groq.VOICE_MODELS[source][1] and all(speech.sentences):
+            return join_sentences(speech.sentences)
+        return speech.sentences
+
     def _make(self) -> None:
+        # Runs ahead of playback: while one piece plays, the next ones are being made.
         while True:
             speech = self._texts.get()
-            for sentence in speech.sentences:
+            for sentence in self._pieces(speech):
                 try:
                     with self._engine:
                         if speech.cancelled.is_set():
@@ -585,7 +615,32 @@ class Speaker:
 
     def _play(self) -> None:
         while True:
-            self._play_speech(self._sounds.get())
+            speech: _Speech | None = self._sounds.get()
+            while speech is not None:
+                self._play_speech(speech)
+                speech = self._next_soon()
+
+    def _next_soon(self) -> _Speech | None:
+        """After a reply, the next one if it comes within `LINGER_SECONDS`, played on the still open speaker.
+
+        When none comes, the speaker is closed. Returns None then, or when the speaker is closed already.
+        """
+        with self._output:
+            if self._stream is None:
+                return None
+        try:
+            return self._sounds.get(timeout=LINGER_SECONDS)
+        except queue.Empty:
+            with self._output:
+                self._close_output(wait=True)
+            return None
+
+    def _settle(self) -> None:
+        """Waits until the speaker has played the samples it still holds, keeping it open."""
+        with self._output:
+            latency = getattr(self._stream, "latency", 0) if self._stream is not None else 0
+        if isinstance(latency, (int, float)) and 0 < latency < 2:
+            time.sleep(latency)
 
     def _play_speech(self, speech: _Speech) -> None:
         started = False
@@ -617,8 +672,11 @@ class Speaker:
             log.exception("could not play speech")
             status = "failed"
         finally:
-            with self._output:
-                self._close_output(wait=not speech.cancelled.is_set() and status == "completed")
+            if speech.cancelled.is_set() or status != "completed":
+                with self._output:
+                    self._close_output()
+            else:
+                self._settle()  # "finished" still means the sound has been heard; the speaker stays open
             with self._lock:
                 self._pending.discard(speech)
                 if started:

@@ -40,6 +40,11 @@ VOICE_MODELS = {
     }),
 }
 MOST_LETTERS = 200  # Groq speaks at most this many letters per request
+# Groq pads every answer with silence: about 0.7 s before the words and 0.45 s after. Between
+# pieces that is a long hole, so it is cut down to a natural pause.
+QUIET = 0.005  # below this the sound counts as silence
+KEEP_BEFORE = 0.08  # seconds of the silence kept before the words, so soft first sounds stay
+KEEP_AFTER = 0.25  # and after them, as the pause before the next piece
 CREDENTIAL = "voice-hub/groq"
 AGENT = "voice-hub/1.0"  # some servers refuse Python's own name
 
@@ -174,6 +179,16 @@ def pieces(sentence: str) -> list[str]:
     return out
 
 
+def trim(samples: np.ndarray, rate: int) -> np.ndarray:
+    """Cuts Groq's silence around the words down to `KEEP_BEFORE` and `KEEP_AFTER`."""
+    loud = np.flatnonzero(np.abs(samples) > QUIET)
+    if len(loud) == 0:
+        return samples
+    start = max(0, loud[0] - int(rate * KEEP_BEFORE))
+    end = min(len(samples), loud[-1] + 1 + int(rate * KEEP_AFTER))
+    return samples[start:end]
+
+
 def speak(text: str, source: str, voice: str) -> tuple[np.ndarray, int]:
     """Text (any length) to sound, as (samples, sample rate). `source` is a name from VOICE_MODELS."""
     model, voices = VOICE_MODELS[source]
@@ -188,7 +203,7 @@ def speak(text: str, source: str, voice: str) -> tuple[np.ndarray, int]:
             if wav.getnchannels() > 1:
                 frames = frames.reshape(-1, wav.getnchannels()).mean(axis=1)
             rate = wav.getframerate()
-        parts.append(frames.astype(np.float32) / 32768)
+        parts.append(trim(frames.astype(np.float32) / 32768, rate))
     if not parts:
         return np.zeros(0, dtype=np.float32), rate
     return np.concatenate(parts), rate
