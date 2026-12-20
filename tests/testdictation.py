@@ -96,6 +96,18 @@ class DictationStopTest(unittest.TestCase):
         self.recorder._deliver("Last words.")
         self.recorder._typer.tap.assert_called_once_with(dictation.keyboard.KeyCode.from_vk(0x56))
 
+    def test_a_voice_request_leaves_the_clipboard_alone(self):
+        self.recorder.typing = False  # Mouse 4: the words go to a program, not to the cursor
+        self.recorder._deliver("Look at my screenshot.")
+        dictation.copy_text.assert_not_called()
+        self.recorder._typer.tap.assert_not_called()
+
+    def test_dictation_still_copies_the_whole_text(self):
+        self.recorder.typing = True
+        self.recorder.live = True
+        self.recorder._deliver("Typed words.")
+        dictation.copy_text.assert_called_once_with("Typed words.")
+
     def test_stop_keeps_mic_open_and_includes_speech_after_click(self):
         mic = self.start()
         self.recorder.stop()

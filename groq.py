@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 import wave
 from ctypes import wintypes
+from typing import Callable
 
 import numpy as np
 
@@ -59,6 +60,18 @@ class GroqLimit(GroqError):
     def __init__(self, message: str, retry_after: float | None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+# Told about every request for speech or text: report("groq-voice" or "groq-speech", None or the error).
+# The app sets it to its service status; by default nobody listens.
+report: Callable[[str, BaseException | None], None] = lambda service, error: None
+
+
+def _told(service: str, error: BaseException | None) -> None:
+    try:
+        report(service, error)
+    except Exception:
+        log.exception("could not report the status of %s", service)
 
 
 def retry_seconds(detail: str, header: str | None = None) -> float | None:
@@ -179,7 +192,12 @@ def transcribe(samples: np.ndarray, rate: int, model: str, language: str = "en")
         f'--{mark}\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
         "Content-Type: audio/wav\r\n\r\n"
     ).encode() + _wav(samples, rate) + f"\r\n--{mark}--\r\n".encode()
-    answer = _send("/audio/transcriptions", body, f"multipart/form-data; boundary={mark}", timeout=30)
+    try:
+        answer = _send("/audio/transcriptions", body, f"multipart/form-data; boundary={mark}", timeout=30)
+    except GroqError as error:
+        _told("groq-speech", error)
+        raise
+    _told("groq-speech", None)
     text = json.loads(answer).get("text", "")
     text = re.sub(r"[\[(][^\])]*[\])]", " ", text)  # notes like [BLANK_AUDIO] or (music)
     return " ".join(text.split())
@@ -220,7 +238,12 @@ def speak(text: str, source: str, voice: str) -> tuple[np.ndarray, int]:
     for piece in pieces(text):
         body = json.dumps({"model": model, "voice": voices.get(voice, voice),
                            "input": piece, "response_format": "wav"}).encode()
-        answer = _send("/audio/speech", body, "application/json", timeout=60)
+        try:
+            answer = _send("/audio/speech", body, "application/json", timeout=60)
+        except GroqError as error:
+            _told("groq-voice", error)
+            raise
+        _told("groq-voice", None)
         with wave.open(io.BytesIO(answer)) as wav:
             frames = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
             if wav.getnchannels() > 1:

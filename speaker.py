@@ -606,6 +606,14 @@ class Speaker:
         audio = tts.generate(sentence, sid=voice_id, speed=speed)
         return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
 
+    def hold_groq(self, seconds: float) -> None:
+        """Groq's limit is known to be used up (a check found it): replies use the stand-in for `seconds`."""
+        self._groq_until = max(self._groq_until, time.monotonic() + seconds)
+
+    def groq_works(self) -> None:
+        """Groq answered again (a check by the owner): the next reply asks it, without waiting out the hold."""
+        self._groq_until = 0.0
+
     def _stand_in_ready(self) -> bool:
         return self.fallback and kokoro_available()
 

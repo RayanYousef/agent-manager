@@ -19,7 +19,7 @@ Voice Hub is a Windows tray app that turns the owner's voice into text and text 
 | Press **Escape** while recording | Cancels: the recording stops and nothing is typed, copied or sent. Other apps do not see that Escape. |
 | Press **Escape** while the voice is talking | Stops the voice and drops what was still waiting to be said. Other apps do not see that Escape. A switch on the Voice page turns this off. The tray menu has "Stop the voice" too. |
 | Stop within 0.7 seconds of starting | Treated as a mistake and cancelled, the same as Escape. Adjust this on the Dictation page. |
-| Click **Mouse 4** (Back), speak, click again | A request: the text is not typed. It is sent to listening programs. |
+| Click **Mouse 4** (Back), speak, click again | A request: the text is not typed. It is sent to listening programs. The clipboard is never touched, so a screenshot copied there stays for the program. |
 | Tray icon, double-click | Opens the window. Closing the window keeps the app running. |
 
 While recording, Voice Hub shows a red "Dictating" sign, pauses media, mutes other sound, and raises the microphone to 100%. Each of these is a switch in the window.
@@ -31,6 +31,8 @@ The sign on the screen has a place (`sign_place`: six fixed places or "Where I d
 The voice loudness (`voice_loudness`, 100 to 1000%) lifts the quiet parts of the voice up to that much and holds the strong parts under the ceiling, so it gets louder without crackling (`louder` in speaker.py). The voice plays through the Windows default speaker, FxSound included; the owner wants it that way.
 
 A Groq voice is asked for sentences joined into pieces of up to 200 letters, the first piece short (`join_sentences`), and Groq's silence around each answer is cut to a short pause (`trim` in groq.py); one request per sentence left about 1.2 s of silence between sentences. After a reply the speaker stays open for `LINGER_SECONDS`, so a reply that follows plays on without closing and reopening it, and the other programs stay turned down for that long.
+
+The Home page's status card shows each online service as a pill (`service_status.py`): green up, amber on hold (Groq's limit is used up; the tooltip says when it should be back), red down, blue checking. Every real Groq request reports to it (`groq.report`); clicking a pill or Check now asks once with a tiny request, and does so 3 s after start. A voice found on hold puts the speaker's Groq hold on too, and a voice found working lifts it.
 
 When Groq cannot be used, `groq_fallback` speaks with the Kokoro voice of the same kind as the Groq voice (`GROQ_STAND_INS`: Austin is Michael, both male), never the default female voice. After Groq refuses for its limit it is not asked for at least 30 minutes (or as long as Groq says), after other failures for 2 minutes; the voice is chosen once per reply, so a reply never changes voice in the middle.
 

@@ -14,6 +14,7 @@ import os
 import secrets
 import sys
 import threading
+import time
 import winsound
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QPushButton,
     QScrollArea,
     QSlider,
     QStackedWidget,
@@ -58,9 +60,13 @@ from quiet import Quiet
 from settings import Settings
 from speaker import DEFAULT_VOICE, LINGER_SECONDS, SOURCE_NOTES, Speaker, join_voice, source_cost, split_voice, voice_names, voice_sources, voices_of
 import groq
+import service_status
 import shortcuts
 from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber, speech_models
+from service_status import NAMES as SERVICE_NAMES, VOICE as GROQ_VOICE, ServiceStatus
+from speaker import GROQ_LIMIT_HOLD_SECONDS
 from ui_widgets import (
+    TONES,
     WheelGuard,
     HERO,
     Badge,
@@ -234,6 +240,11 @@ class App:
         if ICON_PATH.is_file():
             qt.setWindowIcon(QIcon(str(ICON_PATH)))
 
+        # Whether Groq works, from every real request and from the owner's checks; shown on the Home page.
+        self._services = ServiceStatus()
+        groq.report = self._services.report
+        self._services.subscribe(lambda key: self._post(lambda key=key: self._on_service(key)))
+
         self._window = Window()
         self._build_window()
         if open_tab:
@@ -295,6 +306,58 @@ class App:
         self._mic_retry = QTimer()
         self._mic_retry.setSingleShot(True)
         self._mic_retry.timeout.connect(self._apply_microphone)
+        # "Back in 12 min" counts down, and a hold that ran out says so.
+        self._services_timer = QTimer()
+        self._services_timer.timeout.connect(lambda: [self._paint_service(key) for key in SERVICE_NAMES])
+        self._services_timer.start(30_000)
+        QTimer.singleShot(3000, lambda: self._check_services(list(SERVICE_NAMES)))  # one tiny request each
+
+    # ---- online services ----
+
+    SERVICE_TONES = {"up": "ok", "limited": "warning", "down": "problem", "checking": "checking"}
+    SERVICE_WORDS = {"up": "up", "limited": "on hold", "down": "down", "checking": "checking", "unknown": "not checked"}
+
+    @staticmethod
+    def _paint_pill(pill: QPushButton, tone: str | None) -> None:
+        fill, border, dot, color = TONES[tone] if tone else ("#202634", "#2E3648", "#6F7B91", "#9CA7BC")
+        pill.setStyleSheet(
+            f"QPushButton {{ background: {fill}; border: 1px solid {border}; border-radius: 9px; color: {color};"
+            " font-size: 11.5px; font-weight: 500; padding: 3px 10px; }"
+            f" QPushButton:hover {{ border-color: {dot}; }}"
+        )
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(dot))
+        painter.drawEllipse(2, 2, 12, 12)
+        painter.end()
+        pill.setIcon(QIcon(pixmap))
+
+    def _paint_service(self, key: str) -> None:
+        found = self._services.get(key)
+        pill = self._service_pills[key]
+        pill.setText(f"{SERVICE_NAMES[key]}: {self.SERVICE_WORDS[found.state]}")
+        pill.setToolTip(self._services.tooltip(key))
+        pill.setAccessibleName(pill.text())
+        self._paint_pill(pill, self.SERVICE_TONES.get(found.state))
+
+    def _on_service(self, key: str) -> None:
+        """A service's status changed. The voice also follows it: on hold while Groq's limit is used up."""
+        self._paint_service(key)
+        found = self._services.get(key)
+        if key == GROQ_VOICE and found.state == "limited":
+            left = (found.until - time.time()) if found.until else 0
+            self._speaker.hold_groq(max(GROQ_LIMIT_HOLD_SECONDS, left))
+        elif key == GROQ_VOICE and found.state == "up":
+            self._speaker.groq_works()
+
+    def _check_services(self, keys: list[str]) -> None:
+        """Ask each service once, off the window's thread. The answers come back through `report`."""
+        for key in keys:
+            if self._services.get(key).state != "checking":
+                threading.Thread(target=service_status.check, args=(self._services, key), daemon=True).start()
 
     def _post(self, work) -> None:
         """Run `work` on the window's thread. Safe to call from any thread."""
@@ -433,6 +496,28 @@ class App:
         self._hint = QLabel("Please wait a moment.")
         self._hint.setWordWrap(True)
         hero.addWidget(self._hint)
+        hero.addSpacing(10)
+        services = QHBoxLayout()
+        services.setSpacing(6)
+        services.addWidget(label("ONLINE", "group"))
+        self._service_pills: dict[str, QPushButton] = {}
+        for key, name in SERVICE_NAMES.items():
+            pill = QPushButton(name)
+            pill.setObjectName("servicePill")
+            pill.setCursor(Qt.PointingHandCursor)
+            pill.setIconSize(QSize(8, 8))
+            pill.clicked.connect(lambda _checked=False, key=key: self._check_services([key]))
+            self._service_pills[key] = pill
+            services.addWidget(pill)
+        services.addStretch(1)
+        again = QPushButton("Check now")
+        again.setObjectName("servicePill")
+        again.setCursor(Qt.PointingHandCursor)
+        again.setToolTip("Ask each online service once more whether it works.")
+        again.clicked.connect(lambda: self._check_services(list(SERVICE_NAMES)))
+        services.addWidget(again)
+        self._paint_pill(again, None)
+        hero.addLayout(services)
         self._wave = Waveform(self._level)
         self._wave_gap = QWidget()
         self._wave_gap.setFixedHeight(12)

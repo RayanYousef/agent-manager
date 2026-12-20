@@ -321,8 +321,10 @@ class Dictation:
 
         The clipboard is left alone while the user is still speaking. With live typing
         off, the text is then pasted in one go, so it appears at once and not key by key.
+        A voice request (nothing typed) never touches the clipboard: the owner may have
+        something there to show the program, such as a screenshot.
         """
-        if not text:
+        if not text or not self.typing:
             return
         copied = True
         try:
@@ -330,7 +332,7 @@ class Dictation:
         except OSError:
             copied = False
             log.exception("could not copy the text to the clipboard")
-        if not self.typing or self.live:
+        if self.live:
             return
         if not copied:
             self._typer.type(text)  # slower, but the text still arrives
