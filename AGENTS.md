@@ -32,6 +32,8 @@ The voice loudness (`voice_loudness`, 100 to 1000%) lifts the quiet parts of the
 
 A Groq voice is asked for sentences joined into pieces of up to 200 letters, the first piece short (`join_sentences`), and Groq's silence around each answer is cut to a short pause (`trim` in groq.py); one request per sentence left about 1.2 s of silence between sentences. After a reply the speaker stays open for `LINGER_SECONDS`, so a reply that follows plays on without closing and reopening it, and the other programs stay turned down for that long.
 
+When Groq cannot be used, `groq_fallback` speaks with the Kokoro voice of the same kind as the Groq voice (`GROQ_STAND_INS`: Austin is Michael, both male), never the default female voice. After Groq refuses for its limit it is not asked for at least 30 minutes (or as long as Groq says), after other failures for 2 minutes; the voice is chosen once per reply, so a reply never changes voice in the middle.
+
 Speech that is playing moves to the new default speaker and goes on (`swap_output` in speaker.py). With no microphone at all it shows a message instead of recording silence. It never records from the virtual cable.
 
 After a normal stop, Voice Hub keeps the microphone open for 500 ms by default. Set the delay on the Dictation page. The same setting applies to dictation and voice requests.

@@ -50,7 +50,27 @@ AGENT = "voice-hub/1.0"  # some servers refuse Python's own name
 
 
 class GroqError(OSError):
-    pass
+    retry_after: float | None = None
+
+
+class GroqLimit(GroqError):
+    """Groq refused because a rate or daily limit is used up. `retry_after` is in seconds, when Groq says."""
+
+    def __init__(self, message: str, retry_after: float | None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def retry_seconds(detail: str, header: str | None = None) -> float | None:
+    """How long Groq asks to wait, from "try again in 1h2m3.5s" or a Retry-After header."""
+    found = re.search(r"try again in ((?:\d+(?:\.\d+)?(?:ms|h|m|s))+)", detail)
+    if found:
+        units = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+        return sum(float(n) * units[u] for n, u in re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", found.group(1)))
+    try:
+        return float(header) if header else None
+    except ValueError:
+        return None
 
 
 # ---- the key, in the Windows password store ----
@@ -129,6 +149,9 @@ def _send(path: str, body: bytes, content_type: str, timeout: float) -> bytes:
             detail = detail[:200]
         if error.code == 401:
             raise GroqError("Groq did not accept the key. Check it on the Models page.") from None
+        if error.code == 429:
+            wait = retry_seconds(str(detail), error.headers.get("retry-after") if error.headers else None)
+            raise GroqLimit(f"Groq answered 429: {detail}", wait) from None
         raise GroqError(f"Groq answered {error.code}: {detail}") from None
     except OSError as error:
         raise GroqError(f"could not reach Groq: {getattr(error, 'reason', error)}") from None

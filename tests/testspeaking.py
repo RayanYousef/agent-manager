@@ -234,6 +234,53 @@ class SpeakingTest(unittest.TestCase):
         self.assertTrue(broken.aborted)
 
 
+AUSTIN = "Groq (English): Austin (male)"
+
+
+class GroqStandInTest(unittest.TestCase):
+    def setUp(self):
+        self.voice = speaker.Speaker()
+        self.addCleanup(self.voice.close)
+        self.voices_used = []
+        tts = type("Tts", (), {"generate": lambda _self, text, sid, speed: (
+            self.voices_used.append(sid), type("Audio", (), {"samples": [0.1] * 100, "sample_rate": 24000})())[1]})()
+        self.enterContext(patch.object(self.voice, "_load_kokoro", return_value=tts))
+        self.enterContext(patch.object(speaker, "kokoro_available", return_value=True))
+        self.enterContext(patch.object(speaker.sd, "OutputStream", return_value=AudioOutput()))
+
+    def test_every_groq_voice_has_a_stand_in_of_the_same_kind(self):
+        for name in speaker.groq.VOICE_MODELS["Groq (English)"][1]:
+            stand_in = speaker.kokoro_stand_in("Groq (English): " + name)
+            self.assertIn(stand_in[len(speaker.KOKORO):], speaker.KOKORO_VOICES)
+            self.assertEqual("(male)" in name, ", male)" in stand_in, name)
+        self.assertEqual(speaker.kokoro_stand_in(AUSTIN), speaker.KOKORO + "Michael (American, male)")
+
+    def test_a_used_up_limit_speaks_the_male_stand_in_and_holds_groq_back(self):
+        limit = speaker.groq.GroqLimit("Groq answered 429: try again in 5m", 300)
+        with patch.object(speaker.groq, "speak", side_effect=limit) as asked:
+            self.voice._make_one("The answer.", AUSTIN, 1.0)
+            self.assertEqual(self.voices_used, [speaker.KOKORO_VOICES["Michael (American, male)"]])
+            self.assertEqual(self.voice._voice_for(AUSTIN), speaker.KOKORO + "Michael (American, male)")
+            self.assertGreaterEqual(self.voice._groq_until - speaker.time.monotonic(), speaker.GROQ_LIMIT_HOLD_SECONDS - 5)
+            self.voice.say("On it.", voice=AUSTIN)
+            self.voice.say("Here is the longer answer. It has two sentences.", voice=AUSTIN)
+            for _ in range(100):
+                if len(self.voices_used) >= 3:
+                    break
+                speaker.time.sleep(0.02)
+        self.assertEqual(asked.call_count, 1)  # held back: no more requests that only end in a refusal
+        self.assertEqual(set(self.voices_used), {speaker.KOKORO_VOICES["Michael (American, male)"]})
+
+    def test_groq_is_asked_again_when_the_hold_is_over(self):
+        self.voice._groq_until = speaker.time.monotonic() - 1
+        self.assertEqual(self.voice._voice_for(AUSTIN), AUSTIN)
+
+    def test_groq_tells_how_long_to_wait(self):
+        self.assertEqual(speaker.groq.retry_seconds("Please try again in 24m24s. Need more?"), 1464)
+        self.assertEqual(speaker.groq.retry_seconds("no time given", "12"), 12)
+        self.assertIsNone(speaker.groq.retry_seconds("no time given"))
+
+
 class JoinSentencesTest(unittest.TestCase):
     def test_the_first_piece_is_short_and_the_rest_fill_up_to_the_limit(self):
         sentences = ["Okay."] + [f"Sentence {n} has a few more words in it." for n in range(12)]
