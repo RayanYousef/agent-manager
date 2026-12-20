@@ -93,6 +93,38 @@ class SpeakingTest(unittest.TestCase):
         self.assertEqual(self.synthesized.get(timeout=2), ("First.", OTHER, 1.2))
         self.assertEqual(self.synthesized.get(timeout=2), ("Second.", DEFAULT, 0.85))
 
+    def test_spoken_text_goes_to_the_chat_window_but_a_refused_request_does_not(self):
+        spoken = []
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = speak_server.start(self.voice, 0, "test-key", self.hub, on_spoken=spoken.append)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.assertEqual(self.post("/speak", {"text": "Your timer is running."})[0], 200)
+        self.assertEqual(self.post("/speak", {"text": "Hello.", "voice": "Missing"})[0], 400)
+        self.assertEqual(spoken, ["Your timer is running."])
+
+    def test_voice_off_plays_silence_and_voice_on_is_heard_at_once(self):
+        written = []
+        self.output.write = lambda samples: (written.append(float(np.abs(samples).max())), AudioOutput.write(self.output, samples))
+        self.voice.muted = True
+        self.output.allow_write.clear()
+        self.assertEqual(self.post("/speak", {"text": "Hello."})[0], 200)
+        self.assertTrue(self.output.writing.wait(2))  # the first piece is playing, at volume 0
+        self.voice.muted = False  # switched back on in the middle of the sentence
+        self.output.allow_write.set()
+        self.assertTrue(self.output.draining.wait(2))
+        self.assertEqual(written[0], 0.0)
+        self.assertGreater(written[-1], 0.0)
+        events = [self.events.get(timeout=2)["event"] for _ in range(2)]
+        self.assertEqual(events, ["speaking.started", "speaking.finished"])  # playback still ran as usual
+
+    def test_voice_off_keeps_the_chosen_loudness_for_later(self):
+        self.voice.loudness = 2.0
+        self.voice.muted = True
+        self.voice.muted = False
+        self.assertEqual(self.voice.loudness, 2.0)
+
     def test_unknown_voice_is_rejected(self):
         status, response = self.post("/speak", {"text": "Hello.", "voice": "Missing"})
         self.assertEqual(status, 400)

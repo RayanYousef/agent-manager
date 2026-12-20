@@ -23,7 +23,6 @@ It runs fully offline with local models. Online models from Groq are optional.
 - Speech models: SenseVoice, Parakeet, Whisper large v3 turbo (NVIDIA card), or Groq Whisper (online).
 - Voices: Kokoro, the voices built into Windows, OmniVoice (NVIDIA card), or Groq (online).
 - A local web API on `127.0.0.1` with a key: live events, speak, stop, synthesize to a file. See [docs/api.md](docs/api.md).
-- Optional: hide your voice from call apps while you dictate, through the VB-CABLE virtual microphone.
 
 ## Requirements
 
@@ -33,7 +32,6 @@ It runs fully offline with local models. Online models from Groq are optional.
 - **A microphone.**
 - **Disk space** for the models you pick: from about 600 MB (SenseVoice + Kokoro) to more than 10 GB (everything).
 - Optional: an **NVIDIA graphics card** (4 GB or more) for Whisper and OmniVoice.
-- Optional: **[VB-CABLE](https://vb-audio.com/Cable/)** to hide your voice from call apps while you dictate.
 - Optional: **[ffmpeg](https://ffmpeg.org/)** on the `PATH`, for sound files other than WAV from `POST /synthesize`.
 - Optional: a **[Groq](https://console.groq.com/)** API key for the online models.
 
@@ -119,7 +117,7 @@ Settings and logs are stored per user, **outside** the project, in `%LOCALAPPDAT
 
 **Groq (online models).** On the Models page, pick "Groq Whisper" for dictation or "Groq" as the voice source. Paste your key from console.groq.com. The key is stored in the Windows Credential Manager (as `voice-hub/groq`), never in a file. Recordings and text are sent to Groq while it is selected. The Groq voice needs its terms accepted once at console.groq.com.
 
-**Hiding your voice from calls (optional).** Install VB-CABLE. In Discord, Meet, Zoom or any call app, select **CABLE Output (VB-Audio Virtual Cable)** as the microphone. Leave Voice Hub running and turn on **Sound → Silence CABLE Output**. Voice Hub copies your real microphone into the cable and silences it while you dictate. A call app that uses your real microphone directly is not covered.
+**Calls.** Voice Hub does not touch what call apps hear: they use your real microphone, and you mute yourself in the call app while you dictate. (It used to route calls through the VB-CABLE virtual microphone; that is gone. If a call app is still set to **CABLE Output**, set it back to your microphone.)
 
 ## For programs and AI agents
 

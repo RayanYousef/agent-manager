@@ -41,6 +41,8 @@ from PySide6.QtWidgets import (
 )
 
 import audio_thread
+import mic_bridge
+import sounddevice as sd
 import mic_volume
 import speak_server
 from clipboard import copy_text
@@ -48,8 +50,9 @@ from dictation import Dictation
 from events import EventHub, post
 from icons import ICON_PATH, draw_icon
 from duck import Duck
-from mic_bridge import MicBridge, reload_devices
+from mic_bridge import MicMemory, reload_devices
 from caption import PLACES as CAPTION_PLACES, UNTIL_CLOSED, Caption
+from minichat import MiniChat
 from overlay import DROPPED, PLACES, Overlay
 from quiet import Quiet
 from settings import Settings
@@ -98,6 +101,7 @@ SIGN_NOT_MOVED = -100000  # the saved place of the sign when it was never dragge
 NO_MICROPHONE = "No microphone is connected."
 OUTPUTS = {"Speak out loud": "speak", "Show on screen, no sound": "show", "Speak and show": "both"}
 SILENT = "Show on screen, no sound"
+FOLLOW_WINDOWS = "Follow Windows (the default microphone)"
 CAPTION_TIMES = {"Long enough to read it": -1, "10 seconds": 10, "30 seconds": 30, "Until I close it": UNTIL_CLOSED}
 TABS = ("Home", "Shortcuts", "Models", "Dictation", "Sign", "Sound", "Voice", "Microphone", "Connections")
 OLD_TAB_NAMES = {"While dictating": "Dictation", "Speaking": "Voice"}  # names used before the tabs were regrouped
@@ -171,7 +175,8 @@ class App:
         self._mic_seen: int | None = None  # the microphone volume at the last check
         self._mic_before: int | None = None  # the volume before dictation raised it
         self._mic_changes: list[str] = []
-        self._bridge = MicBridge()
+        mic_bridge.preferred = self._settings.get("microphone") or ""  # before anything opens a microphone
+        self._bridge = MicMemory()  # the last moments of the microphone, for the sound before a recording
         self._bridge.start()
         self._hub = EventHub()
         self._speaker = Speaker(self._hub)
@@ -195,12 +200,20 @@ class App:
             if not shortcuts.valid(self._settings.get(key)):
                 self._settings.set(key, default)
         self._speaker.output = OUTPUTS.get(self._settings.get("voice_output"), "speak")
+        self._speaker.muted = bool(self._settings.get("voice_muted"))
         self._caption_open = False  # read by the keyboard hook, so Escape can close the text box
         self._caption = Caption()
         self._caption.place = self._settings.get("caption_place")
         self._caption.seconds = self._settings.get("caption_seconds")
         self._caption.on_closed = lambda: setattr(self, "_caption_open", False)
         self._speaker.on_text = lambda text: self._post(lambda: self._show_caption(text))
+        # The chat with the voice manager: what was said or typed, and the replies to it.
+        self._chat = MiniChat()
+        self._chat.on_send = lambda text: self._on_finished(text, False, from_chat=True)
+        self._chat.on_quiet = self._on_chat_quiet
+        self._caption.on_open_chat = self._chat.open_chat
+        self._caption.on_voice = self._set_voice
+        self._sync_voice()
         self._speak_error = ""
         if not self._settings.get("speak_key"):
             self._settings.set("speak_key", secrets.token_urlsafe(24))
@@ -208,7 +221,8 @@ class App:
             self._speaker.warm_up()
             try:
                 speak_server.start(self._speaker, self._settings.get("speak_port"), self._settings.get("speak_key"), self._hub,
-                                   self._shortcuts_in_words)
+                                   self._shortcuts_in_words,
+                                   on_spoken=lambda text: self._post(lambda: self._chat.add("manager", text)))
             except OSError as error:
                 log.exception("could not open the speak address")
                 self._speak_error = str(error)
@@ -243,6 +257,7 @@ class App:
         self._tray_toggle.triggered.connect(lambda: self._toggle())
         menu.addAction(self._tray_toggle)
         menu.addAction("Stop the voice", self._stop_voice)
+        menu.addAction("Chat with the voice manager", self._chat.open_chat)
         self._tray_silent = QAction("Silent: show replies as text", menu)
         self._tray_silent.setCheckable(True)
         self._tray_silent.setChecked(self._settings.get("voice_output") == SILENT)
@@ -276,6 +291,10 @@ class App:
         except Exception:
             log.exception("could not watch for sound devices being plugged in or pulled out")
         self._devices_timer.start(400)  # the first look
+        # A microphone chosen during a recording is switched to when the recording is over.
+        self._mic_retry = QTimer()
+        self._mic_retry.setSingleShot(True)
+        self._mic_retry.timeout.connect(self._apply_microphone)
 
     def _post(self, work) -> None:
         """Run `work` on the window's thread. Safe to call from any thread."""
@@ -661,7 +680,7 @@ class App:
         before_row.addWidget(before_value)
         starting.body.addLayout(before_row)
         starting.body.addWidget(label("Starting to talk a moment before the microphone opens no longer cuts the first word. "
-                                      "Needs the CABLE bridge; the sound stays in memory only.", "rowSub", wrap=True))
+                                      "The sound stays in memory only.", "rowSub", wrap=True))
         starting.body.addSpacing(6)
 
         def show_before(step: int) -> None:
@@ -766,11 +785,6 @@ class App:
         record = card("While I record")
         switch(record, "pause_media", "Pause music and videos", "They continue when you stop", first=True)
         switch(record, "mute_sound", "Mute all other sound", "Calls, games, and notifications")
-        switch(record, "hide_voice", "Silence CABLE Output",
-               "Choose CABLE Output in each call app. Physical mics stay live." if self._bridge.available
-               else "VB-CABLE unavailable. Physical mics stay live.", enabled=self._bridge.available)
-        switch(record, "warn_direct_mic", "Warn when apps bypass CABLE Output",
-               "When silencing the cable, check for other mic users at the start")
 
         talk = card("While the voice talks")
         lower = switch(talk, "lower_others", "Turn other programs down", "Music, videos and calls get quieter, then come back", first=True)
@@ -988,6 +1002,23 @@ class App:
 
     def _page_microphone(self) -> QWidget:
         page, column = self._page("The Windows volume of your microphone. Voice Hub can hold it steady when another program changes it.")
+
+        choice = Card("Microphone", margins=(18, 16, 18, 16))
+        row = QHBoxLayout()
+        row.addWidget(label("Use", "rowTitle"))
+        row.addStretch(1)
+        self._mic_menu = QComboBox()
+        self._mic_menu.setFixedWidth(320)
+        self._mic_menu.setToolTip("Pick one to keep it when a headset is plugged in. Follow Windows uses the Windows default microphone.")
+        self._mic_menu.activated.connect(lambda index: self._choose_microphone(self._mic_menu.itemData(index) or ""))
+        row.addWidget(self._mic_menu)
+        choice.body.addLayout(row)
+        choice.body.addSpacing(8)
+        self._mic_in_use = label("", "rowSub")
+        self._mic_in_use.setWordWrap(True)
+        choice.body.addWidget(self._mic_in_use)
+        column.addWidget(choice)
+        self._show_microphone()
 
         first = Card("Microphone level", margins=(18, 16, 18, 16))
         row = QHBoxLayout()
@@ -1209,7 +1240,7 @@ class App:
         """The voice started or ended: turn the other programs down, or back up."""
         if talking:
             self._duck_timer.stop()
-            if self._settings.get("lower_others"):
+            if self._settings.get("lower_others") and not self._speaker.muted:  # a muted voice needs no room
                 self._duck.begin(self._settings.get("others_volume"))
         else:
             self._duck_timer.start(400)  # the next sentence may follow at once: no up and down between them
@@ -1227,6 +1258,8 @@ class App:
         self._caption.close_now()
 
     def _show_caption(self, text: str) -> None:
+        if self._chat.isVisible():  # the reply is in the open chat already
+            return
         self._caption_open = True
         self._caption.title.setText("Voice reply  ·  sound is off" if self._speaker.output == "show" else "Voice reply")
         self._caption.show_text(text)
@@ -1240,6 +1273,8 @@ class App:
         if OUTPUTS[name] == "show":
             self._speaker.stop()  # going silent also silences what is playing now
         log.info("voice output: %s", name)
+        if hasattr(self, "_chat"):
+            self._sync_voice()
         if hasattr(self, "_tray_silent"):
             self._tray_silent.blockSignals(True)
             self._tray_silent.setChecked(name == SILENT)
@@ -1247,6 +1282,42 @@ class App:
         menu = getattr(self, "_output_menu", None)
         if menu is not None and menu.currentText() != name:
             menu.setCurrentText(name)
+
+    # ---- voice on and off ----
+    # The reply box's Voice button and the chat's Text only switch show the same thing: whether a
+    # reply is heard. Voice off keeps playing at volume 0, so on again is heard at once; Text only
+    # makes no sound at all, so it saves work but a reply in progress cannot come back.
+
+    def _voice_on(self) -> bool:
+        return self._speaker.output != "show" and not self._speaker.muted
+
+    def _sync_voice(self) -> None:
+        on = self._voice_on()
+        self._caption.set_voice(on)
+        self._chat.set_quiet(not on)
+
+    def _set_voice(self, on: bool) -> None:
+        """The reply box's Voice button: off plays speech at volume 0, on at the chosen loudness."""
+        self._settings.set("voice_muted", not on)
+        self._speaker.muted = not on
+        if on and self._speaker.output == "show":
+            self._set_output("Speak and show")  # out of Text only; the box keeps showing the replies
+        if self._speaker.busy:  # the other programs follow the voice at once
+            self._duck_timer.stop()
+            if on and self._settings.get("lower_others"):
+                self._duck.begin(self._settings.get("others_volume"))
+            elif not on:
+                self._duck.end()
+        self._sync_voice()
+
+    def _on_chat_quiet(self, quiet: bool) -> None:
+        """The chat's Text only switch."""
+        if quiet:
+            self._set_output(SILENT)
+            return
+        if self._settings.get("voice_output") == SILENT:
+            self._set_output("Speak out loud")
+        self._set_voice(True)
 
     def _test_voice(self) -> None:
         self._speaker.say("Hello. This is how I sound when I answer you. The timer is running.", interrupt=True)
@@ -1288,6 +1359,61 @@ class App:
         except Exception:
             log.exception("could not watch the microphone volume")
 
+    def _restart_mic_watch(self) -> None:
+        """Watch the volume of the microphone in use now, after it changed."""
+        try:
+            audio_thread.call(mic_volume.stop_listening)
+        except Exception:
+            log.exception("could not stop watching the old microphone")
+        self._mic_seen = None  # another microphone: its volume is not a change to report
+        self._start_mic_watch()
+
+    # ---- which microphone ----
+
+    def _choose_microphone(self, name: str) -> None:
+        """The Microphone menu: use this microphone by name, or the Windows default one ("")."""
+        self._settings.set("microphone", name)
+        mic_bridge.preferred = name
+        log.info("microphone: %s", name or "the Windows default")
+        self._apply_microphone()
+
+    def _apply_microphone(self) -> None:
+        if self._recording():
+            self._mic_retry.start(1000)  # the recording keeps its microphone; switch when it is over
+            return
+        self._bridge.stop()
+        self._bridge.start()
+        self._restart_mic_watch()
+        self._show_microphone()
+
+    def _show_microphone(self) -> None:
+        """Fill the Microphone menu with what is connected now, and say which one is in use."""
+        menu = getattr(self, "_mic_menu", None)
+        if menu is None:
+            return
+        try:
+            names = audio_thread.call(mic_volume.microphone_names)
+        except Exception:
+            log.exception("could not list the microphones")
+            names = []
+        chosen = self._settings.get("microphone") or ""
+        menu.blockSignals(True)
+        menu.clear()
+        menu.addItem(FOLLOW_WINDOWS, "")
+        for name in names:
+            menu.addItem(name, name)
+        if chosen and not any(mic_bridge.same_device(name, chosen) for name in names):
+            menu.addItem(f"{chosen} (not connected)", chosen)
+        menu.setCurrentIndex(max(0, menu.findData(chosen)) if chosen else 0)
+        menu.blockSignals(False)
+        try:
+            index = mic_bridge.real_microphone()
+            in_use = sd.query_devices(index)["name"] if index is not None else "none"
+        except Exception:
+            in_use = "unknown"
+        note = "" if not chosen or mic_bridge.same_device(in_use, chosen) else "  ·  the chosen one is not connected, so Windows' default is used"
+        self._mic_in_use.setText(f"In use now: {in_use}{note}")
+
     def _on_devices_settled(self) -> None:
         if not self._follow_devices():
             self._devices_timer.start(1000)  # recording now: try again when that is over
@@ -1320,9 +1446,9 @@ class App:
             except Exception:
                 log.exception("could not reload the sound devices")
             self._bridge.start()
-            self._mic_seen = None  # another microphone: its volume is not a change to report
-            self._start_mic_watch()
+            self._restart_mic_watch()
         self._devices_mark = mark
+        self._show_microphone()
         was_missing = self._no_microphone
         self._no_microphone = not audio_thread.call(mic_volume.has_microphone)
         if self._no_microphone:
@@ -1382,39 +1508,19 @@ class App:
             self._dictation.toggle(typing)  # keep silence through the stop delay
             return
 
-        # Guard the cable before device refresh, stream startup and the start tone.
-        self._bridge.hidden = self._settings.get("hide_voice")
-        try:
-            self._follow_devices()  # a headset plugged in a second ago must already work
-            if self._no_microphone:
-                winsound.Beep(300, 400)  # the same low tone as any failed start
-                return
-            self._dictation.live = self._settings.get("type_live")  # fixed for the whole recording
-            self._dictation.show_words = self._settings.get("show_indicator") and self._settings.get("show_words")
-            self._dictation.stop_delay_ms = self._settings.get("stop_delay_ms")
-            self._dictation.start_sound = bool(self._settings.get("start_sound"))
-            before = self._settings.get("catch_before_ms") / 1000
-            self._dictation.earlier_sound = lambda: self._bridge.recent(before, SAMPLE_RATE)
-            self._dictation.too_short_seconds = self._settings.get("short_seconds") if self._settings.get("ignore_short") else 0
-            self._dictation.keep_sound_at = LOG_DIR / "last-recording.wav" if self._settings.get("keep_last_sound") else None
-            self._dictation.toggle(typing)
-        finally:
-            if not self._dictation.recording:
-                self._bridge.hidden = False
-
-    def _check_call_privacy(self) -> None:
-        try:
-            users = audio_thread.call(mic_volume.direct_mic_users)
-        except Exception:
-            log.exception("could not check for direct microphone capture")
-            message = "Could not check microphone use. Check that calls use CABLE Output."
-        else:
-            if not users:
-                return
-            message = f"{', '.join(users)} may hear you. Select CABLE Output in your call app."
-        log.warning("Call privacy: %s", message)
-        self._post(lambda: self._tray.showMessage("Voice Hub microphone privacy", message,
-                                                 QSystemTrayIcon.MessageIcon.Warning))
+        self._follow_devices()  # a headset plugged in a second ago must already work
+        if self._no_microphone:
+            winsound.Beep(300, 400)  # the same low tone as any failed start
+            return
+        self._dictation.live = self._settings.get("type_live")  # fixed for the whole recording
+        self._dictation.show_words = self._settings.get("show_indicator") and self._settings.get("show_words")
+        self._dictation.stop_delay_ms = self._settings.get("stop_delay_ms")
+        self._dictation.start_sound = bool(self._settings.get("start_sound"))
+        before = self._settings.get("catch_before_ms") / 1000
+        self._dictation.earlier_sound = lambda: self._bridge.recent(before, SAMPLE_RATE)
+        self._dictation.too_short_seconds = self._settings.get("short_seconds") if self._settings.get("ignore_short") else 0
+        self._dictation.keep_sound_at = LOG_DIR / "last-recording.wav" if self._settings.get("keep_last_sound") else None
+        self._dictation.toggle(typing)
 
     def _on_speech_model(self, name: str) -> None:
         """The user picked another speech model: load it in the background, then switch."""
@@ -1465,12 +1571,17 @@ class App:
     def _shortcut(self) -> str:
         return "dictate" if self._dictation is None or self._dictation.typing else "assistant"
 
-    def _on_finished(self, text: str, typed: bool) -> None:
-        """A recording ended: tell the listeners, and deliver a Mouse 4 request to its address."""
+    def _on_finished(self, text: str, typed: bool, from_chat: bool = False) -> None:
+        """A recording ended: tell the listeners, and deliver a Mouse 4 request to its address.
+
+        A message typed in the chat window comes here too (`from_chat`), and goes out the same way.
+        """
         shortcut = "dictate" if typed else "assistant"
         body = self._hub.publish("speech.finished", shortcut=shortcut, text=text)
         if typed or not text:
             return
+        if not from_chat:  # the chat window shows its own typed messages already
+            self._post(lambda: self._chat.add("you", text))
         url = self._settings.get("send_to").strip()
         if not url:
             if not self._hub.listeners:
@@ -1480,8 +1591,6 @@ class App:
              lambda ok, detail: None if ok else self._post(lambda: self._show_error(f"Your request was not delivered: {detail}")))
 
     def _listen_start(self) -> None:
-        if self._bridge.hidden and self._settings.get("warn_direct_mic"):
-            threading.Thread(target=self._check_call_privacy, daemon=True).start()
         self._speaker.stop()  # never record the app's own voice
         self._hub.publish("listening.started", shortcut=self._shortcut())
         if self._settings.get("raise_mic_while_dictating"):
@@ -1490,10 +1599,7 @@ class App:
         self._quiet.begin(self._settings.get("pause_media"), self._settings.get("mute_sound"))
 
     def _listen_stop(self) -> None:
-        try:
-            self._quiet.end()
-        finally:
-            self._bridge.hidden = False
+        self._quiet.end()
         if self._settings.get("raise_mic_while_dictating"):
             before = self._settings.get("mic_level") if self._settings.get("keep_mic_level") else self._mic_before
             if before is not None:

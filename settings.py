@@ -27,15 +27,15 @@ DEFAULTS = {
     "keep_last_sound": True,  # keep the sound of the last recording, to examine a bad result
     "pause_media": True,
     "mute_sound": True,
-    "hide_voice": True,
-    "warn_direct_mic": True,
     "catch_before_ms": 750,  # sound kept from just before the click, so the first word is not cut; 0 is off
     "start_sound": True,  # a short tone when recording starts
     "voice_output": "Speak out loud",  # or "Show on screen, no sound" or "Speak and show"
+    "voice_muted": False,  # the reply box's Voice off: speech plays at volume 0
     "caption_place": "Bottom centre",  # where the text box appears
     "caption_seconds": -1,  # -1: time to read it; 0: until closed; else seconds
     "groq_fallback": True,  # Groq fails: use a local model instead
     "groq_at_end": True,  # Groq dictation: one request when recording stops, not one per sentence
+    "microphone": "",  # the microphone to use, by name; empty: the Windows default one
     "mic_level": 100,  # the microphone volume the user wants, 0 to 100
     "keep_mic_level": True,  # put the volume back when something else changes it
     "raise_mic_while_dictating": True,  # 100% while recording

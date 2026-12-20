@@ -76,8 +76,12 @@ def encode(samples: np.ndarray, rate: int, format_: str) -> bytes:
     return done.stdout
 
 
-def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda: {}) -> ThreadingHTTPServer:
-    """`shortcuts` returns the talk shortcuts in words, for GET /settings/shortcuts."""
+def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda: {},
+          on_spoken=lambda text: None) -> ThreadingHTTPServer:
+    """`shortcuts` returns the talk shortcuts in words, for GET /settings/shortcuts.
+
+    `on_spoken` gets the text of every accepted POST /speak, on the server's thread (for the chat window).
+    """
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args) -> None:  # keep the console quiet
             pass
@@ -217,6 +221,11 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
             speech_id = uuid4().hex
             sentences = speaker.say(text, interrupt=bool(body.get("interrupt", False)),
                                     voice=voice, speed=speed, speech_id=speech_id)
+            if sentences:
+                try:
+                    on_spoken(text)
+                except Exception:
+                    log.exception("could not pass the spoken text on")
             self._reply(200, {"ok": True, "sentences": sentences, "speech_id": speech_id})
 
     server = ThreadingHTTPServer((HOST, port), Handler)

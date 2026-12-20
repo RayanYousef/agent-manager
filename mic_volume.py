@@ -11,6 +11,7 @@ from typing import Callable
 import psutil
 
 import audio_thread
+import mic_bridge
 from comtypes import CLSCTX_ALL
 from pycaw.callbacks import AudioEndpointVolumeCallback, MMNotificationClient
 from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2
@@ -31,6 +32,9 @@ def _microphone():
             real.append(device)
     if not real:
         raise OSError("no microphone found")
+    for device in real:  # the one chosen in Voice Hub, when it is connected
+        if mic_bridge.same_device(audio_thread.device_name(device), mic_bridge.preferred):
+            return device
     try:
         default_id = AudioUtilities.GetMicrophone().GetId()
     except Exception:
@@ -53,6 +57,13 @@ def devices_mark() -> str:
         except Exception:
             parts.append("no default")
     return "|".join(parts)
+
+
+def microphone_names() -> list[str]:
+    """Names of the connected microphones, the virtual cable left out. Call on the sound thread."""
+    devices = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(CAPTURE, ACTIVE)
+    names = (audio_thread.device_name(devices.Item(index)) for index in range(devices.GetCount()))
+    return sorted(name for name in names if name and "CABLE" not in name)
 
 
 def switched_off_microphones() -> list[str]:
@@ -90,25 +101,6 @@ def _capture_sessions(device):
     sessions = manager.GetSessionEnumerator()
     for index in range(sessions.GetCount()):
         yield sessions.GetSession(index).QueryInterface(IAudioSessionControl2)
-
-
-def direct_mic_users() -> list[str]:
-    """Other apps capturing outside the protected cable, including the communications mic."""
-    devices = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(CAPTURE, ACTIVE)
-    names = set()
-    for index in range(devices.GetCount()):
-        device = devices.Item(index)
-        if audio_thread.device_name(device).startswith("CABLE Output (VB-Audio Virtual Cable)"):
-            continue
-        for control in _capture_sessions(device):
-            pid = control.GetProcessId()
-            if not pid or pid == os.getpid() or control.GetState() != SESSION_ACTIVE:
-                continue
-            try:
-                names.add(psutil.Process(pid).name())
-            except (psutil.Error, OSError):
-                names.add("another app")
-    return sorted(names)
 
 
 def apps_using_microphone() -> tuple[list[str], list[str]]:

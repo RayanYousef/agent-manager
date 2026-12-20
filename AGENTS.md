@@ -22,7 +22,7 @@ Voice Hub is a Windows tray app that turns the owner's voice into text and text 
 | Click **Mouse 4** (Back), speak, click again | A request: the text is not typed. It is sent to listening programs. |
 | Tray icon, double-click | Opens the window. Closing the window keeps the app running. |
 
-While recording, Voice Hub shows a red "Dictating" sign, pauses media, mutes other sound, raises the microphone to 100% and silences CABLE Output for calls routed through it. Each of these is a switch in the window.
+While recording, Voice Hub shows a red "Dictating" sign, pauses media, mutes other sound, and raises the microphone to 100%. Each of these is a switch in the window.
 
 Windows tells Voice Hub when a microphone or speaker is plugged in, pulled out, turned on or off, or made the default (`listen_devices` in mic_volume.py; nothing checks on a timer). Voice Hub also looks once before each recording (`_follow_devices` in app.py). On a change it reloads the device list and moves to the default microphone. The window has a list of pages on the left: Home, then Dictation, Sign, Sound, Voice, Microphone, Connections. One topic per page; a new setting goes on the page of the thing it changes. The mouse wheel changes a slider or a list only after a click on it (`WheelGuard` in ui_widgets.py); before that it scrolls the page.
 
@@ -90,7 +90,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | [speak_server.py](./speak_server.py) | The local web API. |
 | [events.py](./events.py) | Outgoing events: the live stream and delivery to an address. |
 | [quiet.py](./quiet.py) | Pauses media and mutes sound, and restores them. |
-| [mic_bridge.py](./mic_bridge.py) | Copies the real microphone to the VB-CABLE virtual microphone, silent while recording. |
+| [mic_bridge.py](./mic_bridge.py) | Picks the real microphone (the one chosen on the Microphone page, else the Windows default) and keeps its last moments in memory for the sound before a recording. Sends nothing to any other device. |
 | [groq.py](./groq.py) | Groq online models: speech to text (`whisper-large-v3-turbo`) and voice (`canopylabs/orpheus-v1-english`, 200 letters per request). The key lives in Windows Credential Manager as `voice-hub/groq`, never in settings.json. Chosen on the Models page; `groq_fallback` uses a local model when Groq fails. Picking Groq unloads the local model (Kokoro is dropped from memory, OmniVoice and Whisper helpers are stopped). |
 | [duck.py](./duck.py) | Turns other programs down while the voice talks, and back up after. Settings `lower_others` and `others_volume` (Sound page). Old levels are kept in `volume-state.json` until restored. |
 | [mic_volume.py](./mic_volume.py) | Microphone volume: read, set, and watch for changes. |
@@ -120,5 +120,5 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 - The talk shortcuts are settings (`dictate_button`, `request_button`; Shortcuts page, see [shortcuts.py](./shortcuts.py)). Defaults: Mouse 5 dictates, Mouse 4 sends a request. A shortcut button or key no longer reaches other programs while the app runs. Whatever the buttons are, `speech.finished` keeps `shortcut: "dictate"` or `"assistant"`. `GET /settings/shortcuts` returns them in words.
 - Typing does not reach windows that run as administrator.
 - OmniVoice needs almost all of a 4 GB graphics card and about 30 seconds to start.
-- Only CABLE Output is silenced, before device refresh through recording stop. Physical inputs bypass it. With hide_voice and warn_direct_mic enabled, direct_mic_users checks all active capture endpoints once at recording start and warns via the tray.
+- Voice Hub never changes what call apps hear. The VB-CABLE bridge, `hide_voice` and `warn_direct_mic` were removed: the owner mutes the call app instead. A virtual cable that is still installed is never recorded from.
 - Models and engines are not in version history. See [docs/models.md](./docs/models.md).

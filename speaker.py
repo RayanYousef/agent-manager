@@ -331,6 +331,9 @@ class Speaker:
         self.voice = DEFAULT_VOICE
         self.speed = 1.0
         self.loudness = 1.0  # 1.0 is the voice model's own level, which is quiet next to music
+        # Voice off: speech still plays, at volume 0, so switching it back on is heard at once.
+        # Read for every small piece, and `loudness` is left as it is for when it comes back.
+        self.muted = False
         self.fallback = True  # with Groq: speak with Kokoro when Groq cannot be reached
         # "speak": out loud. "show": no sound, the text goes to `on_text` (for meetings). "both".
         self.output = "speak"
@@ -606,7 +609,8 @@ class Speaker:
                     if speech.cancelled.is_set():
                         break
                     piece = slice(offset, offset + CHUNK)
-                    self._write(louder(samples[piece], level[piece], self.loudness), rate)
+                    sound = louder(samples[piece], level[piece], self.loudness)
+                    self._write(np.zeros_like(sound) if self.muted else sound, rate)
             if speech.synthesis_failed:
                 status = "failed"
         except Exception:
