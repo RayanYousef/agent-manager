@@ -47,6 +47,7 @@ def style_sheet(chevron: Path) -> str:
     QLabel#strong {{ color: #F3F5F8; font-size: 13px; font-weight: 600; }}
     QLabel#heading {{ color: #F3F5F8; font-size: 16px; font-weight: 600; }}
     QLabel#quiet {{ color: #7B869E; font-size: 12px; }}
+    QLabel#strong:disabled, QLabel#value:disabled, QLabel#quiet:disabled, QLabel#tick:disabled {{ color: #566075; }}
     QLabel#tick {{ color: #6F7B91; font-size: 11px; }}
     QLabel#value {{ color: #60A5FA; font-size: 13px; font-weight: 600; }}
     QLabel#footer {{ color: #6F7B91; font-size: 11px; }}

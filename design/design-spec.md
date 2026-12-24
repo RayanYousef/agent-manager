@@ -251,7 +251,7 @@ A window of its own, like a video call on a dark screen. It replaces the reply b
 
 **Text:** messages and questions `16 px`, task names `15 px`, their news `14 px`, small facts `13 px`; never smaller. Always plain text.
 
-**Small view:** `408 px` wide, as high as its text, at most 40% of the screen for the text. From top to bottom: header (dot, name, mood, voice on or off, Open, close), the character (`328 px`), the task name, the text, and the buttons, which never scroll away. Dragged by its header.
+**Small view:** `408 px` wide, as high as its text, at most 40% of the screen for the text. From top to bottom: header (dot, name, mood, voice on or off, Open, close), the character (`328 px`), the task name, the text, and the buttons, which never scroll away. Dragged by its header. A reply never closes while the voice speaks, is being made or waits in the queue, and stays at least 3 seconds after it.
 
 **Full view:** `920 × 690 px` at first, at least `700 × 520 px`. Left: tabs *Tasks* (Problem, Needs you, Working, Done today, Stopped today; a card with a `3 px` stripe in the colour of its state, a click opens it) and *Messages* (the owner's in blue, moved to the right). Right: the character, and below it the question or the last reply. Bottom: a text box and Send.
 

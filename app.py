@@ -56,7 +56,7 @@ from duck import Duck
 from mic_bridge import MicMemory, reload_devices
 import characters
 from assistant_board import AssistantStore, expected
-from assistant_window import DROPPED as VIEW_DROPPED, PLACES as VIEW_PLACES, UNTIL_CLOSED, Assistant
+from assistant_window import DROPPED as VIEW_DROPPED, PLACES as VIEW_PLACES, Assistant
 from overlay import DROPPED, PLACES, Overlay
 from quiet import Quiet
 from settings import Settings
@@ -122,7 +122,7 @@ OUTPUTS = {"Speak out loud": "speak", "Show on screen, no sound": "show", "Speak
 SILENT = "Show on screen, no sound"
 NO_CHARACTER = "No character"
 FOLLOW_WINDOWS = "Follow Windows (the default microphone)"
-CAPTION_TIMES = {"Long enough to read it": -1, "10 seconds": 10, "30 seconds": 30, "Until I close it": UNTIL_CLOSED}
+CAPTION_TIMES = {"Long enough to read it": -1, "10 seconds": 10, "30 seconds": 30}
 # The menu on the left. A page with several topics has tabs on top; see `_page_...` for what each holds.
 TABS = ("Home", "Dictation", "Voice", "Models", "Sound and mic", "Connections")
 TAB_ICONS = ("home", "mic", "voice", "sliders", "speaker", "plug")
@@ -1004,11 +1004,24 @@ class App:
         window.on_moved = self._on_view_dropped
         window.on_full_moved = lambda place: self._settings.set("assistant_full", place)
         window.on_showing = lambda on: setattr(self, "_reply_open", on)
+        window.voice_busy = self._voice_coming
+        self._read_reply_time()
         window.seconds = self._settings.get("caption_seconds")
+        window.auto_close = bool(self._settings.get("caption_auto_close"))
         window.set_place(self._settings.get("caption_place"), (self._settings.get("caption_x"), self._settings.get("caption_y")))
         window.set_effects(bool(self._settings.get("assistant_effects")))
         window.full.put(self._settings.get("assistant_full"))
         self._load_character()
+
+    def _voice_coming(self) -> bool:
+        """A reply is heard, being made, or waits in the queue. Voice off and text only are no voice to wait for."""
+        return self._speaker.busy and not self._speaker.muted and self._speaker.output != "show"
+
+    def _read_reply_time(self) -> None:
+        """"Until I close it" was a time of 0 seconds; now it is the switch "Close by itself", turned off."""
+        if self._settings.get("caption_seconds") == 0:
+            self._settings.set("caption_auto_close", False)
+            self._settings.set("caption_seconds", -1)
 
     def _tell_program(self, action: str, **fields) -> bool:
         """A button in the assistant window. False when no program is listening."""
@@ -1226,15 +1239,19 @@ class App:
             self._settings.set("caption_seconds", CAPTION_TIMES[name])
             self._assistant.seconds = CAPTION_TIMES[name]
 
-        for title, items, current, on_pick in (
-                ("Where the text appears", VIEW_PLACES, self._settings.get("caption_place"), on_place),
-                ("How long it stays", CAPTION_TIMES, shown_time, on_time)):
-            output.body.addWidget(divider())
-            row = ChoiceRow(title, items, current)
-            row.picked.connect(on_pick)
-            output.body.addWidget(row)
-            if title.startswith("Where"):
-                self._place_menu = row.menu
+        output.body.addWidget(divider())
+        where = ChoiceRow("Where the text appears", VIEW_PLACES, self._settings.get("caption_place"))
+        self._place_menu = where.menu
+        where.picked.connect(on_place)
+        output.body.addWidget(where)
+        closes = switch(output, "caption_auto_close", "Close by itself",
+                        "After the voice has finished. Off: a reply stays until you close it")
+        stays = ChoiceRow("How long it stays", CAPTION_TIMES, shown_time)
+        stays.picked.connect(on_time)
+        stays.setEnabled(bool(self._settings.get("caption_auto_close")))
+        closes.toggled.connect(stays.setEnabled)
+        closes.toggled.connect(self._assistant.set_auto_close)
+        output.body.addWidget(stays)
 
         look = card("Character")
         who = ChoiceRow("Character", [], "", "The picture in the assistant window. Its colour shows the mood. "

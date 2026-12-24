@@ -39,7 +39,8 @@ DEFAULTS = {
     "assistant_character": "",  # a folder in assets/characters; empty: the first one found; "none": no character
     "assistant_effects": True,  # the character and its lights move
     "assistant_words": True,  # the assistant's list of words helps the speech model
-    "caption_seconds": -1,  # -1: time to read it; 0: until closed; else seconds
+    "caption_seconds": -1,  # how long a reply stays: -1: time to read it; else seconds. Never shorter than the voice
+    "caption_auto_close": True,  # False: a reply stays until the owner closes it (once saved as caption_seconds 0)
     "groq_fallback": True,  # a voice or speech model fails: go down the fallback order (the chains below)
     # The voices tried in order when the one a reply asks for cannot be used (speaker.DEFAULT_VOICE_CHAIN).
     "voice_chain": ["Groq (English): Austin (male)", "Kokoro: Michael (American, male)"],

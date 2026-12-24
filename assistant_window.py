@@ -1,7 +1,8 @@
 """The assistant window: a small view that comes by itself, and a full view the owner opens.
 
 - `SmallView` shows what the manager says and its open question. It stays on top and never takes the
-  keyboard focus. A reply closes after a reading time; a question stays until it is answered or closed.
+  keyboard focus. A reply closes after a reading time, but never before the voice has finished; a question
+  stays until it is answered or closed.
 - `FullView` has the tasks, all messages, the character, and a box to type in.
 - `Assistant` holds both together: it chooses the mood and decides what is shown where.
 
@@ -35,7 +36,9 @@ FULL_LEAST = QSize(700, 520)
 KEPT = 4  # replies shown at once in the small view
 DROPPED = "Where I dropped it"
 PLACES = ("Bottom centre", "Top centre", "Bottom right", "Top right", DROPPED)
-UNTIL_CLOSED = 0  # `seconds` value: stay until closed
+AFTER_VOICE_SECONDS = 3  # a reply stays at least this long after the voice has finished
+VOICE_SILENT_SECONDS = 200  # a voice that gives no sign of life for this long hangs (the slowest one starts in 180)
+WATCH_MS = 200  # how often the voice is looked at while a reply is on screen
 EDIT, AGAIN = "edit", "again"  # choices of a question that Voice Hub handles itself
 ANSWER_MS = 10_000  # after this long an answer that changed nothing may be given again
 
@@ -421,6 +424,8 @@ class SmallView(Panel):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.timed_out)
         self._wait_ms = 0
+        self._held = False  # the voice is not finished: no time counts
+        self._over = False  # the mouse is over the window
         self.question_box: QuestionBox | None = None
 
     def _dismiss(self) -> None:
@@ -434,12 +439,18 @@ class SmallView(Panel):
             self.closed.emit()
 
     def wait(self, ms: int) -> None:
-        """Close after this long; 0: stay."""
+        """Close after this long; 0: stay. With the mouse over it, the time begins when the mouse leaves."""
         self._wait_ms = ms
-        if ms:
+        self._held = False
+        if ms and not self._over:
             self._timer.start(ms)
         else:
             self._timer.stop()
+
+    def hold(self) -> None:
+        """Stay until `wait` is called again: the voice is still speaking, or about to."""
+        self._held = True
+        self._timer.stop()
 
     @property
     def waiting(self) -> bool:
@@ -527,11 +538,17 @@ class SmallView(Panel):
 
     # The mouse over the window means it is being read: wait, then give a few more seconds.
     def enterEvent(self, event) -> None:
+        self._over = True
         self._timer.stop()
         super().enterEvent(event)
 
+    def hideEvent(self, event) -> None:
+        self._over = False  # a hidden window may never hear that the mouse left
+        super().hideEvent(event)
+
     def leaveEvent(self, event) -> None:
-        if self._wait_ms and self.isVisible():
+        self._over = False
+        if self._wait_ms and not self._held and self.isVisible():
             self._timer.start(max(3000, self._wait_ms // 3))
         super().leaveEvent(event)
 
@@ -1025,7 +1042,14 @@ class Assistant(QObject):
         self.on_quiet: Callable[[bool], None] = lambda on: None
         self.on_moved: Callable[[int, int], None] = lambda x, y: None  # the small view was dropped somewhere
         self.on_full_moved: Callable[[list], None] = lambda place: None
-        self.seconds = -1  # -1: reading time of the text; 0: until closed; more: that many seconds
+        self.voice_busy: Callable[[], bool] = lambda: False  # a reply is spoken, being made, or waits in the queue
+        self.seconds = -1  # how long a reply stays: -1 the reading time of its text, more: that many seconds
+        self.auto_close = True  # False: a reply stays until the owner closes it
+        self._voice_level = voice_level
+        self._read_until = 0.0  # time.monotonic() until which the newest reply stays, whatever the voice does
+        self._waited = False  # the reply on screen is held by the voice
+        self._sign: tuple | None = None  # the last sign of life of the voice, and when it came
+        self._sign_at = 0.0
         self.on_showing: Callable[[bool], None] = lambda on: None  # a reply is on screen, so Escape may close it
         self.program = False  # some program is listening for requests
         self._fresh = False  # and it sent its board since it came
@@ -1044,7 +1068,7 @@ class Assistant(QObject):
             view.chosen.connect(self._answer)
         self.small.open_full.connect(self.open_full)
         self.small.dismissed.connect(self._dismissed)
-        self.small.timed_out.connect(self.end_replies)
+        self.small.timed_out.connect(self._timed_out)
         self.small.closed.connect(self._paint_mood)
         self.small.moved.connect(lambda x, y: self.on_moved(x, y))
         self.full.refill = self.refresh
@@ -1056,6 +1080,9 @@ class Assistant(QObject):
         self._again = QTimer(self)
         self._again.setSingleShot(True)
         self._again.timeout.connect(self._answer_again)
+        self._watch = QTimer(self)  # runs only while a reply that closes by itself is on screen
+        self._watch.setInterval(WATCH_MS)
+        self._watch.timeout.connect(self._look)
         self.set_character(None)
         self.refresh()
 
@@ -1165,10 +1192,65 @@ class Assistant(QObject):
         self._fill_small()
         self.small.appear()
         self._paint_mood()
-        self.small.wait(0 if self.seconds == UNTIL_CLOSED else int(1000 * (reading_seconds(text) if self.seconds < 0 else self.seconds)))
+        self._begin_time()
+
+    # ---- when a reply goes ----
+    # Its time counts from the moment it is shown. The voice may need longer: to be made, to wait for the
+    # reply before it, to speak. So nothing closes while there is a voice, and for a moment after it.
+
+    def _begin_time(self) -> None:
+        """The newest reply gets its full time, or none when replies stay until they are closed."""
+        self._waited = False
+        if not self.auto_close:
+            self._watch.stop()
+            self.small.wait(0)
+            return
+        text = self._replies[-1][1]
+        self._read_until = time.monotonic() + (reading_seconds(text) if self.seconds < 0 else self.seconds)
+        self._watch.start()
+        self._count()
+        self._look()
+
+    def _count(self, least: float = 0) -> None:
+        self.small.wait(max(1, round(1000 * max(least, self._read_until - time.monotonic()))))
+
+    def _look(self) -> None:
+        """Hold the reply while there is a voice, and let the time go on when it has finished."""
+        if not self.showing_reply or not self.auto_close:
+            self._watch.stop()
+        elif self._voice_alive():
+            self._waited = True
+            self.small.hold()
+        elif self._waited:
+            self._waited = False
+            self._count(AFTER_VOICE_SECONDS)
+
+    def _voice_alive(self) -> bool:
+        """The voice is not finished. One that hangs, with no change at all for minutes, counts as finished."""
+        if not self.voice_busy():
+            self._sign = None
+            return False
+        now, sign = time.monotonic(), (self._talking, round(self._voice_level(), 3), len(self._replies))
+        if sign != self._sign:
+            self._sign, self._sign_at = sign, now
+        return now - self._sign_at < VOICE_SILENT_SECONDS
+
+    def _timed_out(self) -> None:
+        self._look()  # the voice may have begun since the last look
+        if not self._waited:
+            self.end_replies()
+
+    def set_auto_close(self, on: bool) -> None:
+        """The owner's switch. It counts for a reply on the screen too."""
+        if on != self.auto_close:
+            self.auto_close = on
+            if self.showing_reply:
+                self._begin_time()
 
     def end_replies(self) -> None:
         """The replies were read, or the voice was stopped. An open question stays."""
+        self._watch.stop()
+        self._waited = False
         self._replies = []
         self._silent_mood = ""
         if self._waiting_question() is None:

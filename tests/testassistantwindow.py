@@ -80,7 +80,7 @@ class AssistantTest(unittest.TestCase):
         self.assertFalse(self.small._timer.isActive())
         QApplication.sendEvent(self.small, QEvent(QEvent.Leave))
         self.assertAlmostEqual(self.small._timer.interval(), 10_000, delta=100)
-        self.window.seconds = 0
+        self.window.set_auto_close(False)
         self.window.show_reply(SHORT)
         self.assertFalse(self.small._timer.isActive())
 
