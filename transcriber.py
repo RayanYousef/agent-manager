@@ -29,6 +29,7 @@ import sherpa_onnx
 
 import groq
 import speech_options
+from assistant_board import expected
 from speech_options import EGYPTIAN_OPTIONS, GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS, WHISPER_OPTIONS, Option
 
 SAMPLE_RATE = 16000
@@ -333,9 +334,10 @@ def _stop_with_app(process: subprocess.Popen) -> None:
 
 class Transcriber:
     options: dict = {}  # what the owner changed, for every model: {model key: {option: value}}
+    expected_words: list = []  # the list from the assistant: [{"word": ...}], the most important first
     _refused: dict | None = None  # values this model could not work with; it runs on its defaults instead
 
-    def __init__(self, model: str = DEFAULT_SPEECH_MODEL, options: dict | None = None) -> None:
+    def __init__(self, model: str = DEFAULT_SPEECH_MODEL, options: dict | None = None, words: list | None = None) -> None:
         root = model_root()
         model = OLD_NAMES.get(model, model)
         if model not in SPEECH_MODELS:
@@ -348,6 +350,7 @@ class Transcriber:
                 raise FileNotFoundError(f"Speech model file is missing: {path}")
         self.model = model
         self.options = options or {}
+        self.expected_words = words or []
 
         self._whisper: WhisperHelper | None = None
         self._recognizer = None
@@ -388,8 +391,18 @@ class Transcriber:
 
     def values(self) -> dict[str, Any]:
         """The values to run with now: what the owner chose, or the defaults when the model refused that."""
-        chosen = speech_options.values(self._about.options, self.options.get(self._about.key))
+        chosen = self._chosen()
         return self._defaults() if chosen == self._refused else chosen
+
+    def _chosen(self) -> dict[str, Any]:
+        """The owner's own settings, with the assistant's words behind the owner's when the model takes words."""
+        chosen = speech_options.values(self._about.options, self.options.get(self._about.key))
+        if self.expected_words and "words" in chosen:
+            words = self.expected_words
+            if self._about.engine == "parakeet":  # it knows English letters only
+                words = [word for word in words if word["word"].isascii()]
+            chosen["words"] = expected(chosen["words"], words, speech_options.MOST_LETTERS, speech_options.MOST_PIECES)
+        return chosen
 
     def _defaults(self) -> dict[str, Any]:
         return speech_options.defaults(self._about.options)
@@ -397,13 +410,14 @@ class Transcriber:
     @property
     def settings_refused(self) -> bool:
         """True while the model runs on its defaults because it could not work with the chosen settings."""
-        return self._refused is not None and self._refused == speech_options.values(
-            self._about.options, self.options.get(self._about.key))
+        return self._refused is not None and self._refused == self._chosen()
 
-    def needs_reload(self, options: dict | None = None) -> bool:
+    def needs_reload(self, options: dict | None = None, words: list | None = None) -> bool:
         """Whether the settings hold something this model only reads while it loads."""
         if options is not None:
             self.options = options
+        if words is not None:
+            self.expected_words = words
         return load_arguments(self._about.engine, self.values()) != self._loaded
 
     def _load(self, values: dict[str, Any]) -> None:
@@ -584,12 +598,12 @@ class Transcriber:
             return self._recognize_own(samples)
         # Each fallback runs with its own settings. A change that needs loading is picked up here.
         backup = self._backups.get(name)
-        if backup is not None and backup.needs_reload(self.options):
+        if backup is not None and backup.needs_reload(self.options, self.expected_words):
             self._backups.pop(name).close()
             backup = None
         if backup is None:
             log.info("loading %s as a fallback", name)
-            backup = self._backups[name] = Transcriber(name, self.options)
+            backup = self._backups[name] = Transcriber(name, self.options, self.expected_words)
         return backup._recognize_own(samples, self.on_trouble)
 
     def _recognize_own(self, samples: np.ndarray, on_trouble: Callable[[str], None] | None = None) -> str:

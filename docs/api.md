@@ -42,10 +42,11 @@ A comment line (`: still here`) arrives every 15 seconds to keep the connection 
 | --- | --- | --- |
 | `listening.started` | A recording begins. | `shortcut` |
 | `speech.sentence` | One sentence is finished, during the recording. | `shortcut`, `text` |
-| `speech.finished` | The recording stopped and its transcript is ready. | `shortcut`, `text` (the whole recording, or empty if nothing was said) |
+| `speech.finished` | The recording stopped and its transcript is ready, or a message was typed in the assistant window. | `shortcut`, `text` (the whole recording, or empty if nothing was said), `input` (`spoken` or `typed`: typed text is spelled as meant) |
 | `speech.cancelled` | The owner pressed Escape or the recording was too short. This ends the recording. | `shortcut` |
 | `speaking.started` | The first audio for a request starts playing. | `speech_id`, `voice` |
 | `speaking.finished` | Playback for that request ends. | `speech_id`, `voice`, `status` |
+| `assistant.action` | The owner pressed a button in the assistant window. | `action` and more, see [the assistant window](#the-assistant-window) |
 
 `shortcut` says which button was used:
 
@@ -84,7 +85,7 @@ POST <send_to>
 Content-Type: application/json
 X-Voice-Key: <the same key>
 
-{"event": "speech.finished", "time": 1765262400.1, "shortcut": "assistant", "text": "Start my Hubstaff timer."}
+{"event": "speech.finished", "time": 1765262400.1, "shortcut": "assistant", "text": "Start my Hubstaff timer.", "input": "spoken"}
 ```
 
 - Check `X-Voice-Key` to be sure the call comes from Voice Hub.
@@ -106,6 +107,7 @@ Says a text through the speakers. Returns at once; the speech plays in the backg
 - Supply a `voice` name from `GET /voices` to choose a voice for this request. An unknown name returns HTTP 400.
 - When the owner has switched on "Read Arabic text with an Arabic voice", Arabic text is read by that voice, whatever `voice` says. The same goes for `POST /synthesize`.
 - Supply a positive `speed` multiplier for this request. A value of 1.0 is normal speed, just like in `POST /synthesize`.
+- Optional, for the assistant window: `task` (the name of the task this is about), `mood` (the face while it is spoken, one of the moods below) and `message_id` (the same id as in the `messages` of the board, so the reply is not shown twice).
 - Each omitted option uses the corresponding setting in the window.
 - The response is `{"ok": true, "sentences": 1, "speech_id": "<id>"}`. It confirms the request was accepted. Use the matching events to track playback.
 
@@ -170,6 +172,66 @@ A voice name is `<source>: <voice>`. The sources:
 - `available`: at least one voice is installed.
 - `event_listeners`: how many programs are connected to `/events`.
 
+## The assistant window
+
+A program that manages work for the owner can show it in Voice Hub: its tasks, its open questions and the messages of both sides. Voice Hub knows nothing about the tasks; it shows what it gets. Without such a program the window is a plain chat.
+
+### POST /assistant/board
+
+Send it after every change, and again each time you connect to `GET /events`. It always holds everything and replaces what was there. Answer: `{"ok": true}`. A wrong board is refused with 400, the message names the field, and nothing changes.
+
+```json
+{
+  "version": 1,
+  "name": "Voice manager",
+  "mood": "calm",
+  "tasks": [{
+    "id": "t1", "name": "Browser windows", "state": "working",
+    "place": "deepseek-plugins", "session": "Sidebar fixes",
+    "said": "the owner's words", "how": "spoken", "understood": "what they were taken to mean",
+    "additions": [{"text": "make it blue", "at": 0, "delivered": false}],
+    "report": {"status": "done", "summary": "...", "next": "...", "at": 0},
+    "startedAt": 0, "changedAt": 0, "finishedAt": 0
+  }],
+  "questions": [{
+    "id": "q1", "kind": "delete", "taskId": "t1", "task": "Browser windows",
+    "title": "Delete a session", "text": "Delete \"Old sidebar test\" for good? This cannot be undone.",
+    "heard": "...", "understood": "...", "details": ["Old sidebar test"],
+    "choices": [{"id": "delete", "label": "Delete it", "style": "danger"}, {"id": "keep", "label": "Keep it", "style": "plain"}],
+    "at": 0
+  }],
+  "messages": [{"id": "m1", "who": "you", "text": "...", "at": 0, "how": "typed", "taskId": "t1", "task": "Browser windows"}]
+}
+```
+
+| Field | Rules |
+| --- | --- |
+| Needed | `version` (1); a task's `id`, `name`, `state`; a question's `id`, `title`; a choice's `id`, `label`; a message's `id`, `who`, `text`, `at`. Everything else may be missing. Unknown fields are ignored. |
+| Times | Milliseconds since 1970. |
+| `state` | `working`, `needs-you`, `problem`, `done`, `stopped` |
+| `mood` | `calm`, `thinking`, `happy`, `needs-you`, `problem`, `tired`. While the owner records a request the window shows "Listening", and while a reply is spoken "Talking" (or the `mood` of that reply). |
+| `kind` | `question`, `delete`, `permission` |
+| `style` | `primary`, `plain`, `danger` |
+| `who`, `how` | `you` or `manager`; `spoken` or `typed` |
+| `questions` | Only open ones, the newest last. A new one opens the small view. Leave it out of the next board when it is answered. |
+| Limits | 500 tasks, 50 questions, 8 choices, the newest 100 messages, 20,000 letters per text, 8 MB in all. |
+
+### POST /assistant/words
+
+`{"words": [{"word": "AcmeLabs", "from": "you"}]}`: names and terms the speech model should expect, the whole list, the most important first. `from` is `you`, `manager` or `workspace`. Voice Hub gives the speech model as many as it takes, from the top (about 30 names), behind the words the owner typed in the settings of that model. A word the owner added or removed in the window is told again with your next list until the list agrees with it.
+
+### The event assistant.action
+
+| `action` | More fields | Meaning |
+| --- | --- | --- |
+| `answer` | `question`, `choice` | A button of a question was pressed. The question stays until your next board leaves it out; after 10 seconds without a change the owner can press again. |
+| `open` | `task` | Open the session of this task. |
+| `add_word`, `remove_word` | `word` | The owner changed the words to expect. |
+
+- **Two choice ids never send an event**, because Voice Hub does them itself: `edit` puts the question's `understood` text (or `heard`) in the text box, and `again` asks the owner to press the request button and say it again. The result arrives as an ordinary `speech.finished`.
+- Closing the window answers nothing.
+- An older Voice Hub answers 404 to the two addresses.
+
 ## A complete voice assistant loop
 
 1. The owner clicks Mouse 4, says "start my Hubstaff timer", and clicks Mouse 4 again.
@@ -181,7 +243,7 @@ A voice name is `<source>: <voice>`. The sources:
 
 - Start or stop a recording. Only the owner's mouse buttons do that.
 - Change settings. Edit them in the window, or edit `settings.json` while the app is closed.
-- Return what was said earlier. Events are live only; a program that connects later does not get past events.
+- Return what was said earlier. Events are live only; a program that connects later does not get past events. (Words the owner changed are the exception, see above.)
 
 ## GET /settings/shortcuts
 

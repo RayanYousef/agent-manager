@@ -7,7 +7,8 @@ Two ways to receive an event:
 Events (JSON):
     {"event": "listening.started",  "shortcut": "dictate" | "assistant"}
     {"event": "speech.sentence",    "shortcut": ..., "text": "one sentence"}
-    {"event": "speech.finished",    "shortcut": ..., "text": "the whole recording"}
+    {"event": "speech.finished",    "shortcut": ..., "text": "the whole recording", "input": "spoken" | "typed"}
+    {"event": "assistant.action",   "action": ..., ...}   a button in the assistant window, see docs/api.md
 """
 from __future__ import annotations
 
@@ -25,16 +26,25 @@ class EventHub:
     def __init__(self) -> None:
         self._listeners: set[queue.Queue] = set()
         self._lock = threading.Lock()
+        self.on_listeners = lambda count: None  # called when a program starts or stops listening
+
+    def _tell(self) -> None:
+        try:
+            self.on_listeners(len(self._listeners))
+        except Exception:
+            log.exception("the listener for listeners failed")
 
     def subscribe(self) -> queue.Queue:
         listener: queue.Queue = queue.Queue(maxsize=200)
         with self._lock:
             self._listeners.add(listener)
+        self._tell()
         return listener
 
     def unsubscribe(self, listener: queue.Queue) -> None:
         with self._lock:
             self._listeners.discard(listener)
+        self._tell()
 
     @property
     def listeners(self) -> int:

@@ -14,7 +14,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 MAIN, LISTENING, ADVANCED = "main", "listening", "advanced"
-MOST_LETTERS = 300  # of a text option; Whisper reads at most 224 word pieces of it
+MOST_LETTERS = 300  # of a text option
+MOST_PIECES = 200  # Whisper reads at most 224 word pieces of the expected words, and Groq refuses more
 
 
 @dataclass(frozen=True)

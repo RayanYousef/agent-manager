@@ -236,7 +236,7 @@ class App:
         self._caption.place = self._settings.get("caption_place")
         self._caption.seconds = self._settings.get("caption_seconds")
         self._caption.on_closed = lambda: setattr(self, "_caption_open", False)
-        self._speaker.on_text = lambda text: self._post(lambda: self._show_caption(text))
+        self._speaker.on_text = lambda text, about: self._post(lambda: self._show_caption(text))
         # The chat with the voice manager: what was said or typed, and the replies to it.
         self._chat = MiniChat()
         self._chat.on_send = lambda text: self._on_finished(text, False, from_chat=True)
@@ -252,7 +252,7 @@ class App:
             try:
                 speak_server.start(self._speaker, self._settings.get("speak_port"), self._settings.get("speak_key"), self._hub,
                                    self._shortcuts_in_words,
-                                   on_spoken=lambda text: self._post(lambda: self._chat.add("manager", text)))
+                                   on_spoken=lambda text, about: self._post(lambda: self._chat.add("manager", text)))
             except OSError as error:
                 log.exception("could not open the speak address")
                 self._speak_error = str(error)

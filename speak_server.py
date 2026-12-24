@@ -13,6 +13,8 @@ Only programs on this computer can reach it, and they must send the secret key.
          optional: "voice" (a name from /voices), "speed" (1.0 = normal),
          "save_to" (a file path; the answer is then JSON with the path, not the sound itself)
          formats: wav, mp3, ogg, webm, m4a, flac (all but wav need ffmpeg)
+    POST /assistant/board  the tasks, questions and messages for the assistant window
+    POST /assistant/words  {"words": [{"word": "AcmeLabs", "from": "you"}]}  -> words the speech model should expect
 
 The key goes in the header `X-Voice-Key`.
 """
@@ -34,6 +36,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from assistant_board import clean_about
 from events import EventHub
 from speaker import Speaker, current_name, voice_names
 
@@ -41,6 +44,7 @@ log = logging.getLogger("speak-server")
 
 HOST = "127.0.0.1"
 MAX_BODY = 200_000
+MAX_BOARD = 8_000_000  # the whole board with every text in it
 
 # Sound formats: (media type, ffmpeg options). wav needs no ffmpeg.
 FORMATS = {
@@ -77,10 +81,11 @@ def encode(samples: np.ndarray, rate: int, format_: str) -> bytes:
 
 
 def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda: {},
-          on_spoken=lambda text: None) -> ThreadingHTTPServer:
+          on_spoken=lambda text, about: None, assistant=None) -> ThreadingHTTPServer:
     """`shortcuts` returns the talk shortcuts in words, for GET /settings/shortcuts.
 
-    `on_spoken` gets the text of every accepted POST /speak, on the server's thread (for the chat window).
+    `on_spoken` gets the text of every accepted POST /speak and what it is about, on the server's thread.
+    `assistant` is the AssistantStore that takes the board and the words; without it those addresses are unknown.
     """
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args) -> None:  # keep the console quiet
@@ -141,14 +146,33 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
             finally:
                 hub.unsubscribe(listener)
 
-        def _read_json(self) -> dict:
+        def _read_body(self, most: int = MAX_BODY) -> dict:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= MAX_BODY:
+            if not 0 < length <= most:
+                self.close_connection = True  # what was not read must not be taken for the next request
                 raise ValueError("empty or too large")
             body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("not a JSON object")
+            return body
+
+        def _read_json(self) -> dict:
+            body = self._read_body()
             if not str(body.get("text", "")).strip():
                 raise ValueError("no text")
             return body
+
+        def _assistant(self, take) -> None:
+            """Hands a board or a word list to the assistant window, or says what is wrong with it."""
+            try:
+                take(self._read_body(MAX_BOARD))
+            except ValueError as error:  # also broken JSON and broken text
+                self._reply(400, {"error": f"{error}. The format is in docs/api.md."})
+            except Exception:
+                log.exception("could not take what the program sent")
+                self._reply(500, {"error": "Voice Hub could not take it. See app.log."})
+            else:
+                self._reply(200, {"ok": True})
 
         def _synthesize(self) -> None:
             try:
@@ -190,6 +214,12 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 speaker.stop()
                 self._reply(200, {"ok": True})
                 return
+            if assistant is not None and self.path == "/assistant/board":
+                self._assistant(assistant.set_board)
+                return
+            if assistant is not None and self.path == "/assistant/words":
+                self._assistant(assistant.set_words)
+                return
             if self.path != "/speak":
                 self._reply(404, {"error": "unknown address"})
                 return
@@ -198,6 +228,7 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 text = str(body["text"]).strip()
                 voice = body.get("voice")
                 speed = body.get("speed")
+                about = clean_about(body)
                 if speed is not None:
                     if isinstance(speed, bool):
                         raise ValueError("speed must be a positive number")
@@ -220,10 +251,10 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 return
             speech_id = uuid4().hex
             sentences = speaker.say(text, interrupt=bool(body.get("interrupt", False)),
-                                    voice=voice, speed=speed, speech_id=speech_id)
+                                    voice=voice, speed=speed, speech_id=speech_id, about=about)
             if sentences:
                 try:
-                    on_spoken(text)
+                    on_spoken(text, about)
                 except Exception:
                     log.exception("could not pass the spoken text on")
             self._reply(200, {"ok": True, "sentences": sentences, "speech_id": speech_id})

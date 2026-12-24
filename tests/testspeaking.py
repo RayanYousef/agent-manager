@@ -102,7 +102,7 @@ class SpeakingTest(unittest.TestCase):
         spoken = []
         self.server.shutdown()
         self.server.server_close()
-        self.server = speak_server.start(self.voice, 0, "test-key", self.hub, on_spoken=spoken.append)
+        self.server = speak_server.start(self.voice, 0, "test-key", self.hub, on_spoken=lambda text, about: spoken.append(text))
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.assertEqual(self.post("/speak", {"text": "Your timer is running."})[0], 200)

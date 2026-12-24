@@ -379,6 +379,7 @@ class _Speech:
     voice: str
     speed: float
     speech_id: str = ""
+    about: dict = field(default_factory=dict)  # which task this is about, for the window
     audio: queue.Queue[tuple[np.ndarray, int] | None] = field(default_factory=queue.Queue)
     cancelled: threading.Event = field(default_factory=threading.Event)
     synthesis_failed: bool = False
@@ -427,7 +428,10 @@ class Speaker:
         self.fallback = True  # a voice that cannot be used hands over to the next one of `chain`
         # "speak": out loud. "show": no sound, the text goes to `on_text` (for meetings). "both".
         self.output = "speak"
-        self.on_text = lambda text: None  # called with the whole text when it should be shown
+        # Called with the whole text when it should be shown, and what it is about: {"task", "mood", "message_id"}.
+        self.on_text = lambda text, about: None
+        self.about: dict = {}  # the same, of the reply that is spoken now
+        self.level = 0.0  # how strong the voice is right now, 0 to 1, also while it plays at volume 0
         self.speaking = False
         self.on_talking = lambda talking: None  # called when sound starts and when it ends
         self._hub = hub if hub is not None else EventHub()
@@ -463,7 +467,7 @@ class Speaker:
 
     def say(
         self, text: str, interrupt: bool = False, *,
-        voice: str | None = None, speed: float | None = None, speech_id: str | None = None,
+        voice: str | None = None, speed: float | None = None, speech_id: str | None = None, about: dict | None = None,
     ) -> int:
         """Queues `text` for speaking. With `interrupt`, cuts off what is being said now.
 
@@ -473,7 +477,7 @@ class Speaker:
         output = self.output
         if sentences and output in ("show", "both"):
             try:
-                self.on_text(" ".join(sentences))
+                self.on_text(" ".join(sentences), about or {})
             except Exception:
                 log.exception("could not show the text")
         if output == "show":
@@ -496,6 +500,7 @@ class Speaker:
                     self.voice if voice is None else voice,
                     self.speed if speed is None else speed,
                     speech_id if speech_id is not None else uuid4().hex,
+                    about or {},
                 )
                 self._pending.add(speech)
                 self._texts.put(speech)
@@ -836,13 +841,17 @@ class Speaker:
                             break
                         started = self.speaking = True
                         self._hub.publish("speaking.started", **fields)
+                    self.about = speech.about
                     self._tell(True)
                 level = strength(samples, rate)
+                top = 0.45 * float(level.max(initial=0.0))
                 for offset in range(0, len(samples), CHUNK):
                     if speech.cancelled.is_set():
                         break
                     piece = slice(offset, offset + CHUNK)
                     sound = louder(samples[piece], level[piece], self.loudness)
+                    # Against the voice's own strongest part, so a quiet voice moves the window as much as a loud one.
+                    self.level = min(1.0, float(np.sqrt(np.mean(samples[piece] ** 2))) / top) if top else 0.0
                     self._write(np.zeros_like(sound) if self.muted else sound, rate)
             if speech.synthesis_failed:
                 status = "failed"
@@ -850,6 +859,7 @@ class Speaker:
             log.exception("could not play speech")
             status = "failed"
         finally:
+            self.level = 0.0
             if speech.cancelled.is_set() or status != "completed":
                 with self._output:
                     self._close_output()
