@@ -257,7 +257,7 @@ A window of its own, like a video call on a dark screen. It replaces the reply b
 
 **Buttons:** `primary` filled with the mood's colour and dark text, `plain` with an outline, `danger` red `#E5382E`. An answer that was sent is greyed out until the program reacts.
 
-**Character:** the body, a head that nods, lights in the mood's colour (eyes, forehead, chest, lines), fine scan lines, a little static, four corners and 64 sound bars. The chest and the bars follow the real voice; nothing pretends to be sound. 20 pictures a second while something lively happens, otherwise 10; none while hidden. Still when its switch or Windows' animations are off.
+**Character:** the body, a head that nods, lights in the mood's colour (eyes, forehead, chest, lines), fine scan lines, a little static, four corners and 64 sound bars. The chest and the bars follow the real voice; nothing pretends to be sound. The robot's mouth never moves: the owner wants only the lights, the bars and the head to follow the voice. 20 pictures a second while something lively happens, otherwise 10; none while hidden. Still when its switch or Windows' animations are off.
 
 ---
 

@@ -141,6 +141,29 @@ class CharacterTest(unittest.TestCase):
         self.assertAlmostEqual(loud["chest"] - quiet["chest"], 0.65)
         self.assertGreater(loud["lines"], quiet["lines"])
 
+    @unittest.skipUnless((characters.FOLDER / "winged-robot").is_dir(), "the robot is only on the owner's PC")
+    def test_the_robot_has_no_mouth_that_moves(self) -> None:
+        """The owner's wish: while it speaks, only the lights, the bars and the head follow the voice."""
+        robot = characters.load("winged-robot")
+        self.assertNotIn("talking", robot.faces)
+        self.assertIs(robot.face("talking"), robot.faces["front"])
+        view = RobotView(lambda: 1.0)
+        view.set_character(robot)
+        view.resize(408, 328)
+        self.addCleanup(view.close)
+        asked = []
+        real = robot.face
+        robot.face = lambda mood, open_mouth=False: asked.append(real(mood, open_mouth)) or asked[-1]
+        for mood in MOODS:
+            view.set_mood(mood, speaking=True)
+            asked.clear()
+            for loud in (0.0, 0.43, 1.0):
+                view._level, view._loud = (lambda loud=loud: loud), loud
+                view.grab()
+            self.assertEqual(len(asked), 3)
+            self.assertTrue(all(face is asked[0] for face in asked), mood)
+            self.assertGreater(view._state(1.0, 1.0)["chest"], view._state(1.0, 0.0)["chest"], mood)
+
     def test_the_first_robot_stays_out_of_the_public_project(self) -> None:
         root = Path(characters.__file__).resolve().parent
         done = subprocess.run(["git", "check-ignore", "assets/characters/winged-robot/body.webp"], cwd=root, capture_output=True, text=True)
