@@ -13,6 +13,7 @@ You need **at least one speech model plus Silero** for dictation. For a voice yo
 | Parakeet TDT 0.6B v2 | Speech to text, more accurate, English | 620 MB | Nothing special | CC-BY-4.0 |
 | Whisper large v3 turbo | Speech to text on the graphics card | 1.6 GB, plus about 1.3 GB for its helper program | An NVIDIA card | MIT |
 | Whisper Egyptian | Speech to text for Egyptian Arabic mixed with English, on the graphics card | 1.6 GB, and the same helper program | An NVIDIA card | MIT |
+| Supertonic 3 | Arabic voice | 139 MB | Nothing special | Model: OpenRAIL-M; code: MIT |
 | Kokoro v1.0 | Voice | 365 MB | Nothing special | Apache-2.0 |
 | Windows voices | Voice | 0 | Built into Windows | |
 | OmniVoice | Voice, most natural | About 8 GB (its own Python with PyTorch, plus 3.2 GB of weights) | An NVIDIA card with 4 GB or more | Apache-2.0 |
@@ -34,6 +35,7 @@ voice-hub/
 │  │  ├─ whisper-large-v3-turbo/ggml-large-v3-turbo.bin
 │  │  └─ whisper-turbo-egyptian/ggml-large-v3-turbo-egyptian.bin
 │  └─ text-to-speech/
+│     ├─ supertonic-3/duration_predictor.int8.onnx, text_encoder.int8.onnx, vector_estimator.int8.onnx, vocoder.int8.onnx, tts.json, unicode_indexer.bin, voice.bin
 │     └─ kokoro-multi-lang-v1_0/model.onnx, voices.bin, tokens.txt, lexicon-*.txt, espeak-ng-data/, dict/, ...
 └─ engines/
    ├─ whisper-cpp/Release/whisper-server.exe (+ its DLL files)
@@ -118,6 +120,21 @@ del egyptian.safetensors
 - On 60 clips of [ArzEn](https://huggingface.co/datasets/marioraafat10/arzen-clean) (real interviews) the gap was larger, 70% against 40%, but that speech is very likely in the training data of this model, so it does not count.
 - Also tried: [oddadmix/whisper-large-v3-turbo-arabic-dialectal-v2](https://huggingface.co/oddadmix/whisper-large-v3-turbo-arabic-dialectal-v2). As good on Egyptian only (52.0%), worse on mixed speech than the normal Whisper (39.1%, and 1 of 91 English words). Not kept.
 - For Arabic with the **normal** Whisper: set the language to Arabic and keep Search width at 1; 5 made mixed speech worse on ArzEn. Turning Quick mode off lowered its errors from 67% to 55% on 24 of those clips, at about 6.5 s a sentence.
+
+## Supertonic 3 (Arabic voice)
+
+Source: the sherpa-onnx `tts-models` release on GitHub ([Supertone's model](https://huggingface.co/Supertone/supertonic-3), made smaller by sherpa-onnx).
+
+```powershell
+curl.exe -L -o supertonic.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2
+tar -xf supertonic.tar.bz2 -C models\text-to-speech
+ren models\text-to-speech\sherpa-onnx-supertonic-3-tts-int8-2026-05-11 supertonic-3
+del supertonic.tar.bz2
+```
+
+It reads Arabic without vowel marks, and English words inside Arabic. Voice Hub writes numbers and times as Egyptian words first, because the model cannot read digits in Arabic. It takes about 2 seconds for 8 seconds of speech and 265 MB of memory while loaded. Its licence forbids some harmful uses, such as passing the voice off as a real person.
+
+Checked by letting Whisper Egyptian write down 8 sentences: 4% wrong letters for Voice 1, and 13 of 14 English words understood. How natural it sounds was not judged. [Nabra 82M](https://huggingface.co/oddadmix/Nabra-82M-v0.1) was tried too (24% wrong letters, one female voice) and not kept.
 
 ## Kokoro v1.0
 

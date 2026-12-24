@@ -1,7 +1,8 @@
 """Says text out loud with a voice model that runs on this computer.
 
-Four engines are available:
+Five engines are available:
 - Kokoro: light, runs on the processor, always ready.
+- Supertonic: Arabic voices, also with English words in the sentence. Light, runs on the processor.
 - Windows: the voices built into Windows. The lightest and fastest, but the most robotic.
 - OmniVoice: bigger and more natural, runs on the graphics card in a helper
   process that is started only while one of its voices is selected.
@@ -34,18 +35,22 @@ import sherpa_onnx
 import sounddevice as sd
 
 import groq
+from arabic_numbers import spell_numbers
 from events import EventHub
 
 log = logging.getLogger("speaker")
 
 ROOT = Path(__file__).resolve().parent
 KOKORO_DIR = ROOT / "models" / "text-to-speech" / "kokoro-multi-lang-v1_0"
+SUPERTONIC_DIR = ROOT / "models" / "text-to-speech" / "supertonic-3"
 OMNIVOICE_DIR = ROOT / "engines" / "omnivoice"
 OMNIVOICE_PYTHON = OMNIVOICE_DIR / ".venv" / "Scripts" / "python.exe"
 
 KOKORO = "Kokoro: "
 OMNIVOICE = "OmniVoice: "
 WINDOWS = "Windows: "
+SUPERTONIC_SOURCE = "Supertonic (Arabic)"
+SUPERTONIC = SUPERTONIC_SOURCE + ": "
 
 # The English voices inside Kokoro 1.0 and their numbers in the model.
 KOKORO_VOICES = {
@@ -61,6 +66,16 @@ KOKORO_VOICES = {
     "George (British, male)": 26, "Fable (British, male)": 25, "Daniel (British, male)": 24,
     "Lewis (British, male)": 27,
 }
+# The ready-made voices inside Supertonic 3 (its own names are M1 to M5 and F1 to F5) and their numbers in the model.
+SUPERTONIC_VOICES = {
+    "Voice 1 (male)": 5, "Voice 2 (male, deep)": 6, "Voice 3 (male, quick)": 7, "Voice 4 (male, lighter)": 8,
+    "Voice 5 (male, deep)": 9,
+    "Voice 6 (female)": 0, "Voice 7 (female)": 1, "Voice 8 (female)": 2, "Voice 9 (female)": 3, "Voice 10 (female)": 4,
+}
+SUPERTONIC_FILES = ("duration_predictor.int8.onnx", "text_encoder.int8.onnx", "vector_estimator.int8.onnx",
+                    "vocoder.int8.onnx", "tts.json", "unicode_indexer.bin", "voice.bin")
+SUPERTONIC_STEPS = 8  # rounds of refining per sentence; more is cleaner and slower
+ARABIC_LETTER = re.compile(r"[\u0621-\u064a\u0671-\u06d3]")
 # OmniVoice builds a voice from a description: (file name for its reference clip, description).
 OMNIVOICE_VOICES = {
     "Female, American": ("female-american", "female, american accent"),
@@ -80,7 +95,7 @@ GROQ_FAILURE_HOLD_SECONDS = 2 * 60  # after any other failure, such as no intern
 
 OUTPUT_TRIES = 6  # about 3 seconds for a new speaker to take over
 CHUNK = 2400  # samples written at a time; small, so stopping feels instant
-SENTENCE_END = re.compile(r"(?<=[.!?:;])\s+|\n+")
+SENTENCE_END = re.compile(r"(?<=[.!?:;؟؛])\s+|\n+")
 # Groq is asked one piece at a time, and each answer takes 0.5 to 2 seconds. Single short sentences
 # play for less than that, so the voice stops between them. Sentences are joined into pieces near
 # Groq's limit instead; the first piece stays short, so speech still starts quickly.
@@ -96,6 +111,24 @@ def kokoro_available() -> bool:
     return (KOKORO_DIR / "model.onnx").is_file()
 
 
+def supertonic_available() -> bool:
+    return all((SUPERTONIC_DIR / file).is_file() for file in SUPERTONIC_FILES)
+
+
+def is_arabic(text: str) -> bool:
+    """Whether a text should be read by an Arabic voice: Arabic, also with English words in it.
+
+    One Arabic name in an English text is not enough: a third of the letters have to be Arabic.
+    """
+    arabic = len(ARABIC_LETTER.findall(text))
+    return arabic > 0 and arabic * 3 >= sum(letter.isalpha() for letter in text)
+
+
+def reads_arabic(voice: str) -> bool:
+    """Whether this voice can read Arabic text."""
+    return voice.startswith((SUPERTONIC, "Groq (Arabic): ")) or (voice.startswith(WINDOWS) and "(ar-" in voice)
+
+
 def omnivoice_available() -> bool:
     return OMNIVOICE_PYTHON.is_file() and (OMNIVOICE_DIR / "worker.py").is_file()
 
@@ -104,6 +137,8 @@ def voice_names() -> list[str]:
     """Every voice that can be used on this computer, Kokoro first."""
     names = [KOKORO + name for name in KOKORO_VOICES] if kokoro_available() else []
     names += [WINDOWS + name for name in windows_voices()]
+    if supertonic_available():
+        names += [SUPERTONIC + name for name in SUPERTONIC_VOICES]
     if omnivoice_available():
         names += [OMNIVOICE + name for name in OMNIVOICE_VOICES]
     names += [f"{source}: {name}" for source, (_, voices) in groq.VOICE_MODELS.items() for name in voices]
@@ -153,6 +188,8 @@ def windows_speech(text: str, voice_name: str, speed: float) -> tuple[np.ndarray
 SOURCE_NOTES = {
     "Windows": "The voices built into Windows. The fastest and lightest, but they sound the most like a machine.",
     "Kokoro": "Light and fast. Runs on the processor and is always ready. Best for everyday use.",
+    SUPERTONIC_SOURCE: "Arabic voices on this PC, for Arabic with or without English words. Light, runs on the processor. "
+                       "Made for Arabic in general, not for the Egyptian accent.",
     "OmniVoice": "More natural, but heavy. Takes about half a minute to get ready and is slower.",
     "Groq (English)": "Runs on Groq's servers, so it uses no memory here. Needs the internet and a Groq key. "
                       "The text is sent to Groq. The speed setting does not change it.",
@@ -201,7 +238,8 @@ def source_cost(source: str) -> tuple[str, str]:
 
 def voice_sources() -> list[str]:
     """The voice sources that are installed."""
-    installed = (("Kokoro", kokoro_available()), ("Windows", bool(windows_voices())), ("OmniVoice", omnivoice_available()),
+    installed = (("Kokoro", kokoro_available()), ("Windows", bool(windows_voices())),
+                 (SUPERTONIC_SOURCE, supertonic_available()), ("OmniVoice", omnivoice_available()),
                  *((source, True) for source in groq.VOICE_MODELS))
     return [source for source, ok in installed if ok]
 
@@ -209,7 +247,7 @@ def voice_sources() -> list[str]:
 def voices_of(source: str) -> list[str]:
     if source in groq.VOICE_MODELS:
         return list(groq.VOICE_MODELS[source][1])
-    return list({"OmniVoice": OMNIVOICE_VOICES, "Windows": windows_voices()}.get(source, KOKORO_VOICES))
+    return list({"OmniVoice": OMNIVOICE_VOICES, SUPERTONIC_SOURCE: SUPERTONIC_VOICES, "Windows": windows_voices()}.get(source, KOKORO_VOICES))
 
 
 def current_name(voice: str) -> str:
@@ -238,6 +276,8 @@ def installed(voice: str) -> bool:
         return groq.has_key()
     if voice.startswith(KOKORO):
         return voice[len(KOKORO):] in KOKORO_VOICES and kokoro_available()
+    if voice.startswith(SUPERTONIC):
+        return voice[len(SUPERTONIC):] in SUPERTONIC_VOICES and supertonic_available()
     if voice.startswith(WINDOWS):
         return voice[len(WINDOWS):] in windows_voices()
     if voice.startswith(OMNIVOICE):
@@ -391,7 +431,10 @@ class Speaker:
         self.speaking = False
         self.on_talking = lambda talking: None  # called when sound starts and when it ends
         self._hub = hub if hub is not None else EventHub()
+        # The Arabic voice that reads Arabic texts by itself, whatever voice is chosen. Empty: off.
+        self.arabic_voice = ""
         self._kokoro: sherpa_onnx.OfflineTts | None = None
+        self._supertonic: sherpa_onnx.OfflineTts | None = None
         self._omnivoice = OmniVoiceWorker()
         self._texts: queue.Queue[_Speech] = queue.Queue()
         self._sounds: queue.Queue[_Speech] = queue.Queue()
@@ -534,7 +577,7 @@ class Speaker:
 
     def render(self, text: str, voice: str | None = None, speed: float | None = None) -> tuple[np.ndarray, int]:
         """Turns a whole text into one sound without playing it. Returns (samples, sample rate)."""
-        voice = voice if voice in voice_names() else self.voice
+        voice = self._reader(text, voice if voice in voice_names() else self.voice)
         speed = self.speed if speed is None else speed
         parts: list[np.ndarray] = []
         rate = 24000
@@ -585,15 +628,52 @@ class Speaker:
             self._kokoro = None
             log.info("Kokoro voice model unloaded")
 
+    def _load_supertonic(self) -> sherpa_onnx.OfflineTts:
+        if self._supertonic is None:
+            files = dict(zip(("duration_predictor", "text_encoder", "vector_estimator", "vocoder", "tts_json",
+                              "unicode_indexer", "voice_style"), (str(SUPERTONIC_DIR / file) for file in SUPERTONIC_FILES)))
+            self._supertonic = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                supertonic=sherpa_onnx.OfflineTtsSupertonicModelConfig(**files), num_threads=4)))
+            log.info("Supertonic voice model loaded")
+        return self._supertonic
+
+    def _unload_supertonic(self) -> None:
+        if self._supertonic is not None:
+            self._supertonic = None
+            log.info("Supertonic voice model unloaded")
+
+    def _reader(self, text: str, voice: str) -> str:
+        """The voice that reads `text`: `voice`, or the Arabic voice for Arabic text when that is switched on."""
+        if self.arabic_voice and is_arabic(text) and not reads_arabic(voice) and self._usable(self.arabic_voice):
+            return self.arabic_voice
+        return voice
+
     def _make_with(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
         """Turns one sentence into sound with exactly `voice`. Raises when it cannot. An empty sentence only loads the engine."""
         if voice.startswith(OMNIVOICE) and voice[len(OMNIVOICE):] in OMNIVOICE_VOICES and omnivoice_available():
             self._unload_kokoro()
+            self._unload_supertonic()
             name, instruct = OMNIVOICE_VOICES[voice[len(OMNIVOICE):]]
             made = self._omnivoice.make(sentence or "Ready.", name, instruct, speed)
             return made if sentence else None
         # OmniVoice is not needed for the other sources, so free the graphics card.
         self._omnivoice.close()
+        if voice.startswith(SUPERTONIC) and voice[len(SUPERTONIC):] in SUPERTONIC_VOICES and supertonic_available():
+            tts = self._load_supertonic()
+            if not self.voice.startswith(KOKORO):
+                self._unload_kokoro()  # with a Kokoro voice chosen, only this Arabic text is read here
+            if not sentence:
+                return None
+            wanted = sherpa_onnx.GenerationConfig()
+            wanted.sid = SUPERTONIC_VOICES[voice[len(SUPERTONIC):]]
+            wanted.speed = speed
+            wanted.num_steps = SUPERTONIC_STEPS
+            arabic = bool(ARABIC_LETTER.search(sentence))
+            wanted.extra = {"lang": "ar" if arabic else "en"}  # `extra["lang"] = ...` would change only a copy
+            audio = tts.generate(spell_numbers(sentence) if arabic else sentence, wanted)
+            return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
+        if not self.arabic_voice.startswith(SUPERTONIC):
+            self._unload_supertonic()  # otherwise it stays ready for the next Arabic text
         if is_groq_voice(voice):
             if not sentence:
                 return None
@@ -690,7 +770,7 @@ class Speaker:
         # Runs ahead of playback: while one piece plays, the next ones are being made.
         while True:
             speech = self._texts.get()
-            voice = self._voice_for(speech.voice)
+            voice = self._voice_for(self._reader(" ".join(speech.sentences), speech.voice))
             for sentence in self._pieces(speech, voice):
                 try:
                     with self._engine:

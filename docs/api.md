@@ -104,6 +104,7 @@ Says a text through the speakers. Returns at once; the speech plays in the backg
 
 - Set `interrupt` to `true` to cut off current speech, clear the queue and speak this request first. The default is `false`.
 - Supply a `voice` name from `GET /voices` to choose a voice for this request. An unknown name returns HTTP 400.
+- When the owner has switched on "Read Arabic text with an Arabic voice", Arabic text is read by that voice, whatever `voice` says. The same goes for `POST /synthesize`.
 - Supply a positive `speed` multiplier for this request. A value of 1.0 is normal speed, just like in `POST /synthesize`.
 - Each omitted option uses the corresponding setting in the window.
 - The response is `{"ok": true, "sentences": 1, "speech_id": "<id>"}`. It confirms the request was accepted. Use the matching events to track playback.
@@ -155,6 +156,7 @@ A voice name is `<source>: <voice>`. The sources:
 | Source | Speed | Notes |
 | --- | --- | --- |
 | `Kokoro` | About 2 times faster than the speech plays. | 28 English voices. Runs on the processor. The everyday choice. |
+| `Supertonic (Arabic)` | About 3 to 4 times faster than the speech plays. | 5 male and 5 female voices for Arabic, also with English words in it. Runs on the processor. |
 | `Windows` | Almost instant. | The voices built into Windows. They sound the most like a machine. |
 | `OmniVoice` | About as fast as the speech plays. | The most natural. Needs almost all of a 4 GB graphics card and about 30 seconds to start. Asking for one of its voices starts it; asking for another source stops it. |
 

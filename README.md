@@ -103,7 +103,7 @@ All settings are made in the window. Each page holds one topic:
 | Dictation | Live typing, how a recording stops (the delay after Stop, Escape, accidental clicks), keeping the last recording. |
 | Sign | The small sign on the screen: show it or not, show the heard words, where it sits, a lock. |
 | Sound | Other sound while you record (pause, mute, hide your voice) and while the voice talks (turn other programs down). |
-| Voice | The voice source, the voice, speed, loudness, a Test button, Escape to stop it. |
+| Voice | The voice, speed, loudness, a Test button, an Arabic voice for Arabic text, Escape to stop it. |
 | Microphone | Microphone volume, put it back when another program changes it, raise it to 100% while recording. |
 | Connections | Where requests are sent (`send_to`), and the local address and key. |
 

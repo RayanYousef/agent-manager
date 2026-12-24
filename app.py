@@ -66,7 +66,7 @@ from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber,
 from chain_editor import ChainEditor
 from model_settings import ModelSettings
 from service_status import IN_USE, NAMES as SERVICE_NAMES, SPEECH as GROQ_SPEECH, VOICE as GROQ_VOICE, ServiceStatus
-from speaker import GROQ_LIMIT_HOLD_SECONDS, chain_voices
+from speaker import GROQ_LIMIT_HOLD_SECONDS, chain_voices, reads_arabic
 from transcriber import chain_speech_models, default_speech_chain
 from ui_widgets import (
     TONES,
@@ -205,6 +205,7 @@ class App:
         self._speaker.speed = self._settings.get("voice_speed") / 100
         self._speaker.loudness = self._settings.get("voice_loudness") / 100
         self._speaker.fallback = bool(self._settings.get("groq_fallback"))
+        self._apply_arabic()
         for key, default in (("dictate_button", shortcuts.DEFAULT_DICTATE), ("request_button", shortcuts.DEFAULT_REQUEST)):
             if not shortcuts.valid(self._settings.get(key)):
                 self._settings.set(key, default)
@@ -1135,6 +1136,36 @@ class App:
         second.body.addWidget(loud)
         column.addWidget(second)
 
+        arabic = [voice for voice in chain_voices() if reads_arabic(voice)]
+        if arabic:
+            card = Card("Arabic text", margins=(18, 12, 18, 12))
+            auto = SwitchRow("Read Arabic text with an Arabic voice",
+                             "Your chosen voice still reads everything else. Off: it is asked to read Arabic too, "
+                             "and an English voice cannot", bool(self._settings.get("arabic_auto")), below=True)
+            card.body.addWidget(auto)
+            row = QHBoxLayout()
+            row.addWidget(label("Arabic voice", "rowTitle"))
+            row.addStretch(1)
+            arabic_menu = QComboBox()
+            arabic_menu.setFixedWidth(280)
+            arabic_menu.setAccessibleName("Arabic voice")
+            arabic_menu.addItems(arabic)
+            wanted = self._settings.get("arabic_voice")
+            arabic_menu.setCurrentText(wanted if wanted in arabic else arabic[0])
+            arabic_menu.setEnabled(auto.switch.isChecked())
+            row.addWidget(arabic_menu)
+            card.body.addLayout(row)
+
+            def on_arabic(on: bool) -> None:
+                arabic_menu.setEnabled(on)
+                self._settings.set("arabic_auto", on)
+                self._settings.set("arabic_voice", arabic_menu.currentText())
+                self._apply_arabic()
+
+            auto.toggled.connect(on_arabic)
+            arabic_menu.textActivated.connect(lambda _name: on_arabic(auto.switch.isChecked()))
+            column.addWidget(card)
+
         third = Card("Stopping", margins=(18, 12, 18, 10))
         escape = SwitchRow("Escape stops the voice", "Press Escape while it talks. Other apps do not see that Escape", bool(self._settings.get("escape_stops_voice")), below=True)
         escape.toggled.connect(lambda on: self._settings.set("escape_stops_voice", on))
@@ -1431,6 +1462,9 @@ class App:
         self._speaker.voice = full
         self._speaker.warm_up()  # load that source now, not at the first reply
 
+    def _apply_arabic(self) -> None:
+        self._speaker.arabic_voice = self._settings.get("arabic_voice") if self._settings.get("arabic_auto") else ""
+
     def _on_speed(self, step: int) -> None:
         percent = step * 5
         self._settings.set("voice_speed", percent)
@@ -1536,7 +1570,8 @@ class App:
         self._set_voice(True)
 
     def _test_voice(self) -> None:
-        self._speaker.say("Hello. This is how I sound when I answer you. The timer is running.", interrupt=True)
+        self._speaker.say("أهلا. ده صوتي لما أرد عليك. الـ timer شغال دلوقتي." if reads_arabic(self._speaker.voice)
+                          else "Hello. This is how I sound when I answer you. The timer is running.", interrupt=True)
 
     # ---- microphone volume ----
 

@@ -38,6 +38,8 @@ Settings per speech model (Model settings page): each model lists its options on
 
 Fallback order (Models page, `voice_chain` and `speech_chain`, edited with [chain_editor.py](./chain_editor.py)): the voice a reply asks for is tried first, then `voice_chain` from the top (default Groq Austin, then Kokoro Michael, both male); dictation tries the chosen model, then `speech_chain` (empty: the first local model). Entries this PC cannot use are skipped, and only usable ones are offered. `groq_fallback` off tries only the first. After Groq refuses for its limit it is skipped for at least 30 minutes (or as long as Groq says), after other failures for 2 minutes; a reply keeps the voice it started with. The Home status card says which voice and speech model are in use now.
 
+Arabic text to speech: the source `Supertonic (Arabic)` has ten voices and reads English words inside Arabic. With `arabic_auto` on (Voice page, off by default) a text that is at least a third Arabic letters is read by `arabic_voice`, whatever voice is chosen or asked for, unless that voice reads Arabic itself (`_reader` in speaker.py). In sherpa-onnx, set `GenerationConfig.extra` as a whole dict: `extra["lang"] = ...` changes only a copy and the text is then read as English.
+
 Speech that is playing moves to the new default speaker and goes on (`swap_output` in speaker.py). With no microphone at all it shows a message instead of recording silence. It never records from the virtual cable.
 
 After a normal stop, Voice Hub keeps the microphone open for 500 ms by default. Set the delay on the Dictation page. The same setting applies to dictation and voice requests.
@@ -96,7 +98,8 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | [transcriber.py](./transcriber.py) | Speech to text: Silero voice detection plus the speech model the owner picked on the Dictation tab (SenseVoice, Parakeet, Whisper or Whisper Egyptian, listed in `SPEECH_MODELS`). Whisper runs in a helper program, `engines/whisper-cpp/Release/whisper-server.exe`, on the graphics card; it takes about 2 seconds per sentence, has no live guess, logs to `whisper.log`, and cannot share the 4 GB card with OmniVoice. A sentence ends at a pause; 2 minutes is only a safety cut. |
 | [speech_options.py](./speech_options.py) | What can be set per speech model: the `Option` type, safe values, and the option lists. |
 | [model_settings.py](./model_settings.py) | The Model settings page, drawn from those lists. |
-| [speaker.py](./speaker.py) | Text to speech with three sources: Kokoro, Windows, OmniVoice. |
+| [speaker.py](./speaker.py) | Text to speech. Local sources: Kokoro, Supertonic (Arabic), Windows, OmniVoice; Groq is online. |
+| [arabic_numbers.py](./arabic_numbers.py) | Numbers and times in an Arabic text as Egyptian words, because the Arabic voice cannot read digits. |
 | [tools/convert_whisper.py](./tools/convert_whisper.py) | Makes a whisper.cpp model file from a retrained Whisper turbo. Used once per model, not by the app. |
 | [speak_server.py](./speak_server.py) | The local web API. |
 | [events.py](./events.py) | Outgoing events: the live stream and delivery to an address. |

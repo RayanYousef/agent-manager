@@ -46,6 +46,8 @@ DEFAULTS = {
     "raise_mic_while_dictating": True,  # 100% while recording
     "voice": "Kokoro: Bella (American, female)",  # the voice used for speaking
     "voice_by_source": {},  # the voice last used in each source, e.g. {"Kokoro": "Heart (American, female)"}
+    "arabic_auto": False,  # Arabic text is read by `arabic_voice`, whatever voice is chosen
+    "arabic_voice": "Supertonic (Arabic): Voice 1 (male)",
     "voice_speed": 100,  # percent of normal speed
     "speak_port": 47800,  # other programs send text to speak to this local port
     "assistant_shortcut": True,  # the request shortcut is on: it records a request that is sent out, not typed
