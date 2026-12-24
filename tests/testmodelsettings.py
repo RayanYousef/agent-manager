@@ -1,4 +1,4 @@
-"""The Model settings page: it draws what each model declares, saves changes, and resets one model."""
+"""The speech models on the Models page: choosing one, and the settings each one declares."""
 from __future__ import annotations
 
 import os
@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QSlider  # noqa: E402
 
 import model_settings  # noqa: E402
-from model_settings import ModelSettings  # noqa: E402
+from model_settings import ModelList, ModelSettings  # noqa: E402
 from speech_options import Option  # noqa: E402
 from transcriber import SPEECH_MODELS, WHISPER, SpeechModel  # noqa: E402
 from ui_widgets import Switch  # noqa: E402
@@ -22,10 +22,10 @@ SENSE = "SenseVoice (fastest)"
 class ModelSettingsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.saved: dict = {}
-        self.page = self.make(list(SPEECH_MODELS), WHISPER)
+        self.page = self.make(WHISPER)
 
-    def make(self, models: list[str], chosen: str) -> ModelSettings:
-        return ModelSettings(models, chosen, lambda: self.saved, self.keep, lambda name: (f"about {name}", "ok"))
+    def make(self, model: str) -> ModelSettings:
+        return ModelSettings(model, lambda: self.saved, self.keep, lambda name: (f"about {name}", "ok"))
 
     def keep(self, options: dict) -> None:
         self.saved = options
@@ -43,8 +43,8 @@ class ModelSettingsTest(unittest.TestCase):
         self.page.controls["symbols"].click()
         self.page.show_model(SENSE)
         menu = self.page.controls["language"]
-        menu.setCurrentIndex(menu.findData("auto"))
-        menu.activated.emit(menu.currentIndex())
+        menu.setCurrentText("Automatic")
+        menu.textActivated.emit("Automatic")
         self.assertEqual(self.saved, {"whisper-large-v3-turbo": {"beam_size": 5, "symbols": True}, "sensevoice": {"language": "auto"}})
         self.page.show_model(WHISPER)
         self.assertEqual(self.page.controls["beam_size"].value(), 4)
@@ -70,14 +70,64 @@ class ModelSettingsTest(unittest.TestCase):
         extra = {"New": SpeechModel("new", "parakeet", options=(Option("speed", "Speed", "Faster.", 1, low=0, high=3),)),
                  "Plain": SpeechModel("plain", "parakeet")}
         with patch.dict(model_settings.SPEECH_MODELS, extra):
-            page = self.make(["New", "Plain"], "New")
+            page = self.make("New")
             self.assertEqual(list(page.controls), ["speed"])
             page.show_model("Plain")
             self.assertEqual(page.controls, {})
             self.assertIn("no settings", page._note.text())
 
     def test_no_model_installed(self) -> None:
-        self.assertFalse(self.make([], "").reset_button.isEnabled())
+        self.assertEqual(self.make("").controls, {})
+
+    def test_advanced_options_are_folded_away_and_reset_keeps_them_open(self) -> None:
+        self.assertFalse(self.page.folded.is_open)
+        self.page.folded.toggle.click()
+        self.assertTrue(self.page.folded.is_open)
+        self.page.controls["symbols"].click()
+        self.page.reset_button.click()
+        self.assertEqual(self.saved, {})
+        self.assertTrue(self.page.folded.is_open)
+
+    def test_the_way_back(self) -> None:
+        went = []
+        self.page.back.connect(lambda: went.append(True))
+        self.page.back_button.click()
+        self.assertEqual(went, [True])
+
+
+class ModelListTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.list = ModelList(list(SPEECH_MODELS), WHISPER)
+        self.picked: list[str] = []
+        self.wanted: list[str] = []
+        self.list.picked.connect(self.picked.append)
+        self.list.settings_wanted.connect(self.wanted.append)
+
+    def chosen(self) -> list[str]:
+        return [name for name, (choose, _, _) in self.list.rows.items() if choose.isChecked()]
+
+    def test_a_pick_is_asked_for_and_shown_only_when_the_model_is_there(self) -> None:
+        self.list.rows[SENSE][0].click()
+        self.assertEqual(self.picked, [SENSE])
+        self.assertEqual(self.chosen(), [WHISPER])
+        self.list.set_current(SENSE)
+        self.assertEqual(self.chosen(), [SENSE])
+
+    def test_the_model_in_use_is_not_asked_for_again(self) -> None:
+        self.list.rows[WHISPER][0].click()
+        self.assertEqual(self.picked, [])
+
+    def test_the_settings_of_any_model_open_without_choosing_it(self) -> None:
+        self.list.set_choosing(False)
+        self.list.settings_buttons[SENSE].click()
+        self.assertEqual((self.wanted, self.picked), ([SENSE], []))
+
+    def test_badges_and_the_number_of_changed_settings(self) -> None:
+        self.list.paint({WHISPER: ("In use", "ok")}, {"sensevoice": {"threads": 2, "use_itn": False}, "whisper-large-v3-turbo": {"beam_size": 1}})
+        self.assertEqual(self.list.rows[WHISPER][1].text(), "In use")
+        self.assertTrue(self.list.rows[SENSE][1].isHidden())
+        self.assertIn("2 settings changed", self.list.rows[SENSE][2].text())
+        self.assertNotIn("changed", self.list.rows[WHISPER][2].text())
 
 
 if __name__ == "__main__":

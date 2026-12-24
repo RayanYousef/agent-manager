@@ -1,6 +1,6 @@
 """The settings each speech-to-text model has, declared as data.
 
-A model lists its options once (`SPEECH_MODELS` in transcriber.py). The Model settings page draws
+A model lists its options once (`SPEECH_MODELS` in transcriber.py). The Models page draws
 them, settings.json keeps what the owner changed (`speech_options`), and the transcriber reads
 them when the model runs. Nothing else has to know about a new option or a new model.
 

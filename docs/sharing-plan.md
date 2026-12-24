@@ -50,7 +50,7 @@ One setup file that installs the app. The other person must not need to install 
 - **Start with Windows** is a shortcut placed by hand in the Startup folder. It must become a switch in the app.
 - **Python and uv.** The app runs from a Python environment made with uv. The installer must carry its own copy.
 - **The model folders.** Models live inside the app folder (`models/`, `engines/`). An installed app should keep them in the user's data folder, so an update of the app does not delete them.
-- **English by default.** The speech models start set to English. The language can be changed per model on the Model settings page.
+- **English by default.** The speech models start set to English. The language can be changed per model in the settings of the model.
 
 ## To check before sharing
 

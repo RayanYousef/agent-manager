@@ -172,7 +172,7 @@ On first use of each voice, the worker records a short reference sentence in `en
 
 ## Settings of each speech model
 
-Window → **Model settings**, or the **Settings** button next to the model on the Models page. Choose a model at the top to see its settings. Each model keeps its own, also when it steps in as a fallback. **Reset to defaults** resets only the model shown.
+Window → **Models** → **Speech to text**, then the **Settings** button of a model. **All models** leads back to the list. You can open the settings of a model without choosing it. Each model keeps its own, also when it steps in as a fallback. **Reset to defaults** resets only the model shown.
 
 | Setting | Whisper, Whisper Egyptian | Groq (both) | Parakeet | SenseVoice | Default |
 | --- | --- | --- | --- | --- | --- |

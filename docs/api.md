@@ -185,7 +185,7 @@ A voice name is `<source>: <voice>`. The sources:
 
 ## GET /settings/shortcuts
 
-The talk shortcuts as the owner set them on the Shortcuts page, in words. Needs `X-Voice-Key`.
+The talk shortcuts as the owner set them under Dictation → Talking, in words. Needs `X-Voice-Key`.
 
 ```json
 {"dictate": "Mouse 5", "assistant": "Ctrl+Alt+Space", "assistant_enabled": true}

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QAbstractScrollArea, QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractButton, QAbstractScrollArea, QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
 FONT = '"Segoe UI Variable Text", "Segoe UI"'
 MONO = '"Cascadia Mono", "Consolas"'
@@ -45,6 +45,7 @@ def style_sheet(chevron: Path) -> str:
     QLabel#rowTitle {{ color: #E8ECF4; font-size: 13px; font-weight: 500; }}
     QLabel#rowSub {{ color: #7B869E; font-size: 11.5px; }}
     QLabel#strong {{ color: #F3F5F8; font-size: 13px; font-weight: 600; }}
+    QLabel#heading {{ color: #F3F5F8; font-size: 16px; font-weight: 600; }}
     QLabel#quiet {{ color: #7B869E; font-size: 12px; }}
     QLabel#tick {{ color: #6F7B91; font-size: 11px; }}
     QLabel#value {{ color: #60A5FA; font-size: 13px; font-weight: 600; }}
@@ -114,6 +115,20 @@ def style_sheet(chevron: Path) -> str:
     QPushButton#nav:hover {{ background: #1D2230; }}
     QPushButton#nav:checked {{ color: #F3F5F8; font-weight: 600; border: 1px solid #38435B;
         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #293245, stop:1 #202736); }}
+
+    QFrame#segments {{ background: #161A23; border: 1px solid #252B38; border-radius: 12px; }}
+    QPushButton#segment {{ background: transparent; border: 1px solid transparent; border-radius: 8px; min-height: 30px;
+                           padding: 0 16px; color: #8F9BB0; font-size: 13px; font-weight: 500; }}
+    QPushButton#segment:hover {{ background: #1D2230; }}
+    QPushButton#segment:checked {{ color: #F3F5F8; font-weight: 600; border: 1px solid #38435B;
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #293245, stop:1 #202736); }}
+
+    QRadioButton {{ color: #F3F5F8; font-size: 13px; font-weight: 600; spacing: 12px; }}
+    QRadioButton:disabled {{ color: #7B869E; }}
+    QRadioButton::indicator {{ width: 16px; height: 16px; border-radius: 9px; border: 1px solid #4A5672; background: #11141B; }}
+    QRadioButton::indicator:hover {{ border-color: #60A5FA; }}
+    QRadioButton::indicator:checked {{ border: 1px solid #3B82F6;
+        background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 #F8FAFC, stop:0.42 #F8FAFC, stop:0.5 #2563EB, stop:1 #2563EB); }}
 
     QPushButton#chrome {{ background: transparent; border: none; border-radius: 6px; min-height: 28px;
                           min-width: 34px; max-width: 34px; padding: 0; color: #9CA7BC; font-size: 15px; font-weight: 400; }}
@@ -590,6 +605,137 @@ class SwitchRow(QWidget):
         self.switch.setEnabled(enabled)
         self.switch.toggled.connect(self.toggled)
         row.addWidget(self.switch, 0, Qt.AlignVCenter)
+
+
+CONTROL_WIDTH = 320  # every list on a settings page, so they line up
+
+
+class SliderRow(QWidget):
+    """One setting on a slider: title and value above it, its ends beside it, a quiet note below.
+
+    The slider moves in whole steps; `shown(step)` says a step in words. `moved` follows the slider,
+    `picked` comes when it is let go or moved with the keyboard.
+    """
+
+    moved = Signal(int)
+    picked = Signal(int)
+
+    def __init__(self, title: str, note: str, low: int, high: int, step: int, shown, ends: tuple[str, str] = ("", "")) -> None:
+        super().__init__()
+        self._shown = shown
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 7, 0, 7)
+        column.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(label(title, "strong"))
+        head.addStretch(1)
+        self.value = label(shown(step), "value")
+        head.addWidget(self.value)
+        column.addLayout(head)
+        line = QHBoxLayout()
+        line.setSpacing(10)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setAccessibleName(title)
+        self.slider.setAccessibleDescription(note)
+        self.slider.setRange(low, high)
+        self.slider.setPageStep(1)
+        self.slider.setValue(step)
+        self.slider.valueChanged.connect(self._follow)
+        self.slider.sliderReleased.connect(lambda: self.picked.emit(self.slider.value()))
+        line.addWidget(label(ends[0] or shown(low), "tick"))
+        line.addWidget(self.slider, 1)
+        line.addWidget(label(ends[1] or shown(high), "tick"))
+        column.addLayout(line)
+        if note:
+            column.addWidget(label(note, "quiet", wrap=True))
+
+    def _follow(self, step: int) -> None:
+        self.value.setText(self._shown(step))
+        self.moved.emit(step)
+        if not self.slider.isSliderDown():
+            self.picked.emit(step)
+
+
+class ChoiceRow(QWidget):
+    """One setting picked from a list: a title on the left, the list on the right, a quiet note below."""
+
+    picked = Signal(str)
+
+    def __init__(self, title: str, items, current: str, note: str = "", width: int = CONTROL_WIDTH) -> None:
+        super().__init__()
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 4, 0, 4)
+        column.setSpacing(4)
+        row = QHBoxLayout()
+        row.addWidget(label(title, "strong"))
+        row.addStretch(1)
+        self.menu = QComboBox()
+        self.menu.setFixedWidth(width)
+        self.menu.setAccessibleName(title)
+        self.menu.setAccessibleDescription(note)
+        self.menu.addItems(list(items))
+        self.menu.setCurrentText(current)
+        self.menu.textActivated.connect(self.picked)
+        row.addWidget(self.menu)
+        column.addLayout(row)
+        if note:
+            column.addWidget(label(note, "quiet", wrap=True))
+
+
+class Folded(Card):
+    """A card for rarely needed settings: closed at first, opened with its button. Fill `inside`."""
+
+    def __init__(self, note: str = "Rarely needed.", is_open: bool = False) -> None:
+        super().__init__("", radius=12, margins=(16, 10, 16, 10))
+        head = QHBoxLayout()
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        texts.addWidget(label("ADVANCED", "group"))
+        self.note = label(note, "quiet", wrap=True)
+        texts.addWidget(self.note)
+        head.addLayout(texts, 1)
+        self.toggle = button("", "secondary")
+        self.toggle.setFixedWidth(84)
+        self.toggle.clicked.connect(lambda: self.set_open(not self.is_open))
+        head.addWidget(self.toggle)
+        self.body.addLayout(head)
+        self._holder = QWidget()
+        self.inside = QVBoxLayout(self._holder)
+        self.inside.setContentsMargins(0, 8, 0, 0)
+        self.inside.setSpacing(0)
+        self.body.addWidget(self._holder)
+        self.set_open(is_open)
+
+    def set_open(self, is_open: bool) -> None:
+        self.is_open = is_open
+        self._holder.setVisible(is_open)
+        self.toggle.setText("Hide" if is_open else "Show")
+        self.toggle.setAccessibleName("Hide the advanced settings" if is_open else "Show the advanced settings")
+
+
+class Segments(QFrame):
+    """The row of tabs on top of a page. `chosen` also comes when the open tab is clicked again."""
+
+    chosen = Signal(int)
+
+    def __init__(self, names: list[str]) -> None:
+        super().__init__()
+        self.setObjectName("segments")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 4, 4, 4)
+        row.setSpacing(2)
+        self._group = QButtonGroup(self)
+        for index, name in enumerate(names):
+            tab = button(name, "segment")
+            tab.setCheckable(True)
+            self._group.addButton(tab, index)
+            row.addWidget(tab, 1)
+        self._group.button(0).setChecked(True)
+        self._group.idClicked.connect(self.chosen)
+
+    def choose(self, index: int) -> None:
+        self._group.button(index).setChecked(True)
 
 
 class WheelGuard(QObject):

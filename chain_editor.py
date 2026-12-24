@@ -66,7 +66,8 @@ class ChainEditor(QWidget):
         number.setFixedWidth(18)
         row.addWidget(number)
         menu = QComboBox()
-        menu.setMinimumWidth(300)
+        menu.setMinimumWidth(220)
+        menu.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)  # it takes the room there is
         # Each choice once: what other rows hold is left out of this row's menu.
         choices = [option for option in self._options if option == entry or option not in self._chain]
         menu.addItems(choices)

@@ -103,7 +103,7 @@ These are in the example `AGENTS.md`. Keep them if you write your own.
 
 ## Setting it up with DeepSeek Harness
 
-1. Install and run Voice Hub. Set the request shortcut on the Shortcuts page (default Mouse 4).
+1. Install and run Voice Hub. Set the request shortcut under Dictation → Talking (default Mouse 4).
 2. In DSH, enable the **voice-assistant** plugin. It finds Voice Hub by itself: it reads `speak_port` and `speak_key` from `%LOCALAPPDATA%\voice-hub\settings.json` and reconnects when Voice Hub restarts.
 3. Open **Voice manager** in the sidebar and create the manager, or copy the example folder into `%USERPROFILE%\dsh-voice-agents\` first.
 4. Press the request shortcut and say "What sessions are running?".

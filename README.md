@@ -69,7 +69,7 @@ Every model, its size, its source and its folder are in **[docs/models.md](docs/
 ```powershell
 .\start-voice-hub.cmd               # start with the window
 .\start-voice-hub.cmd --tray        # start hidden in the tray
-.\start-voice-hub.cmd --tab=Voice   # open on one page
+.\start-voice-hub.cmd --tab=Voice   # open on one page or tab
 ```
 
 The launcher uses `.venv\Scripts\pythonw.exe`, so no console window stays open. To see errors in a console while you test, run `uv run python app.py`.
@@ -88,24 +88,25 @@ The launcher uses `.venv\Scripts\pythonw.exe`, so no console window stays open. 
 | **Escape** while the voice talks | Stops the voice. |
 | Stop within 0.7 seconds of starting | Treated as a mistake and cancelled. |
 
-The shortcuts can be changed on the Shortcuts page (a key, a key combination or a mouse button). While Voice Hub runs, the shortcut buttons no longer reach other programs; for example, Mouse 4 and Mouse 5 stop working as Back and Forward.
+The shortcuts can be changed under Dictation → Talking (a key, a key combination or a mouse button). While Voice Hub runs, the shortcut buttons no longer reach other programs; for example, Mouse 4 and Mouse 5 stop working as Back and Forward.
 
 ## Configuration
 
-All settings are made in the window. Each page holds one topic:
+All settings are made in the window. The menu on the left has six pages; most have tabs on top:
 
-| Page | What is there |
-| --- | --- |
-| Home | The status card with the Start button, and the list of what you said. |
-| Shortcuts | The dictation and request shortcuts: a key, a key combination or a mouse button. |
-| Models | The speech model, the voice source and voice, and the Groq key. |
-| Model settings | The settings of each speech model: language, words to expect, search width and more. Each model has its own. See [docs/models.md](docs/models.md#settings-of-each-speech-model). |
-| Dictation | Live typing, how a recording stops (the delay after Stop, Escape, accidental clicks), keeping the last recording. |
-| Sign | The small sign on the screen: show it or not, show the heard words, where it sits, a lock. |
-| Sound | Other sound while you record (pause, mute, hide your voice) and while the voice talks (turn other programs down). |
-| Voice | The voice, speed, loudness, a Test button, an Arabic voice for Arabic text, Escape to stop it. |
-| Microphone | Microphone volume, put it back when another program changes it, raise it to 100% while recording. |
-| Connections | Where requests are sent (`send_to`), and the local address and key. |
+| Page | Tab | What is there |
+| --- | --- | --- |
+| Home | | The status card with the Start button, and the list of what you said. |
+| Dictation | Talking | The talk buttons, live typing, the start beep, Escape. Under Advanced: catching the first and last words, accidental clicks, keeping the last recording. |
+| | Sign on screen | The small sign on the screen: show it or not, show the heard words, where it sits, a lock. |
+| Voice | Voice | The voice source and the voice, a Test button, speed, loudness, an Arabic voice for Arabic text. |
+| | Replies | Speak replies or show them as text, where and how long, Escape to stop the voice. |
+| Models | Speech to text | The list of speech models. Click one to use it. **Settings** opens its own settings: language, words to expect, search width and more. See [docs/models.md](docs/models.md#settings-of-each-speech-model). |
+| | Fallback order | What takes over when a model or voice cannot be used. |
+| | Groq | The Groq key, and how recordings are sent. |
+| Sound and mic | Other sound | Other sound while you record (pause, mute) and while the voice talks (turn other programs down). |
+| | Microphone | Which microphone, its volume, put it back when another program changes it, raise it to 100% while recording. |
+| Connections | | Where requests are sent (`send_to`), and the local address and key. |
 
 Settings and logs are stored per user, **outside** the project, in `%LOCALAPPDATA%\voice-hub\`:
 
@@ -116,7 +117,7 @@ Settings and logs are stored per user, **outside** the project, in `%LOCALAPPDAT
 | `whisper.log`, `omnivoice.log` | Output of the Whisper and OmniVoice helper programs. |
 | `crash.log` | Written when Windows kills the app. |
 
-**Groq (online models).** On the Models page, pick "Groq Whisper" for dictation or "Groq" as the voice source. Paste your key from console.groq.com. The key is stored in the Windows Credential Manager (as `voice-hub/groq`), never in a file. Recordings and text are sent to Groq while it is selected. The Groq voice needs its terms accepted once at console.groq.com.
+**Groq (online models).** Paste your key from console.groq.com under Models → Groq. Then pick "Groq Whisper" under Models → Speech to text, or "Groq" as the source on the Voice page. The key is stored in the Windows Credential Manager (as `voice-hub/groq`), never in a file. Recordings and text are sent to Groq while it is selected. The Groq voice needs its terms accepted once at console.groq.com.
 
 **Calls.** Voice Hub does not touch what call apps hear: they use your real microphone, and you mute yourself in the call app while you dictate. (It used to route calls through the VB-CABLE virtual microphone; that is gone. If a call app is still set to **CABLE Output**, set it back to your microphone.)
 
@@ -155,8 +156,8 @@ uv run python tests/check_transcriber.py <file.wav>     # hearing, with a 16 kHz
 | Mouse 4 / Mouse 5 do not go Back / Forward any more | That is expected while Voice Hub runs. Change the shortcuts in the window. |
 | A program gets `401` from the API | The `X-Voice-Key` header is missing or wrong. Read `speak_key` from `settings.json`. |
 | A web page gets `403` | On purpose: the API refuses requests from web pages (with an `Origin` header). |
-| Wrong words in another language | Hearing is set to English until you change it. For Arabic, pick **Whisper Egyptian** on the Models page if it is installed. For other languages, choose yours for Whisper or a Groq model on the Model settings page. Parakeet knows only English; SenseVoice also knows Chinese, Cantonese, Japanese and Korean. |
-| Names are spelled wrong | Add them to **Words to expect** on the Model settings page (Whisper, Parakeet and Groq). |
+| Wrong words in another language | Hearing is set to English until you change it. For Arabic, pick **Whisper Egyptian** under Models if it is installed. For other languages, choose yours in the settings of Whisper or a Groq model. Parakeet knows only English; SenseVoice also knows Chinese, Cantonese, Japanese and Korean. |
+| Names are spelled wrong | Add them to **Words to expect** in the settings of the model (Whisper, Parakeet and Groq). |
 
 ## Limits
 

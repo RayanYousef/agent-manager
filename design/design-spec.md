@@ -125,7 +125,7 @@ Where any mockup differs from this document, **this spec wins** (see Section 9 f
 
 | Element | Measurement |
 | --- | --- |
-| Default window size | **640 × 670 px** (minimum `580 × 560 px`, resizable) |
+| Window size | **820 × 700 px**, fixed (the first design was `640 × 670 px`, resizable) |
 | Outer window corner radius | `14 px` (frameless `WA_TranslucentBackground` container with clipped `QPainterPath`) |
 | Custom title bar height | `40 px` (left padding `16 px`, app icon `22 × 22 px` radius `6 px`, window control buttons `36 × 32 px`) |
 | Window outer content padding | `16 px` left/right, `12 px` top (below title bar), `12 px` bottom |
@@ -201,7 +201,40 @@ All effects use standard Qt painting (`QLinearGradient`, `QRadialGradient`, `QGr
 
 ## 6. Screen-by-Screen Layout & Widgets
 
-### Shared Window Chrome (All 5 Tabs)
+### Window Structure (since 23 December 2026)
+
+This part replaces the five tabs described further below wherever they differ. The tab descriptions and the mockups stay as a reference for the look of the cards.
+
+**Window:** `820 × 700 px`, one fixed size. Title bar `40 px`, footer as before.
+
+**Menu on the left** (`168 px` wide, `#161A23`, radius `12 px`): six entries, in three groups with a thin line between them. It must stay short; a new topic becomes a tab or a card, not an entry.
+
+| Group | Entry | Tabs on top of the page |
+| --- | --- | --- |
+| Daily | Home | |
+| What you hear and say | Dictation | Talking · Sign on screen |
+| | Voice | Voice · Replies |
+| | Models | Speech to text · Fallback order · Groq |
+| Around it | Sound and mic | Other sound · Microphone |
+| | Connections | |
+
+**Tabs** (`Segments`): the old top navigation bar, now inside a page. Track `#161A23`, border `#252B38`, radius `12 px`, inner padding `4 px`; equal-width pills, radius `8 px`, the active one filled like the active menu entry. The tabs stay in place while the content below scrolls.
+
+**Page:** one intro line, then cards `8 px` apart. Card radius `12 px`, padding `16, 12, 16, 8 px`, a small uppercase heading. Cards are equally wide on every page, with or without a scroll bar. A page should fit without scrolling; the settings of one model may scroll.
+
+**Rows inside a card**, a thin line between them, always title in `strong` and note in `quiet`:
+- Switch: title and note on the left, switch on the right (`SwitchRow`).
+- List: title on the left, a list of `320 px` on the right, note below (`ChoiceRow`).
+- Slider: title and value above, the slider with its two ends written beside it, note below (`SliderRow`).
+- A control that depends on a switch is greyed out while the switch is off.
+
+**Advanced** (`Folded`): the last card of a page, closed at first, one line saying what is inside, a `Show` / `Hide` button.
+
+**Models → Speech to text:** one row per model: a round button to choose it, the name, a quiet line about it (also "2 settings changed"), a badge (`In use` green, `Fallback 1` grey, `Loading...`), and a `Settings` button. Settings opens the settings of that model in the place of the list, with `‹ All models`, the name and `Reset to defaults` at the top.
+
+---
+
+### Shared Window Chrome (the first design, with 5 tabs)
 1. **Custom Title Bar** (`QWidget`, height `40 px`, draggable via mouse press/move):
    - Left: `22 × 22 px` rounded blue app icon (white mic glyph) + `Voice Hub` (`QLabel`).
    - Right: flat icon `QPushButton`s for Minimize (`—`), Maximize/Restore (`□`), Close (`×`, hides to tray). Close hover fill `#DC2626` with white icon; min/max hover `#222836`.

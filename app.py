@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QSystemTrayIcon,
@@ -64,7 +65,7 @@ import service_status
 import shortcuts
 from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber, speech_models
 from chain_editor import ChainEditor
-from model_settings import ModelSettings
+from model_settings import ModelList, ModelSettings
 from service_status import IN_USE, NAMES as SERVICE_NAMES, SPEECH as GROQ_SPEECH, VOICE as GROQ_VOICE, ServiceStatus
 from speaker import GROQ_LIMIT_HOLD_SECONDS, chain_voices, reads_arabic
 from transcriber import chain_speech_models, default_speech_chain
@@ -75,7 +76,11 @@ from ui_widgets import (
     Badge,
     Banner,
     Card,
+    ChoiceRow,
+    Folded,
     HeroCard,
+    Segments,
+    SliderRow,
     StatusDot,
     Sweep,
     SwitchRow,
@@ -101,7 +106,9 @@ VK_ESCAPE = 0x1B
 WM_MBUTTONDOWN = 0x0207
 WM_MBUTTONUP = 0x0208
 LLKHF_INJECTED = 0x10  # a key sent by a program (such as our own Ctrl+V), not pressed by a person
-SHORTCUT_ROWS = (("dictate_button", "Dictation (typed at the cursor)"), ("request_button", "Request (sent to programs)"))
+SHORTCUT_ROWS = (("dictate_button", "Dictation", "What you say is typed at the cursor"),
+                 ("request_button", "Request", "What you say is sent to programs that listen, not typed"))
+SHORTCUT_HELP = "A talk button can be any mouse button but left and right, any key, or a key with Ctrl, Alt, Shift or Win."
 MOUSE_5 = 2  # XBUTTON2, the "Forward" side button
 MOUSE_4 = 1  # XBUTTON1, the "Back" side button
 ERROR_ALREADY_EXISTS = 183
@@ -112,9 +119,22 @@ OUTPUTS = {"Speak out loud": "speak", "Show on screen, no sound": "show", "Speak
 SILENT = "Show on screen, no sound"
 FOLLOW_WINDOWS = "Follow Windows (the default microphone)"
 CAPTION_TIMES = {"Long enough to read it": -1, "10 seconds": 10, "30 seconds": 30, "Until I close it": UNTIL_CLOSED}
-TABS = ("Home", "Shortcuts", "Models", "Model settings", "Dictation", "Sign", "Sound", "Voice", "Microphone", "Connections")
-OLD_TAB_NAMES = {"While dictating": "Dictation", "Speaking": "Voice"}  # names used before the tabs were regrouped
-TAB_ICONS = ("home", "keys", "sliders", "tune", "mic", "sign", "speaker", "voice", "bars", "plug")
+# The menu on the left. A page with several topics has tabs on top; see `_page_...` for what each holds.
+TABS = ("Home", "Dictation", "Voice", "Models", "Sound and mic", "Connections")
+TAB_ICONS = ("home", "mic", "voice", "sliders", "speaker", "plug")
+VIEWS = {
+    "Dictation": ("Talking", "Sign on screen"),
+    "Voice": ("Voice", "Replies"),
+    "Models": ("Speech to text", "Fallback order", "Groq"),
+    "Sound and mic": ("Other sound", "Microphone"),
+}
+# Names `--tab=` also takes: every tab on top of a page, and the pages from before they were grouped.
+PLACES_IN_WINDOW = {
+    **{view: (page, index) for page, views in VIEWS.items() for index, view in enumerate(views)},
+    **{page: (page, 0) for page in TABS},
+    "Shortcuts": ("Dictation", 0), "While dictating": ("Dictation", 0), "Sign": ("Dictation", 1),
+    "Speaking": ("Voice", 0), "Model settings": ("Models", 0), "Sound": ("Sound and mic", 0),
+}
 
 log = logging.getLogger("app")
 
@@ -260,9 +280,8 @@ class App:
         self._reload_timer.timeout.connect(self._reload_speech_model)
         self._build_window()
         if open_tab:
-            open_tab = OLD_TAB_NAMES.get(open_tab, open_tab)
-            if open_tab in TABS:
-                self._open_tab(TABS.index(open_tab))
+            if open_tab in PLACES_IN_WINDOW:
+                self._open_place(*PLACES_IN_WINDOW[open_tab])
             else:
                 log.warning("there is no tab called %s", open_tab)
         self._overlay = Overlay(self._level)
@@ -333,7 +352,7 @@ class App:
     def _paint_pill(pill: QPushButton, tone: str | None) -> None:
         fill, border, dot, color = TONES[tone] if tone else ("#202634", "#2E3648", "#6F7B91", "#9CA7BC")
         pill.setStyleSheet(
-            f"QPushButton {{ background: {fill}; border: 1px solid {border}; border-radius: 9px; color: {color};"
+            f"QPushButton {{ background: {fill}; border: 1px solid {border}; border-radius: 9px; color: {color}; min-height: 20px;"
             " font-size: 11.5px; font-weight: 500; padding: 3px 10px; }"
             f" QPushButton:hover {{ border-color: {dot}; }}"
         )
@@ -441,16 +460,20 @@ class App:
             tab.setIconSize(QSize(14, 14))
             self._nav.addButton(tab, index)
             column.addWidget(tab)
-            if index == 0:  # Home is the daily page; the rest are settings
+            if index in (0, 3):  # Home is the daily page; then what you hear and say; then the surroundings
                 column.addSpacing(6)
                 column.addWidget(divider())
                 column.addSpacing(6)
         column.addStretch(1)
-        self._nav.idClicked.connect(self._pages.setCurrentIndex)
+        self._nav.idClicked.connect(self._on_nav)
 
-        for build in (self._page_home, self._page_shortcuts, self._page_models, self._page_model_settings, self._page_dictation, self._page_sign, self._page_sound,
-                      self._page_voice, self._page_microphone, self._page_connections):
-            self._pages.addWidget(build())
+        self._views: dict[str, tuple[Segments, QStackedWidget]] = {}
+        for page, builds in zip(TABS, ((self._page_home,), (self._page_talking, self._page_sign), (self._page_voice, self._page_replies),
+                                       (self._page_models, self._page_fallback, self._page_groq),
+                                       (self._page_sound, self._page_microphone), (self._page_connections,))):
+            built = [build() for build in builds]
+            self._pages.addWidget(self._with_tabs(page, built) if len(built) > 1 else built[0])
+        self._views["Models"][0].chosen.connect(lambda _index: self._show_model_list())
         middle = QHBoxLayout()
         middle.setContentsMargins(15, 12, 0, 0)
         middle.setSpacing(0)
@@ -477,6 +500,38 @@ class App:
         self._nav.button(index).setChecked(True)
         self._pages.setCurrentIndex(index)
 
+    def _on_nav(self, index: int) -> None:
+        self._pages.setCurrentIndex(index)
+        if TABS[index] == "Models":
+            self._show_model_list()  # the page starts at the list, not at the model opened last
+
+    def _open_place(self, page: str, view: int = 0) -> None:
+        """Opens a page of the window, and one of the tabs on top of it."""
+        self._open_tab(TABS.index(page))
+        if page in self._views:
+            segments, stack = self._views[page]
+            segments.choose(view)
+            stack.setCurrentIndex(view)
+
+    def _with_tabs(self, page: str, built: list[QWidget]) -> QWidget:
+        """One page with several topics: a row of tabs on top, one topic below it at a time."""
+        holder = QWidget()
+        column = QVBoxLayout(holder)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(12)
+        segments = Segments(list(VIEWS[page]))
+        line = QHBoxLayout()
+        line.setContentsMargins(15, 0, 15, 0)
+        line.addWidget(segments)
+        column.addLayout(line)
+        stack = QStackedWidget()
+        for view in built:
+            stack.addWidget(view)
+        segments.chosen.connect(stack.setCurrentIndex)
+        column.addWidget(stack, 1)
+        self._views[page] = (segments, stack)
+        return holder
+
     @staticmethod
     def _page(intro: str = "", scroll: bool = False) -> tuple[QWidget, QVBoxLayout]:
         """An empty page with the standard margins. Returns the page and the layout to fill."""
@@ -498,6 +553,8 @@ class App:
         inner.setStyleSheet("QWidget#pageInner { background: transparent; }")
         inner.setObjectName("pageInner")
         area.setWidget(inner)
+        # The scroll bar takes 6 px. They come off the empty edge, so cards are equally wide on every page.
+        area.verticalScrollBar().rangeChanged.connect(lambda _low, high: column.setContentsMargins(15, 0, 9 if high else 15, 0))
         return area, column
 
     def _page_home(self) -> QWidget:
@@ -578,7 +635,10 @@ class App:
         return page
 
     def _cards(self, column: QVBoxLayout):
-        """Two helpers for a settings page: `card(title)` adds a card, `switch(...)` adds an on/off row to it."""
+        """Two helpers for a settings page: `card(title)` adds a card, `switch(...)` adds an on/off row to it.
+
+        `into` is a card, or the inside of a `Folded` card.
+        """
         column.setSpacing(8)
 
         def card(title: str) -> Card:
@@ -586,48 +646,76 @@ class App:
             column.addWidget(made)
             return made
 
-        def switch(into: Card, key: str, title: str, note: str = "", enabled: bool = True, first: bool = False) -> SwitchRow:
+        def switch(into, key: str, title: str, note: str = "", enabled: bool = True, first: bool = False) -> SwitchRow:
+            body = into.inside if isinstance(into, Folded) else into.body
             if not first:
-                into.body.addWidget(divider())
-            row = SwitchRow(title, note, bool(self._settings.get(key)), enabled, below=bool(note))
+                body.addWidget(divider())
+            row = SwitchRow(title, note, bool(self._settings.get(key)), enabled, below=True)
             row.toggled.connect(lambda on: self._settings.set(key, on))
-            into.body.addWidget(row)
+            body.addWidget(row)
             return row
 
         return card, switch
 
-    def _page_shortcuts(self) -> QWidget:
-        page, column = self._page("The buttons that start and stop recording. Press Record, then the mouse button, "
-                                  "key or key combination you want.", scroll=True)
+    def _page_talking(self) -> QWidget:
+        page, column = self._page("Press a talk button, speak, and press it again.", scroll=True)
         card, switch = self._cards(column)
         talk = card("Talk buttons")
         self._shortcut_values: dict[str, QLabel] = {}
         self._shortcut_buttons: dict[str, QPushButton] = {}
-        for index, (key, title) in enumerate(SHORTCUT_ROWS):
-            if index:
-                talk.body.addWidget(divider())
+        for key, title, note in SHORTCUT_ROWS:
             row = QHBoxLayout()
-            row.setSpacing(10)
-            row.addWidget(label(title, "rowTitle"))
-            row.addStretch(1)
+            row.setContentsMargins(0, 7, 0, 7)
+            row.setSpacing(12)
+            texts = QVBoxLayout()
+            texts.setSpacing(2)
+            texts.addWidget(label(title, "strong"))
+            texts.addWidget(label(note, "quiet", wrap=True))
+            row.addLayout(texts, 1)
             value = label(self._shortcut_name(key), "value")
             row.addWidget(value)
-            record = button("Record", "secondary")
-            record.setFixedWidth(150)
+            record = button("Change", "secondary")
+            record.setFixedWidth(130)
+            record.setAccessibleName(f"Change the button for: {title}")
             record.setFocusPolicy(Qt.NoFocus)  # Space or Enter must reach the recording, not press the button again
             record.clicked.connect(lambda _=False, key=key: self._record_shortcut(key))
             row.addWidget(record)
             talk.body.addLayout(row)
-            talk.body.addSpacing(4)
+            talk.body.addWidget(divider())
             self._shortcut_values[key] = value
             self._shortcut_buttons[key] = record
-        switch(talk, "assistant_shortcut", "The request shortcut is on",
-               "Off: that button or key works as usual in other programs")
-        self._shortcut_note = label("Allowed: any mouse button but left and right, any key, or a key with Ctrl, Alt, "
-                                    "Shift or Win. Escape cancels while recording.", "rowSub", wrap=True)
-        talk.body.addSpacing(6)
+        switch(talk, "assistant_shortcut", "Use the request button",
+               "Off: that button or key works as usual in other programs", first=True)
+        self._shortcut_note = label(SHORTCUT_HELP, "quiet", wrap=True)
         talk.body.addWidget(self._shortcut_note)
         talk.body.addSpacing(6)
+
+        daily = card("While you talk")
+        switch(daily, "type_live", "Type while I speak", "Off: everything is typed once, when you stop", first=True)
+        switch(daily, "start_sound", "Beep when recording starts", "A short high tone once the microphone is open")
+        switch(daily, "escape_cancels", "Escape cancels the recording", "Nothing is typed, copied, or sent")
+
+        rare = Folded("Catching the first and last words, accidental clicks, keeping the sound.")
+        self._talking_advanced = rare
+        column.addWidget(rare)
+        before = SliderRow("Keep what I said just before", "Starting to talk a moment before the microphone opens no longer cuts "
+                           "the first word. The sound stays in memory only.",
+                           0, 8, round(self._settings.get("catch_before_ms") / 250), lambda step: f"{step * 250} ms" if step else "Off")
+        before.moved.connect(lambda step: self._settings.set("catch_before_ms", step * 250))
+        rare.inside.addWidget(before)
+        rare.inside.addWidget(divider())
+        delay = SliderRow("Keep recording after I click Stop", "So the last word is not cut.",
+                          0, 20, round(self._settings.get("stop_delay_ms") / 100), lambda step: f"{step * 100} ms" if step else "Off")
+        delay.moved.connect(lambda step: self._settings.set("stop_delay_ms", step * 100))
+        rare.inside.addWidget(delay)
+        ignore = switch(rare, "ignore_short", "Ignore a recording stopped almost at once", "Prevents accidental clicks")
+        short = SliderRow("Almost at once means", "", 3, 30, round(self._settings.get("short_seconds") * 10),
+                          lambda step: f"under {step / 10:.1f} seconds", ends=("0.3 s", "3 s"))
+        short.moved.connect(lambda step: self._settings.set("short_seconds", step / 10))
+        short.setEnabled(bool(self._settings.get("ignore_short")))
+        ignore.toggled.connect(short.setEnabled)
+        rare.inside.addWidget(short)
+        switch(rare, "keep_last_sound", "Keep the sound of my last recording on this PC", "To find out why a text was wrong. Only the newest one is kept")
         column.addStretch(1)
         return page
 
@@ -646,7 +734,7 @@ class App:
             return
         self._capture = key
         for other, record in self._shortcut_buttons.items():
-            record.setText("Press it now..." if other == key else "Record")
+            record.setText("Press it now..." if other == key else "Change")
         self._shortcut_note.setText("Press the mouse button, key or key combination now. Escape cancels.")
 
         def give_up() -> None:
@@ -659,9 +747,8 @@ class App:
         """A shortcut was recorded (or not: None). Saves it unless the other shortcut has it already."""
         self._capture = None
         for record in self._shortcut_buttons.values():
-            record.setText("Record")
-        other = next(name for name, _ in SHORTCUT_ROWS if name != key)
-        other_title = dict(SHORTCUT_ROWS)[other].split(" (")[0].lower()
+            record.setText("Change")
+        other, other_title = next((name, title.lower()) for name, title, _ in SHORTCUT_ROWS if name != key)
         if picked is None:
             message = "Nothing changed."
         elif not shortcuts.valid(picked):
@@ -679,56 +766,43 @@ class App:
         self._refresh()
 
     def _page_models(self) -> QWidget:
-        page, column = self._page("Which model does each job. Groq runs on Groq's servers and uses no memory "
-                                  "on this PC; the local model it replaces is unloaded.", scroll=True)
-        card, switch = self._cards(column)
-
-        model = card("Dictation (speech to text)")
-        row = QHBoxLayout()
-        row.addWidget(label("Model", "rowTitle"))
-        row.addStretch(1)
-        self._model_menu = QComboBox()
-        self._model_menu.setMinimumWidth(340)
+        """Speech to text: the list of models, or the settings of one of them in its place."""
+        page, column = self._page("The model that turns your speech into text. Each one has its own settings.", scroll=True)
+        card, _switch = self._cards(column)
         models = speech_models()
-        self._model_menu.addItems(models)
         wanted = self._settings.get("speech_model")
-        if models:
-            self._model_menu.setCurrentText(wanted if wanted in models else models[0])
-        self._model_menu.textActivated.connect(self._on_speech_model)
-        row.addWidget(self._model_menu)
-        settings = button("Settings", "secondary")
-        settings.setToolTip("The settings of this speech model")
-        settings.clicked.connect(lambda: self._open_model_settings(self._model_menu.currentText()))
-        row.addSpacing(8)
-        row.addWidget(settings)
-        model.body.addLayout(row)
-        model.body.addSpacing(6)
+        self._model_list = ModelList(models, wanted if wanted in models or not models else models[0])
+        self._model_list.picked.connect(self._on_speech_model)
+        self._model_list.settings_wanted.connect(self._open_model_settings)
+        listed = card("Speech models")
+        listed.body.addWidget(self._model_list)
+        self._model_message = label("", "quiet", wrap=True)
+        self._model_message.hide()
+        listed.body.addWidget(self._model_message)
+        listed.body.addSpacing(4)
+        column.addWidget(label("Groq models run on Groq's servers and use no memory here; the local model is then unloaded. "
+                               "The others work without internet.", "quiet", wrap=True))
+        column.addStretch(1)
 
-        source, name = split_voice(self._speaker.voice)
-        voice_card = card("Voice")
-        row = QHBoxLayout()
-        row.addWidget(label("Source", "rowTitle"))
-        row.addStretch(1)
-        self._source_menu = QComboBox()
-        self._source_menu.setFixedWidth(280)
-        self._source_menu.addItems(voice_sources())
-        self._source_menu.setCurrentText(source)
-        self._source_menu.textActivated.connect(self._on_source)
-        row.addWidget(self._source_menu)
-        voice_card.body.addLayout(row)
-        voice_card.body.addSpacing(10)
-        self._source_note = label(SOURCE_NOTES.get(source, ""), "intro", wrap=True)
-        voice_card.body.addWidget(self._source_note)
-        voice_card.body.addSpacing(12)
-        self._source_cost = Banner()
-        voice_card.body.addWidget(self._source_cost)
-        self._show_source_cost(source)
+        detail, inner = self._page(scroll=True)
+        self._model_settings = ModelSettings(
+            self._model_list.current(), lambda: self._settings.get("speech_options"),
+            self._on_speech_options, self._speech_model_state, self._guard_wheel)
+        self._model_settings.back.connect(self._show_model_list)
+        inner.addWidget(self._model_settings)
+        inner.addStretch(1)
 
-        self._fallback_card(card)
+        self._models_stack = QStackedWidget()
+        self._models_stack.addWidget(page)
+        self._models_stack.addWidget(detail)
+        return self._models_stack
 
-        online = card("Groq")
+    def _page_groq(self) -> QWidget:
+        page, column = self._page("Groq runs speech to text and voices on its own servers, over the internet.", scroll=True)
+        card, switch = self._cards(column)
+        online = card("Your key")
         online.body.addWidget(label("Your recordings and the text to speak are sent to Groq while a Groq model "
-                                    "is selected. Get a key at console.groq.com.", "intro", wrap=True))
+                                    "is selected. Get a key at console.groq.com.", "quiet", wrap=True))
         online.body.addSpacing(8)
         line = QHBoxLayout()
         line.setSpacing(8)
@@ -743,8 +817,10 @@ class App:
         line.addWidget(save)
         line.addWidget(test)
         online.body.addLayout(line)
-        key_state = label(" ", "saved")
+        online.body.addSpacing(4)
+        key_state = label(" ", "saved", wrap=True)
         online.body.addWidget(key_state)
+        online.body.addSpacing(4)
 
         def show_key_state(message: str = "") -> None:
             key_state.setText(message or ("A key is saved in the Windows password store." if groq.has_key() else "No key saved yet."))
@@ -767,31 +843,46 @@ class App:
         key_box.returnPressed.connect(save_key)
         test.clicked.connect(test_key)
         show_key_state()
-        fallback = switch(online, "groq_fallback", "Use the fallback order when one fails",
-                          "No internet, a bad key or Groq's limit used up: dictation and the voice go on with the next in the list")
-        fallback.toggled.connect(lambda on: self._apply_fallback())
-        at_end = switch(online, "groq_at_end", "Send the whole recording at the end",
-                        "One request per recording uses less of your Groq allowance. Off: each sentence is sent when you pause")
+        use = card("Dictation with Groq")
+        at_end = switch(use, "groq_at_end", "Send the whole recording at the end",
+                        "One request per recording uses less of your Groq allowance. Off: each sentence is sent when you pause", first=True)
         at_end.toggled.connect(lambda on: self._apply_fallback())
-        online.body.addSpacing(4)
         column.addStretch(1)
         return page
 
     # ---- the settings of each speech model ----
 
-    def _page_model_settings(self) -> QWidget:
-        page, column = self._page("How each speech model listens and writes. Every model keeps its own settings, "
-                                  "also when it steps in as a fallback.", scroll=True)
-        self._model_settings = ModelSettings(
-            speech_models(), self._model_menu.currentText(), lambda: self._settings.get("speech_options"),
-            self._on_speech_options, self._speech_model_state, self._guard_wheel)
-        column.addWidget(self._model_settings)
-        column.addStretch(1)
-        return page
-
     def _open_model_settings(self, name: str) -> None:
+        """The settings of one speech model, in the place of the list."""
         self._model_settings.show_model(name)
-        self._open_tab(TABS.index("Model settings"))
+        self._open_place("Models", 0)
+        self._models_stack.setCurrentIndex(1)
+        self._models_stack.currentWidget().verticalScrollBar().setValue(0)
+
+    def _show_model_list(self) -> None:
+        self._model_settings.flush()
+        self._models_stack.setCurrentIndex(0)
+
+    def _paint_models(self) -> None:
+        """How each speech model is used now: in the list, and above its settings."""
+        self._model_settings.refresh()
+        badges: dict[str, tuple[str, str | None]] = {}
+        if self._settings.get("groq_fallback"):
+            chosen = self._model_list.current()
+            chain = [name for name in list(self._settings.get("speech_chain")) or default_speech_chain() if name != chosen]
+            badges = {name: (f"Fallback {index}", None) for index, name in enumerate(chain, 1)}
+        if self._dictation is not None:
+            badges[self._dictation.model] = ("In use", "ok")
+        if self._loading_model:
+            badges[self._loading_model] = ("Loading...", "checking")
+        self._model_list.paint(badges, self._settings.get("speech_options"))
+
+    def _say_model(self, message: str) -> None:
+        """A line under the list of speech models, and on the Home page."""
+        self._model_message.setText(message)
+        self._model_message.setVisible(bool(message))
+        if message:
+            self._hint.setText(message)
 
     def _speech_model_state(self, name: str) -> tuple[str, str]:
         """How a speech model is used now, for the note above its settings."""
@@ -809,7 +900,7 @@ class App:
         chain = list(self._settings.get("speech_chain")) or default_speech_chain()
         if self._settings.get("groq_fallback") and name in chain:
             return "This model is in your fallback order. It uses these settings when it steps in.", "checking"
-        return "You do not use this model now. Its settings are saved for when you choose it on the Models page.", "checking"
+        return "You do not use this model now. Its settings are saved for when you choose it.", "checking"
 
     def _on_speech_options(self, options: dict) -> None:
         self._settings.set("speech_options", options)
@@ -820,19 +911,19 @@ class App:
         """Hands the settings to the model in use. Those it only reads while loading make it load again."""
         if self._dictation is None:
             return
-        refused = lambda name: self._post(self._model_settings.refresh)
+        refused = lambda name: self._post(self._paint_models)
         if self._dictation.set_options(self._settings.get("speech_options"), refused):
             self._reload_timer.start(1200)
         else:
             self._reload_timer.stop()
-        self._model_settings.refresh()
+        self._paint_models()
 
     def _reload_speech_model(self) -> None:
         if self._dictation is None or self._recording() or self._processing or self._loading_model:
             self._reload_timer.start(1000)  # later; until then the model goes on with its old settings
         elif self._dictation.set_options(self._settings.get("speech_options")):
             self._load_speech_model(self._dictation.model)
-        self._model_settings.refresh()
+        self._paint_models()
 
     def _apply_fallback(self) -> None:
         on = bool(self._settings.get("groq_fallback"))
@@ -844,126 +935,40 @@ class App:
             self._apply_speech_options()
             self._post(self._paint_in_use)
 
-    def _fallback_card(self, card) -> None:
-        """The fallback order of the voice and of dictation, which the owner can change."""
-        order = card("Fallback order")
-        order.body.addWidget(label("When one cannot be used (no internet, Groq's limit used up, not installed), "
-                                   "Voice Hub moves to the next. Only what this PC can use is offered.", "intro", wrap=True))
-        order.body.addSpacing(12)
-        order.body.addWidget(label("Voice (text to speech)", "strong"))
-        order.body.addWidget(label("The voice a reply asks for is tried first, then this list from the top. "
-                                   "Keep them one kind, male or female, so a fallback sounds alike.", "rowSub", wrap=True))
-        order.body.addSpacing(6)
-
-        def save_voices(chain: list[str]) -> None:
-            self._settings.set("voice_chain", chain)
-            self._apply_fallback()
-            log.info("voice fallback order: %s", " > ".join(chain))
-
-        self._voice_chain_editor = ChainEditor(chain_voices(), list(self._settings.get("voice_chain")), save_voices)
-        order.body.addWidget(self._voice_chain_editor)
-        order.body.addSpacing(14)
-        order.body.addWidget(label("Dictation (speech to text)", "strong"))
-        order.body.addWidget(label("The model chosen above comes first, then this list from the top.", "rowSub", wrap=True))
-        order.body.addSpacing(6)
+    def _page_fallback(self) -> QWidget:
+        """The fallback order of dictation and of the voice, which the owner can change."""
+        page, column = self._page("What takes over when a model or voice cannot be used: no internet, Groq's limit used up, "
+                                  "or not installed.", scroll=True)
+        card, switch = self._cards(column)
+        on = card("When one fails")
+        fallback = switch(on, "groq_fallback", "Go on with the next in the list", "Off: only the chosen model and voice are tried", first=True)
+        fallback.toggled.connect(lambda _on: self._apply_fallback())
 
         def save_models(chain: list[str]) -> None:
             self._settings.set("speech_chain", chain)
             self._apply_fallback()
             log.info("speech fallback order: %s", " > ".join(chain))
 
+        speech = card("Speech to text")
+        speech.body.addWidget(label("The model you chose comes first, then this list from the top.", "quiet", wrap=True))
+        speech.body.addSpacing(8)
         speech_chain = list(self._settings.get("speech_chain")) or default_speech_chain()
         self._speech_chain_editor = ChainEditor(chain_speech_models(), speech_chain, save_models)
-        order.body.addWidget(self._speech_chain_editor)
+        speech.body.addWidget(self._speech_chain_editor)
+        speech.body.addSpacing(6)
 
-    def _page_dictation(self) -> QWidget:
-        page, column = self._page("How your speech becomes text.", scroll=True)
-        card, switch = self._cards(column)
+        def save_voices(chain: list[str]) -> None:
+            self._settings.set("voice_chain", chain)
+            self._apply_fallback()
+            log.info("voice fallback order: %s", " > ".join(chain))
 
-        starting = card("Starting")
-        before_row = QHBoxLayout()
-        before_row.setSpacing(12)
-        before_title = "Keep what I said just before"
-        before_row.addWidget(label(before_title, "rowTitle"))
-        before = QSlider(Qt.Horizontal)
-        before.setAccessibleName(before_title)
-        before.setRange(0, 8)  # steps of 250 ms: off to 2 seconds
-        before.setValue(round(self._settings.get("catch_before_ms") / 250))
-        before_row.addWidget(before, 1)
-        before_value = label("2000 ms", "value")
-        before_value.setMinimumWidth(before_value.sizeHint().width())
-        before_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        before_row.addWidget(before_value)
-        starting.body.addLayout(before_row)
-        starting.body.addWidget(label("Starting to talk a moment before the microphone opens no longer cuts the first word. "
-                                      "The sound stays in memory only.", "rowSub", wrap=True))
-        starting.body.addSpacing(6)
-
-        def show_before(step: int) -> None:
-            before_value.setText(f"{step * 250} ms" if step else "Off")
-            self._settings.set("catch_before_ms", step * 250)
-
-        before.valueChanged.connect(show_before)
-        show_before(before.value())
-        switch(starting, "start_sound", "Beep when recording starts", "A short high tone once the microphone is open")
-
-        typing = card("Typing")
-        switch(typing, "type_live", "Type while I speak", "Off: everything is typed once, when you stop", first=True)
-
-        safety = card("Stopping")
-        delay_row = QHBoxLayout()
-        delay_row.setSpacing(12)
-        delay_title = "Keep recording after I click Stop"
-        delay_row.addWidget(label(delay_title, "rowTitle"))
-        delay = QSlider(Qt.Horizontal)
-        delay.setAccessibleName(delay_title)
-        delay.setRange(0, 20)
-        delay.setValue(round(self._settings.get("stop_delay_ms") / 100))
-        delay_row.addWidget(delay, 1)
-        delay_value = label("2000 ms", "value")
-        delay_value.setMinimumWidth(delay_value.sizeHint().width())
-        delay_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        delay_row.addWidget(delay_value)
-        safety.body.addLayout(delay_row)
-
-        def show_delay(step: int) -> None:
-            delay_value.setText(f"{step * 100} ms" if step else "Off")
-
-        delay.valueChanged.connect(show_delay)
-        delay.valueChanged.connect(lambda step: self._settings.set("stop_delay_ms", step * 100))
-        show_delay(delay.value())
-
-
-        switch(safety, "escape_cancels", "Escape cancels the recording", "Nothing is typed, copied, or sent")
-        ignore = switch(safety, "ignore_short", "Ignore a recording stopped almost at once", "Prevents accidental clicks")
-        short_box = QWidget()
-        short_layout = QVBoxLayout(short_box)
-        short_layout.setContentsMargins(14, 0, 0, 8)
-        short_layout.setSpacing(2)
-        heads = QHBoxLayout()
-        heads.addWidget(label("Almost at once means:", "rowSub"))
-        heads.addStretch(1)
-        short_value = label("", "value")
-        heads.addWidget(short_value)
-        short_layout.addLayout(heads)
-        short = QSlider(Qt.Horizontal)
-        short.setRange(3, 30)
-        short.setValue(round(self._settings.get("short_seconds") * 10))
-        short_layout.addWidget(short)
-
-        def on_short(value: int) -> None:
-            self._settings.set("short_seconds", value / 10)
-            short_value.setText(f"under {value / 10:.1f} seconds")
-
-        short.valueChanged.connect(on_short)
-        on_short(short.value())
-        short_box.setEnabled(bool(self._settings.get("ignore_short")))
-        ignore.toggled.connect(short_box.setEnabled)
-        safety.body.addWidget(short_box)
-
-        problems = card("Finding problems")
-        switch(problems, "keep_last_sound", "Keep the sound of my last recording on this PC", "Only the newest one is kept", first=True)
-
+        voice = card("Voice")
+        voice.body.addWidget(label("The voice a reply asks for comes first, then this list from the top. "
+                                   "Keep them all male or all female, so a fallback sounds alike.", "quiet", wrap=True))
+        voice.body.addSpacing(8)
+        self._voice_chain_editor = ChainEditor(chain_voices(), list(self._settings.get("voice_chain")), save_voices)
+        voice.body.addWidget(self._voice_chain_editor)
+        voice.body.addSpacing(6)
         column.addStretch(1)
         return page
 
@@ -976,19 +981,11 @@ class App:
         switch(show, "show_words", "Show the words it hears", "A line of text next to the sign, while you speak")
 
         where = card("Where it sits")
-        row = QHBoxLayout()
-        row.addWidget(label("Place", "rowTitle"))
-        row.addStretch(1)
-        self._sign_place = QComboBox()
-        self._sign_place.setMinimumWidth(240)
-        self._sign_place.addItems(PLACES)
-        self._sign_place.setCurrentText(self._settings.get("sign_place"))
-        self._sign_place.textActivated.connect(self._on_sign_place)
-        row.addWidget(self._sign_place)
-        where.body.addLayout(row)
-        where.body.addSpacing(4)
-        where.body.addWidget(label("You can also drag the sign with the mouse. It stays where you drop it.", "rowSub"))
-        where.body.addSpacing(8)
+        place = ChoiceRow("Place", PLACES, self._settings.get("sign_place"),
+                          "You can also drag the sign with the mouse. It stays where you drop it.")
+        self._sign_place = place.menu
+        place.picked.connect(self._on_sign_place)
+        where.body.addWidget(place)
         switch(where, "sign_locked", "Lock the sign in place", "It cannot be dragged, and mouse clicks pass through it")
 
         column.addStretch(1)
@@ -1005,67 +1002,109 @@ class App:
         talk = card("While the voice talks")
         lower = switch(talk, "lower_others", "Turn other programs down", "Music, videos and calls get quieter, then come back", first=True)
         lower.toggled.connect(lambda on: None if on else self._duck.end())
-        others_row = QHBoxLayout()
-        others_row.setSpacing(12)
-        others_title = "How loud they stay"
-        others_row.addWidget(label(others_title, "rowTitle"))
-        others = QSlider(Qt.Horizontal)
-        others.setAccessibleName(others_title)
-        others.setRange(0, 20)  # steps of 5%
-        others.setValue(round(self._settings.get("others_volume") / 5))
-        others_value = label(f"{self._settings.get('others_volume')}%", "value")
-        others_value.setFixedWidth(44)
+        others = SliderRow("How loud they stay", "", 0, 20, round(self._settings.get("others_volume") / 5), lambda step: f"{step * 5}%")
 
         def on_others(step: int) -> None:
             self._settings.set("others_volume", step * 5)
-            others_value.setText(f"{step * 5}%")
             self._duck.adjust(step * 5)  # heard at once when the voice is talking
 
-        others.valueChanged.connect(on_others)
-        others_row.addWidget(others, 1)
-        others_row.addWidget(others_value)
-        talk.body.addLayout(others_row)
-        talk.body.addSpacing(8)
+        others.moved.connect(on_others)
+        others.setEnabled(bool(self._settings.get("lower_others")))
+        lower.toggled.connect(others.setEnabled)
+        talk.body.addWidget(others)
 
         column.addStretch(1)
         return page
 
     def _page_voice(self) -> QWidget:
-        page, column = self._page("The voice the app uses to read text out loud, for you and for other programs.", scroll=True)
+        page, column = self._page("The voice that reads text out loud, for you and for other programs.", scroll=True)
+        card, switch = self._cards(column)
         if not self._speaker.available:
-            missing = Card()
-            missing.body.addWidget(label("The voice model is not installed.", "quiet"))
-            column.addWidget(missing)
+            card("Voice").body.addWidget(label("No voice is installed.", "quiet"))
             column.addStretch(1)
             return page
 
         source, name = split_voice(self._speaker.voice)
-        output = Card("Speak or show", margins=(18, 16, 18, 12))
-        output.body.addWidget(label("In a meeting, show the replies as text on the screen instead of playing them. "
-                                    "Also in the tray menu: Silent.", "intro", wrap=True))
-        output.body.addSpacing(10)
+        first = card("Voice")
+        sources = ChoiceRow("Source", voice_sources(), source)
+        self._source_menu = sources.menu
+        sources.picked.connect(self._on_source)
+        first.body.addWidget(sources)
+        voices = ChoiceRow("Voice", voices_of(source), name)
+        self._voice_menu = voices.menu
+        voices.picked.connect(self._on_voice)
+        first.body.addWidget(voices)
+        first.body.addSpacing(4)
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        self._source_note = label(SOURCE_NOTES.get(source, ""), "quiet", wrap=True)
+        line.addWidget(self._source_note, 1)
+        line.addSpacing(8)
+        test = button("Test", "primary", "play")
+        test.clicked.connect(self._test_voice)
+        stop = button("Stop", "secondary", "stop", "#E8ECF4")
+        stop.clicked.connect(self._stop_voice)
+        line.addWidget(test)
+        line.addWidget(stop)
+        first.body.addLayout(line)
+        first.body.addSpacing(8)
+        self._source_cost = Banner()
+        first.body.addWidget(self._source_cost)
+        first.body.addSpacing(4)
+        self._show_source_cost(source)
 
-        def menu_row(title: str, items, current: str, on_pick) -> QComboBox:
-            row = QHBoxLayout()
-            row.addWidget(label(title, "rowTitle"))
-            row.addStretch(1)
-            menu = QComboBox()
-            menu.setFixedWidth(280)
-            menu.addItems(list(items))
-            menu.setCurrentText(current)
-            menu.textActivated.connect(on_pick)
-            row.addWidget(menu)
-            output.body.addLayout(row)
-            output.body.addSpacing(8)
-            return menu
+        how = card("Speed and loudness")
+        speed = SliderRow("Speed", "", 14, 30, round(self._settings.get("voice_speed") / 5), lambda step: f"{step * 5}%")
+        speed.moved.connect(self._on_speed)
+        how.body.addWidget(speed)
+        how.body.addWidget(divider())
+        loud = SliderRow("Loudness", "",
+                         4, 40, round(self._settings.get("voice_loudness") / 25), lambda step: f"{step * 25}%")
 
-        self._output_menu = menu_row("Replies", OUTPUTS, self._settings.get("voice_output"), self._set_output)
+        def on_loud(step: int) -> None:
+            self._settings.set("voice_loudness", step * 25)
+            self._speaker.loudness = step * 25 / 100  # heard at once, also in the middle of a sentence
+
+        loud.moved.connect(on_loud)
+        how.body.addWidget(loud)
+
+        arabic = [voice for voice in chain_voices() if reads_arabic(voice)]
+        if arabic:
+            other = card("Arabic text")
+            auto = SwitchRow("Read Arabic text with an Arabic voice",
+                             "Your chosen voice still reads everything else. English voices cannot read Arabic",
+                             bool(self._settings.get("arabic_auto")), below=True)
+            other.body.addWidget(auto)
+            wanted = self._settings.get("arabic_voice")
+            which = ChoiceRow("Arabic voice", arabic, wanted if wanted in arabic else arabic[0])
+            which.setEnabled(auto.switch.isChecked())
+            other.body.addWidget(which)
+
+            def on_arabic(on: bool) -> None:
+                which.setEnabled(on)
+                self._settings.set("arabic_auto", on)
+                self._settings.set("arabic_voice", which.menu.currentText())
+                self._apply_arabic()
+
+            auto.toggled.connect(on_arabic)
+            which.picked.connect(lambda _name: on_arabic(auto.switch.isChecked()))
+        column.addStretch(1)
+        return page
+
+    def _page_replies(self) -> QWidget:
+        page, column = self._page("How a reply reaches you: spoken, as text on the screen, or both.", scroll=True)
+        card, switch = self._cards(column)
+        output = card("Speak or show")
+        replies = ChoiceRow("Replies", OUTPUTS, self._settings.get("voice_output"),
+                            "In a meeting, show them as text without sound. Also in the tray menu: Silent.")
+        self._output_menu = replies.menu
+        replies.picked.connect(self._set_output)
+        output.body.addWidget(replies)
 
         def on_place(place: str) -> None:
             self._settings.set("caption_place", place)
             self._caption.place = place
 
-        menu_row("Where the text appears", CAPTION_PLACES, self._settings.get("caption_place"), on_place)
         seconds = self._settings.get("caption_seconds")
         shown_time = next((name for name, value in CAPTION_TIMES.items() if value == seconds), "Long enough to read it")
 
@@ -1073,115 +1112,28 @@ class App:
             self._settings.set("caption_seconds", CAPTION_TIMES[name])
             self._caption.seconds = CAPTION_TIMES[name]
 
-        menu_row("How long it stays", CAPTION_TIMES, shown_time, on_time)
-        column.addWidget(output)
+        for title, items, current, on_pick in (
+                ("Where the text appears", CAPTION_PLACES, self._settings.get("caption_place"), on_place),
+                ("How long it stays", CAPTION_TIMES, shown_time, on_time)):
+            output.body.addWidget(divider())
+            row = ChoiceRow(title, items, current)
+            row.picked.connect(on_pick)
+            output.body.addWidget(row)
 
-        second = Card("Voice and speed", margins=(18, 16, 18, 16))
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        voice_label = label("Voice", "strong")
-        voice_label.setFixedWidth(56)
-        row.addWidget(voice_label)
-        self._voice_menu = QComboBox()
-        self._voice_menu.addItems(voices_of(source))
-        self._voice_menu.setCurrentText(name)
-        self._voice_menu.textActivated.connect(self._on_voice)
-        row.addWidget(self._voice_menu, 1)
-        test = button("Test", "primary", "play")
-        test.clicked.connect(self._test_voice)
-        stop = button("Stop", "secondary", "stop", "#E8ECF4")
-        stop.clicked.connect(self._stop_voice)
-        row.addWidget(test)
-        row.addWidget(stop)
-        second.body.addLayout(row)
-        second.body.addSpacing(14)
-        second.body.addWidget(divider())
-        second.body.addSpacing(14)
-        heads = QHBoxLayout()
-        heads.addWidget(label("Speed", "strong"))
-        heads.addStretch(1)
-        self._speed_label = label(f"{self._settings.get('voice_speed')}%", "value")
-        heads.addWidget(self._speed_label)
-        second.body.addLayout(heads)
-        speed = QSlider(Qt.Horizontal)
-        speed.setRange(14, 30)  # steps of 5%: 70 to 150
-        speed.setValue(round(self._settings.get("voice_speed") / 5))
-        speed.valueChanged.connect(self._on_speed)
-        second.body.addWidget(speed)
-        ticks = QHBoxLayout()
-        ticks.addWidget(label("70%", "tick"))
-        ticks.addStretch(3)
-        ticks.addWidget(label("100%", "tick"))
-        ticks.addStretch(5)
-        ticks.addWidget(label("150%", "tick"))
-        second.body.addLayout(ticks)
-        second.body.addSpacing(8)
-        loud_heads = QHBoxLayout()
-        loud_heads.addWidget(label("Loudness", "strong"))
-        loud_heads.addStretch(1)
-        loud_value = label(f"{self._settings.get('voice_loudness')}%", "value")
-        loud_heads.addWidget(loud_value)
-        second.body.addLayout(loud_heads)
-        loud = QSlider(Qt.Horizontal)
-        loud.setAccessibleName("Loudness of the voice")
-        loud.setRange(4, 40)  # steps of 25%: 100 to 1000
-        loud.setValue(round(self._settings.get("voice_loudness") / 25))
-
-        def on_loud(step: int) -> None:
-            self._settings.set("voice_loudness", step * 25)
-            self._speaker.loudness = step * 25 / 100  # heard at once, also in the middle of a sentence
-            loud_value.setText(f"{step * 25}%")
-
-        loud.valueChanged.connect(on_loud)
-        second.body.addWidget(loud)
-        column.addWidget(second)
-
-        arabic = [voice for voice in chain_voices() if reads_arabic(voice)]
-        if arabic:
-            card = Card("Arabic text", margins=(18, 12, 18, 12))
-            auto = SwitchRow("Read Arabic text with an Arabic voice",
-                             "Your chosen voice still reads everything else. Off: it is asked to read Arabic too, "
-                             "and an English voice cannot", bool(self._settings.get("arabic_auto")), below=True)
-            card.body.addWidget(auto)
-            row = QHBoxLayout()
-            row.addWidget(label("Arabic voice", "rowTitle"))
-            row.addStretch(1)
-            arabic_menu = QComboBox()
-            arabic_menu.setFixedWidth(280)
-            arabic_menu.setAccessibleName("Arabic voice")
-            arabic_menu.addItems(arabic)
-            wanted = self._settings.get("arabic_voice")
-            arabic_menu.setCurrentText(wanted if wanted in arabic else arabic[0])
-            arabic_menu.setEnabled(auto.switch.isChecked())
-            row.addWidget(arabic_menu)
-            card.body.addLayout(row)
-
-            def on_arabic(on: bool) -> None:
-                arabic_menu.setEnabled(on)
-                self._settings.set("arabic_auto", on)
-                self._settings.set("arabic_voice", arabic_menu.currentText())
-                self._apply_arabic()
-
-            auto.toggled.connect(on_arabic)
-            arabic_menu.textActivated.connect(lambda _name: on_arabic(auto.switch.isChecked()))
-            column.addWidget(card)
-
-        third = Card("Stopping", margins=(18, 12, 18, 10))
-        escape = SwitchRow("Escape stops the voice", "Press Escape while it talks. Other apps do not see that Escape", bool(self._settings.get("escape_stops_voice")), below=True)
-        escape.toggled.connect(lambda on: self._settings.set("escape_stops_voice", on))
-        third.body.addWidget(escape)
-        column.addWidget(third)
+        stopping = card("Stopping")
+        switch(stopping, "escape_stops_voice", "Escape stops the voice", "Press Escape while it talks. Other apps do not see that Escape", first=True)
         column.addStretch(1)
         return page
 
     def _page_connections(self) -> QWidget:
-        page, column = self._page("Other programs on this PC can listen for speech and send text to be spoken.")
+        page, column = self._page("Other programs on this PC can listen for speech and send text to be spoken.", scroll=True)
+        card, _switch = self._cards(column)
         if self._speak_error:
             problem = Banner()
             problem.set(f"The connection is not working: {self._speak_error}", "problem")
             column.addWidget(problem)
 
-        first = Card("Requests", margins=(18, 16, 18, 16))
+        first = card("Requests")
         first.body.addWidget(label("Send requests to", "strong"))
         first.body.addSpacing(2)
         first.body.addWidget(label("Leave empty if programs listen on their own.", "quiet"))
@@ -1206,9 +1158,8 @@ class App:
         save.clicked.connect(save_address)
         send_to.returnPressed.connect(save_address)
         send_to.editingFinished.connect(lambda: self._settings.set("send_to", send_to.text().strip()))
-        column.addWidget(first)
 
-        second = Card("Local address and key", margins=(18, 16, 18, 16))
+        second = card("Local address and key")
         row = QHBoxLayout()
         texts = QVBoxLayout()
         texts.setSpacing(2)
@@ -1242,31 +1193,26 @@ class App:
         second.body.addWidget(box)
         second.body.addSpacing(10)
         second.body.addWidget(label("Every request needs the key in the X-Voice-Key header.", "quiet"))
-        column.addWidget(second)
+        second.body.addSpacing(6)
         column.addStretch(1)
         return page
 
     def _page_microphone(self) -> QWidget:
-        page, column = self._page("The Windows volume of your microphone. Voice Hub can hold it steady when another program changes it.")
+        page, column = self._page("Which microphone Voice Hub listens to, and its volume in Windows.", scroll=True)
+        card, switch = self._cards(column)
 
-        choice = Card("Microphone", margins=(18, 16, 18, 16))
-        row = QHBoxLayout()
-        row.addWidget(label("Use", "rowTitle"))
-        row.addStretch(1)
-        self._mic_menu = QComboBox()
-        self._mic_menu.setFixedWidth(320)
+        choice = card("Microphone")
+        use = ChoiceRow("Use", [], "")
+        self._mic_menu = use.menu
         self._mic_menu.setToolTip("Pick one to keep it when a headset is plugged in. Follow Windows uses the Windows default microphone.")
         self._mic_menu.activated.connect(lambda index: self._choose_microphone(self._mic_menu.itemData(index) or ""))
-        row.addWidget(self._mic_menu)
-        choice.body.addLayout(row)
-        choice.body.addSpacing(8)
-        self._mic_in_use = label("", "rowSub")
-        self._mic_in_use.setWordWrap(True)
+        choice.body.addWidget(use)
+        self._mic_in_use = label("", "quiet", wrap=True)
         choice.body.addWidget(self._mic_in_use)
-        column.addWidget(choice)
+        choice.body.addSpacing(6)
         self._show_microphone()
 
-        first = Card("Microphone level", margins=(18, 16, 18, 16))
+        first = card("Volume")
         row = QHBoxLayout()
         self._mic_label = QLabel()
         self._mic_label.setStyleSheet("color: #F3F5F8; font-size: 14px; font-weight: 600;")
@@ -1286,24 +1232,20 @@ class App:
         ticks.addStretch(1)
         ticks.addWidget(label("100%", "tick"))
         first.body.addLayout(ticks)
-        first.body.addSpacing(14)
-        first.body.addWidget(divider())
-        first.body.addSpacing(8)
-        keep = SwitchRow("Keep this volume", "Put it back when another program changes it", bool(self._settings.get("keep_mic_level")), below=True)
-        keep.toggled.connect(lambda on: self._settings.set("keep_mic_level", on))
-        first.body.addWidget(keep)
-        first.body.addWidget(divider())
-        raise_row = SwitchRow("Raise it to 100% while I record", "So faint speech is heard clearly, then back to this volume", bool(self._settings.get("raise_mic_while_dictating")), below=True)
-        raise_row.toggled.connect(lambda on: self._settings.set("raise_mic_while_dictating", on))
-        first.body.addWidget(raise_row)
-        column.addWidget(first)
+        first.body.addSpacing(6)
+        switch(first, "keep_mic_level", "Keep this volume", "Put it back when another program changes it")
+        switch(first, "raise_mic_while_dictating", "Raise it to 100% while I record",
+               "So faint speech is heard clearly, then back to this volume")
 
-        second = Card("Recent volume changes", margins=(18, 16, 18, 16))
+        second = card("Recent volume changes")
         self._mic_log = QTextEdit()
         self._mic_log.setReadOnly(True)
         self._mic_log.setPlaceholderText("No other app has changed the microphone volume since Voice Hub started.")
+        self._mic_log.setMinimumHeight(96)
+        self._mic_log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)  # as high as the window leaves room for
         second.body.addWidget(self._mic_log, 1)
-        column.addWidget(second, 1)
+        second.body.addSpacing(6)
+        column.setStretchFactor(second, 1)
         self._show_mic(self._settings.get("mic_level"))
         return page
 
@@ -1469,7 +1411,6 @@ class App:
         percent = step * 5
         self._settings.set("voice_speed", percent)
         self._speaker.speed = percent / 100
-        self._speed_label.setText(f"{percent}%")
 
     def _on_sign_dropped(self, x: int, y: int) -> None:
         """The user dragged the sign somewhere."""
@@ -1776,20 +1717,20 @@ class App:
     def _on_speech_model(self, name: str) -> None:
         """The user picked another speech model: load it in the background, then switch."""
         if self._dictation is None or self._recording():
-            self._model_menu.setCurrentText(self._dictation.model if self._dictation is not None else self._settings.get("speech_model"))
-            self._hint.setText("Stop dictating first, then change the speech model.")
+            self._say_model("Stop dictating first, then change the speech model." if self._dictation is not None
+                            else "The speech model is still loading. Choose again in a moment.")
             return
         if name == self._dictation.model:
             return
-        self._hint.setText(f"Loading {name}...")
+        self._say_model(f"Loading {name}...")
         self._button.setEnabled(False)
         self._load_speech_model(name)
 
     def _load_speech_model(self, name: str) -> None:
         """Loads a speech model with its settings in the background, then dictation moves to it."""
         self._loading_model = name
-        self._model_menu.setEnabled(False)
-        self._model_settings.refresh()
+        self._model_list.set_choosing(False)
+        self._paint_models()
         options = self._settings.get("speech_options")
 
         def load() -> None:
@@ -1801,10 +1742,11 @@ class App:
 
                 def failed() -> None:
                     self._loading_model = ""
-                    self._model_menu.setEnabled(True)
-                    self._model_menu.setCurrentText(self._dictation.model)
+                    self._model_list.set_choosing(True)
+                    self._model_list.set_current(self._dictation.model)
                     self._show_error(message)
-                    self._model_settings.refresh()
+                    self._say_model(f"{name} could not be loaded: {message}")
+                    self._paint_models()
 
                 self._post(failed)
                 return
@@ -1819,12 +1761,10 @@ class App:
                 else:
                     transcriber.close()  # a recording started meanwhile; keep the old model
                 self._apply_fallback()  # also hands over the settings, and tries again when they still need loading
-                self._model_menu.setEnabled(True)
-                self._model_menu.setCurrentText(self._dictation.model)
-                if again:
-                    self._model_settings.refresh()
-                else:
-                    self._model_settings.show_model(self._dictation.model)
+                self._model_list.set_choosing(True)
+                self._model_list.set_current(self._dictation.model)
+                self._say_model("")
+                self._paint_models()
                 self._refresh()
 
             self._post(switch)
@@ -1925,8 +1865,8 @@ class App:
         def ready() -> None:
             self._dictation = dictation
             self._apply_fallback()
-            self._model_menu.setCurrentText(dictation.model)
-            self._model_settings.refresh()
+            self._model_list.set_current(dictation.model)
+            self._paint_models()
             self._refresh()
 
         self._post(ready)
