@@ -155,7 +155,7 @@ uv run python tests/check_transcriber.py <file.wav>     # hearing, with a 16 kHz
 | Mouse 4 / Mouse 5 do not go Back / Forward any more | That is expected while Voice Hub runs. Change the shortcuts in the window. |
 | A program gets `401` from the API | The `X-Voice-Key` header is missing or wrong. Read `speak_key` from `settings.json`. |
 | A web page gets `403` | On purpose: the API refuses requests from web pages (with an `Origin` header). |
-| Wrong words in another language | Hearing is set to English until you change it. On the Model settings page, choose your language for Whisper or a Groq model. Parakeet knows only English; SenseVoice also knows Chinese, Cantonese, Japanese and Korean. |
+| Wrong words in another language | Hearing is set to English until you change it. For Arabic, pick **Whisper Egyptian** on the Models page if it is installed. For other languages, choose yours for Whisper or a Groq model on the Model settings page. Parakeet knows only English; SenseVoice also knows Chinese, Cantonese, Japanese and Korean. |
 | Names are spelled wrong | Add them to **Words to expect** on the Model settings page (Whisper, Parakeet and Groq). |
 
 ## Limits

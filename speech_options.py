@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 MAIN, LISTENING, ADVANCED = "main", "listening", "advanced"
@@ -164,6 +164,13 @@ WHISPER_OPTIONS = (
            "Lets it write marks such as quotes, slashes and #. It may also write marks you did not say. No cost.",
            False, group=ADVANCED),
 )
+# The same program and options, but this model is there for Arabic.
+EGYPTIAN_OPTIONS = (replace(WHISPER_OPTIONS[0], default="ar", note="Arabic also covers the English words in between. "
+                            "Automatic listens first, which adds about 2 seconds a sentence."),
+                    WHISPER_OPTIONS[1],
+                    replace(WHISPER_OPTIONS[2], note="How many versions of a sentence it compares. In tests 5 was slightly better "
+                            "for Egyptian; a little slower."),
+                    *WHISPER_OPTIONS[3:])
 SENSE_OPTIONS = (
     Option("language", "Language you speak", "This model does not know Arabic. Automatic costs no extra time.",
            "en", choices=SENSE_LANGUAGES, reloads=True),

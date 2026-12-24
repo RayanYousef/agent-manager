@@ -12,6 +12,7 @@ You need **at least one speech model plus Silero** for dictation. For a voice yo
 | SenseVoice | Speech to text, fastest | 220 MB | Nothing special | See the model card (FunAudioLLM) |
 | Parakeet TDT 0.6B v2 | Speech to text, more accurate, English | 620 MB | Nothing special | CC-BY-4.0 |
 | Whisper large v3 turbo | Speech to text on the graphics card | 1.6 GB, plus about 1.3 GB for its helper program | An NVIDIA card | MIT |
+| Whisper Egyptian | Speech to text for Egyptian Arabic mixed with English, on the graphics card | 1.6 GB, and the same helper program | An NVIDIA card | MIT |
 | Kokoro v1.0 | Voice | 365 MB | Nothing special | Apache-2.0 |
 | Windows voices | Voice | 0 | Built into Windows | |
 | OmniVoice | Voice, most natural | About 8 GB (its own Python with PyTorch, plus 3.2 GB of weights) | An NVIDIA card with 4 GB or more | Apache-2.0 |
@@ -30,7 +31,8 @@ voice-hub/
 │  │  ├─ silero/silero_vad.onnx
 │  │  ├─ sensevoice-onnx/model.int8.onnx, tokens.txt
 │  │  ├─ parakeet-tdt-v2/encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx, tokens.txt
-│  │  └─ whisper-large-v3-turbo/ggml-large-v3-turbo.bin
+│  │  ├─ whisper-large-v3-turbo/ggml-large-v3-turbo.bin
+│  │  └─ whisper-turbo-egyptian/ggml-large-v3-turbo-egyptian.bin
 │  └─ text-to-speech/
 │     └─ kokoro-multi-lang-v1_0/model.onnx, voices.bin, tokens.txt, lexicon-*.txt, espeak-ng-data/, dict/, ...
 └─ engines/
@@ -90,6 +92,33 @@ curl.exe -L -o models\speech-to-text\whisper-large-v3-turbo\ggml-large-v3-turbo.
 
 Whisper takes about 2 seconds per sentence and shows no live guess while you speak. On a 4 GB card it cannot run at the same time as OmniVoice.
 
+## Whisper Egyptian (NVIDIA card)
+
+[mohammedaly22/whisper-large-v3-turbo-egyptian-code-switching](https://huggingface.co/mohammedaly22/whisper-large-v3-turbo-egyptian-code-switching): Whisper large v3 turbo, trained further on Egyptian Arabic mixed with English. It needs the helper program and the model file of the normal Whisper above. The download is plain numbers (safetensors); a small tool writes them in the format of the helper.
+
+```powershell
+mkdir models\speech-to-text\whisper-turbo-egyptian -Force
+curl.exe -L -o egyptian.safetensors https://huggingface.co/mohammedaly22/whisper-large-v3-turbo-egyptian-code-switching/resolve/main/model.safetensors
+uv run python tools\convert_whisper.py models\speech-to-text\whisper-large-v3-turbo\ggml-large-v3-turbo.bin egyptian.safetensors models\speech-to-text\whisper-turbo-egyptian\ggml-large-v3-turbo-egyptian.bin
+del egyptian.safetensors
+```
+
+**Compared with the normal Whisper set to Arabic** (23 December 2026, GTX 1650, both at their defaults). 59 clips that are not in this model's training data: 30 mixed sentences ([synthetic voices](https://huggingface.co/datasets/abdo1819/arabic-english-code-switching-synthetic-asr)) and 29 from Egyptian TV drama ([Casablanca](https://huggingface.co/datasets/UBC-NLP/Casablanca)). Lower is better.
+
+| | Normal Whisper | Whisper Egyptian |
+| --- | --- | --- |
+| Wrong words, all clips | 46.9% | 39.3% |
+| Wrong words, mixed Arabic and English | 32.2% | 20.4% |
+| Wrong words, Egyptian only (TV drama) | 57.4% | 52.7% |
+| English words written in English letters | 30 of 91 | 61 of 91 |
+| Time for a sentence, middle value | 2.2 s | 2.2 s |
+
+- Every other spelling of a dialect word counts as wrong here, so the real quality is better than the percentages look. Expect mistakes all the same, above all with fast or unclear speech.
+- On English alone, set to Arabic, it can put Arabic words into the sentence. Use the normal Whisper or Parakeet for that.
+- On 60 clips of [ArzEn](https://huggingface.co/datasets/marioraafat10/arzen-clean) (real interviews) the gap was larger, 70% against 40%, but that speech is very likely in the training data of this model, so it does not count.
+- Also tried: [oddadmix/whisper-large-v3-turbo-arabic-dialectal-v2](https://huggingface.co/oddadmix/whisper-large-v3-turbo-arabic-dialectal-v2). As good on Egyptian only (52.0%), worse on mixed speech than the normal Whisper (39.1%, and 1 of 91 English words). Not kept.
+- For Arabic with the **normal** Whisper: set the language to Arabic and keep Search width at 1; 5 made mixed speech worse on ArzEn. Turning Quick mode off lowered its errors from 67% to 55% on 24 of those clips, at about 6.5 s a sentence.
+
 ## Kokoro v1.0
 
 Source: the sherpa-onnx `tts-models` release on GitHub.
@@ -128,9 +157,9 @@ On first use of each voice, the worker records a short reference sentence in `en
 
 Window → **Model settings**, or the **Settings** button next to the model on the Models page. Choose a model at the top to see its settings. Each model keeps its own, also when it steps in as a fallback. **Reset to defaults** resets only the model shown.
 
-| Setting | Whisper | Groq (both) | Parakeet | SenseVoice | Default |
+| Setting | Whisper, Whisper Egyptian | Groq (both) | Parakeet | SenseVoice | Default |
 | --- | --- | --- | --- | --- | --- |
-| Language you speak | yes, with Arabic and Automatic | yes, with Arabic and Automatic | English only | English, Chinese, Cantonese, Japanese, Korean, Automatic | English |
+| Language you speak | yes, with Arabic and Automatic | yes, with Arabic and Automatic | English only | English, Chinese, Cantonese, Japanese, Korean, Automatic | English; Arabic for Whisper Egyptian |
 | Words to expect (names and terms) | yes | yes | yes, English letters | no | empty |
 | Search width (1 to 8) | yes | no | yes | no | 1 |
 | Punctuation and digits | always | always | always | yes | on |

@@ -29,7 +29,7 @@ import sherpa_onnx
 
 import groq
 import speech_options
-from speech_options import GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS, WHISPER_OPTIONS, Option
+from speech_options import EGYPTIAN_OPTIONS, GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS, WHISPER_OPTIONS, Option
 
 SAMPLE_RATE = 16000
 MAX_SENTENCE_SECONDS = 120
@@ -51,6 +51,7 @@ def model_root() -> Path:
 
 
 WHISPER = "Whisper large v3 turbo (slow, uses the graphics card)"
+WHISPER_EGYPTIAN = "Whisper Egyptian (Arabic with English, graphics card)"
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,11 @@ SPEECH_MODELS = {
     WHISPER: SpeechModel(
         "whisper-large-v3-turbo", "whisper", "whisper-large-v3-turbo", ("ggml-large-v3-turbo.bin",), WHISPER_OPTIONS,
         "Runs on the graphics card and has the most settings. All of them work without loading it again."),
+    WHISPER_EGYPTIAN: SpeechModel(
+        "whisper-turbo-egyptian", "whisper", "whisper-turbo-egyptian", ("ggml-large-v3-turbo-egyptian.bin",),
+        EGYPTIAN_OPTIONS,
+        "Whisper large v3 turbo, trained further on Egyptian Arabic mixed with English. It writes English words in "
+        "English letters. For English alone, the normal Whisper is the better choice."),
     # These run on Groq's servers; nothing to load here.
     **{name: SpeechModel("groq-" + model, "groq", options=GROQ_OPTIONS,
                          note="Runs on Groq's servers. Groq accepts only a few settings.")

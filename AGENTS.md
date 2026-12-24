@@ -93,10 +93,11 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | --- | --- |
 | [app.py](./app.py) | The window, the tray icon, the mouse buttons, and the wiring of all parts. |
 | [dictation.py](./dictation.py) | Records the microphone and types the text. |
-| [transcriber.py](./transcriber.py) | Speech to text: Silero voice detection plus the speech model the owner picked on the Dictation tab (SenseVoice, Parakeet or Whisper, listed in `SPEECH_MODELS`). Whisper runs in a helper program, `engines/whisper-cpp/Release/whisper-server.exe`, on the graphics card; it takes about 2 seconds per sentence, has no live guess, logs to `whisper.log`, and cannot share the 4 GB card with OmniVoice. A sentence ends at a pause; 2 minutes is only a safety cut. |
+| [transcriber.py](./transcriber.py) | Speech to text: Silero voice detection plus the speech model the owner picked on the Dictation tab (SenseVoice, Parakeet, Whisper or Whisper Egyptian, listed in `SPEECH_MODELS`). Whisper runs in a helper program, `engines/whisper-cpp/Release/whisper-server.exe`, on the graphics card; it takes about 2 seconds per sentence, has no live guess, logs to `whisper.log`, and cannot share the 4 GB card with OmniVoice. A sentence ends at a pause; 2 minutes is only a safety cut. |
 | [speech_options.py](./speech_options.py) | What can be set per speech model: the `Option` type, safe values, and the option lists. |
 | [model_settings.py](./model_settings.py) | The Model settings page, drawn from those lists. |
 | [speaker.py](./speaker.py) | Text to speech with three sources: Kokoro, Windows, OmniVoice. |
+| [tools/convert_whisper.py](./tools/convert_whisper.py) | Makes a whisper.cpp model file from a retrained Whisper turbo. Used once per model, not by the app. |
 | [speak_server.py](./speak_server.py) | The local web API. |
 | [events.py](./events.py) | Outgoing events: the live stream and delivery to an address. |
 | [quiet.py](./quiet.py) | Pauses media and mutes sound, and restores them. |
@@ -126,7 +127,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 
 ## Known limits
 
-- Hearing is set to English until the owner picks another language for a model on the Model settings page. Whisper and Groq know Arabic; SenseVoice and Parakeet do not.
+- Hearing is set to English until the owner picks another language for a model on the Model settings page. Whisper Egyptian starts on Arabic. Whisper and Groq know Arabic too; SenseVoice and Parakeet do not.
 - The talk shortcuts are settings (`dictate_button`, `request_button`; Shortcuts page, see [shortcuts.py](./shortcuts.py)). Defaults: Mouse 5 dictates, Mouse 4 sends a request. A shortcut button or key no longer reaches other programs while the app runs. Whatever the buttons are, `speech.finished` keeps `shortcut: "dictate"` or `"assistant"`. `GET /settings/shortcuts` returns them in words.
 - Typing does not reach windows that run as administrator.
 - OmniVoice needs almost all of a 4 GB graphics card and about 30 seconds to start.
