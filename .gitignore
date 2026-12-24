@@ -49,3 +49,8 @@ last-recording.wav
 .idea/
 Thumbs.db
 .DS_Store
+
+# Characters of the assistant window that stay on this PC (see assets/characters/README.md)
+assets/characters/winged-robot/
+# Pictures that show it
+design/assistant-window-2026-12-23/
