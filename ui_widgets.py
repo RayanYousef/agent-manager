@@ -161,6 +161,12 @@ def glyph(name: str, color: str, size: int = 16) -> QIcon:
             p.setBrush(QColor("#161A23"))
             p.drawEllipse(QPointF(knob * u, y * u), 1.8 * u, 1.8 * u)
             p.setBrush(Qt.NoBrush)
+    elif name == "tune":  # the same knobs, standing up
+        for x, knob in ((4, 5), (8, 10), (12, 6.5)):
+            p.drawLine(QPointF(x * u, 2 * u), QPointF(x * u, 14 * u))
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(x * u, knob * u), 1.8 * u, 1.8 * u)
+            p.setBrush(Qt.NoBrush)
     elif name == "speaker":
         path = QPainterPath()
         path.moveTo(2 * u, 6 * u)
@@ -573,7 +579,7 @@ class SwitchRow(QWidget):
             text.setSpacing(2)
             text.addWidget(label(title, "strong"))
             if note:
-                text.addWidget(label(note, "quiet"))
+                text.addWidget(label(note, "quiet", wrap=True))
             row.addLayout(text, 1)
         else:
             row.addWidget(label(title, "rowTitle"))

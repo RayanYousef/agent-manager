@@ -24,7 +24,7 @@ Voice Hub is a Windows tray app that turns the owner's voice into text and text 
 
 While recording, Voice Hub shows a red "Dictating" sign, pauses media, mutes other sound, and raises the microphone to 100%. Each of these is a switch in the window.
 
-Windows tells Voice Hub when a microphone or speaker is plugged in, pulled out, turned on or off, or made the default (`listen_devices` in mic_volume.py; nothing checks on a timer). Voice Hub also looks once before each recording (`_follow_devices` in app.py). On a change it reloads the device list and moves to the default microphone. The window has a list of pages on the left: Home, then Dictation, Sign, Sound, Voice, Microphone, Connections. One topic per page; a new setting goes on the page of the thing it changes. The mouse wheel changes a slider or a list only after a click on it (`WheelGuard` in ui_widgets.py); before that it scrolls the page.
+Windows tells Voice Hub when a microphone or speaker is plugged in, pulled out, turned on or off, or made the default (`listen_devices` in mic_volume.py; nothing checks on a timer). Voice Hub also looks once before each recording (`_follow_devices` in app.py). On a change it reloads the device list and moves to the default microphone. The window has a list of pages on the left: Home, then Shortcuts, Models, Model settings, Dictation, Sign, Sound, Voice, Microphone, Connections. One topic per page; a new setting goes on the page of the thing it changes. The mouse wheel changes a slider or a list only after a click on it (`WheelGuard` in ui_widgets.py); before that it scrolls the page.
 
 The sign on the screen has a place (`sign_place`: six fixed places or "Where I dropped it" with `sign_x`, `sign_y`) and a lock (`sign_locked`: it cannot be dragged and clicks pass through it). It never takes the keyboard focus, or the dictated text would land in the wrong place.
 
@@ -33,6 +33,8 @@ The voice loudness (`voice_loudness`, 100 to 1000%) lifts the quiet parts of the
 A Groq voice is asked for sentences joined into pieces of up to 200 letters, the first piece short (`join_sentences`), and Groq's silence around each answer is cut to a short pause (`trim` in groq.py); one request per sentence left about 1.2 s of silence between sentences. After a reply the speaker stays open for `LINGER_SECONDS`, so a reply that follows plays on without closing and reopening it, and the other programs stay turned down for that long.
 
 The Home page's status card shows each online service as a pill (`service_status.py`): green up, amber on hold (Groq's limit is used up; the tooltip says when it should be back), red down, blue checking. Every real Groq request reports to it (`groq.report`); clicking a pill or Check now asks once with a tiny request, and does so 3 s after start. A voice found on hold puts the speaker's Groq hold on too, and a voice found working lifts it.
+
+Settings per speech model (Model settings page): each model lists its options once, in its `SPEECH_MODELS` entry in transcriber.py, made from the `Option` objects in [speech_options.py](./speech_options.py). [model_settings.py](./model_settings.py) draws whatever is declared, so a new model or option appears by itself. Only changed values are saved, in `speech_options` as `{model key: {option key: value}}`; every read goes through `Option.clean`, so a bad saved value becomes the nearest safe one or the default. Whisper and Groq get their options with each request (`whisper_fields`, `groq_arguments`), so a change counts from the next sentence. SenseVoice and Parakeet read theirs while loading (`load_arguments`); the app loads them again 1.2 s after the last change, never during a recording. A fallback model uses its own settings. When a model fails with changed settings it is tried once more with its defaults, and the page says so (`settings_refused`). The two options for finding speech belong to Silero and come from the chosen model, not from a fallback. Never pass an unchecked value to sherpa-onnx: it ends the whole program on some bad ones.
 
 Fallback order (Models page, `voice_chain` and `speech_chain`, edited with [chain_editor.py](./chain_editor.py)): the voice a reply asks for is tried first, then `voice_chain` from the top (default Groq Austin, then Kokoro Michael, both male); dictation tries the chosen model, then `speech_chain` (empty: the first local model). Entries this PC cannot use are skipped, and only usable ones are offered. `groq_fallback` off tries only the first. After Groq refuses for its limit it is skipped for at least 30 minutes (or as long as Groq says), after other failures for 2 minutes; a reply keeps the voice it started with. The Home status card says which voice and speech model are in use now.
 
@@ -92,6 +94,8 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | [app.py](./app.py) | The window, the tray icon, the mouse buttons, and the wiring of all parts. |
 | [dictation.py](./dictation.py) | Records the microphone and types the text. |
 | [transcriber.py](./transcriber.py) | Speech to text: Silero voice detection plus the speech model the owner picked on the Dictation tab (SenseVoice, Parakeet or Whisper, listed in `SPEECH_MODELS`). Whisper runs in a helper program, `engines/whisper-cpp/Release/whisper-server.exe`, on the graphics card; it takes about 2 seconds per sentence, has no live guess, logs to `whisper.log`, and cannot share the 4 GB card with OmniVoice. A sentence ends at a pause; 2 minutes is only a safety cut. |
+| [speech_options.py](./speech_options.py) | What can be set per speech model: the `Option` type, safe values, and the option lists. |
+| [model_settings.py](./model_settings.py) | The Model settings page, drawn from those lists. |
 | [speaker.py](./speaker.py) | Text to speech with three sources: Kokoro, Windows, OmniVoice. |
 | [speak_server.py](./speak_server.py) | The local web API. |
 | [events.py](./events.py) | Outgoing events: the live stream and delivery to an address. |
@@ -122,7 +126,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 
 ## Known limits
 
-- English only for hearing. Neither speech model is set up for Arabic.
+- Hearing is set to English until the owner picks another language for a model on the Model settings page. Whisper and Groq know Arabic; SenseVoice and Parakeet do not.
 - The talk shortcuts are settings (`dictate_button`, `request_button`; Shortcuts page, see [shortcuts.py](./shortcuts.py)). Defaults: Mouse 5 dictates, Mouse 4 sends a request. A shortcut button or key no longer reaches other programs while the app runs. Whatever the buttons are, `speech.finished` keeps `shortcut: "dictate"` or `"assistant"`. `GET /settings/shortcuts` returns them in words.
 - Typing does not reach windows that run as administrator.
 - OmniVoice needs almost all of a 4 GB graphics card and about 30 seconds to start.

@@ -52,6 +52,7 @@ AGENT = "voice-hub/1.0"  # some servers refuse Python's own name
 
 class GroqError(OSError):
     retry_after: float | None = None
+    code: int | None = None  # Groq's answer code, when it answered
 
 
 class GroqLimit(GroqError):
@@ -165,7 +166,9 @@ def _send(path: str, body: bytes, content_type: str, timeout: float) -> bytes:
         if error.code == 429:
             wait = retry_seconds(str(detail), error.headers.get("retry-after") if error.headers else None)
             raise GroqLimit(f"Groq answered 429: {detail}", wait) from None
-        raise GroqError(f"Groq answered {error.code}: {detail}") from None
+        refused = GroqError(f"Groq answered {error.code}: {detail}")
+        refused.code = error.code
+        raise refused from None
     except OSError as error:
         raise GroqError(f"could not reach Groq: {getattr(error, 'reason', error)}") from None
 
@@ -180,9 +183,16 @@ def _wav(samples: np.ndarray, rate: int) -> bytes:
     return sound.getvalue()
 
 
-def transcribe(samples: np.ndarray, rate: int, model: str, language: str = "en") -> str:
-    """Spoken sound (float32, mono) to text. `model` is a name from SPEECH_TO_TEXT_MODELS."""
-    fields = {"model": SPEECH_TO_TEXT_MODELS.get(model, model), "response_format": "json", "temperature": "0", "language": language}
+def transcribe(samples: np.ndarray, rate: int, model: str, language: str = "en", prompt: str = "", temperature: float = 0) -> str:
+    """Spoken sound (float32, mono) to text. `model` is a name from SPEECH_TO_TEXT_MODELS.
+
+    An empty `language` lets Groq find it out. `prompt` holds words it should spell a certain way.
+    """
+    fields = {"model": SPEECH_TO_TEXT_MODELS.get(model, model), "response_format": "json", "temperature": f"{temperature:g}"}
+    if language:
+        fields["language"] = language
+    if prompt:
+        fields["prompt"] = prompt
     mark = uuid.uuid4().hex
     body = b"".join(
         f'--{mark}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()

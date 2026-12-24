@@ -8,7 +8,7 @@ from transcriber import SAMPLE_RATE, Transcriber
 class LeadTest(unittest.TestCase):
     def test_sentences_start_earlier_but_never_take_from_the_last_one(self):
         tr = Transcriber.__new__(Transcriber)
-        tr._vad = type("Vad", (), {"reset": lambda self: None})()
+        tr._ready_vad = lambda: None  # no voice detector here
         tr.reset()
         sound = np.arange(10 * SAMPLE_RATE, dtype=np.float32)
         tr._heard = sound.copy()

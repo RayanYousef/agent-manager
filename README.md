@@ -99,6 +99,7 @@ All settings are made in the window. Each page holds one topic:
 | Home | The status card with the Start button, and the list of what you said. |
 | Shortcuts | The dictation and request shortcuts: a key, a key combination or a mouse button. |
 | Models | The speech model, the voice source and voice, and the Groq key. |
+| Model settings | The settings of each speech model: language, words to expect, search width and more. Each model has its own. See [docs/models.md](docs/models.md#settings-of-each-speech-model). |
 | Dictation | Live typing, how a recording stops (the delay after Stop, Escape, accidental clicks), keeping the last recording. |
 | Sign | The small sign on the screen: show it or not, show the heard words, where it sits, a lock. |
 | Sound | Other sound while you record (pause, mute, hide your voice) and while the voice talks (turn other programs down). |
@@ -154,11 +155,12 @@ uv run python tests/check_transcriber.py <file.wav>     # hearing, with a 16 kHz
 | Mouse 4 / Mouse 5 do not go Back / Forward any more | That is expected while Voice Hub runs. Change the shortcuts in the window. |
 | A program gets `401` from the API | The `X-Voice-Key` header is missing or wrong. Read `speak_key` from `settings.json`. |
 | A web page gets `403` | On purpose: the API refuses requests from web pages (with an `Origin` header). |
-| Wrong words in another language | Hearing is set up for English only. |
+| Wrong words in another language | Hearing is set to English until you change it. On the Model settings page, choose your language for Whisper or a Groq model. Parakeet knows only English; SenseVoice also knows Chinese, Cantonese, Japanese and Korean. |
+| Names are spelled wrong | Add them to **Words to expect** on the Model settings page (Whisper, Parakeet and Groq). |
 
 ## Limits
 
-- Windows only. English only for hearing.
+- Windows only.
 - No installer yet. You need Python, uv and the models. The plan for an easier setup is in [docs/sharing-plan.md](docs/sharing-plan.md).
 
 ## Licence

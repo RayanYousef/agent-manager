@@ -9,6 +9,7 @@ log = logging.getLogger("settings")
 
 DEFAULTS = {
     "speech_model": "Parakeet (more accurate, English)",  # the model that turns speech into text
+    "speech_options": {},  # what the owner changed per speech model, see speech_options.py: {"whisper-large-v3-turbo": {"beam_size": 5}}
     "type_live": True,  # type while speaking; False types everything once when dictation stops
     "show_indicator": True,
     "show_words": True,  # show the heard words under the sign on top of the screen
@@ -63,7 +64,10 @@ class Settings:
             saved = json.loads(path.read_text(encoding="utf-8"))
             for key, default in DEFAULTS.items():
                 if key in saved:
-                    self._values[key] = type(default)(saved[key])
+                    try:
+                        self._values[key] = type(default)(saved[key])
+                    except (ValueError, TypeError):  # one bad value must not cost the others
+                        log.warning("the saved setting %s is not usable, using its default", key)
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError):

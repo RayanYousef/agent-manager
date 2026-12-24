@@ -124,6 +124,33 @@ The known working set is Python 3.12, `torch` 2.8.0 with CUDA 12.8, `transformer
 
 On first use of each voice, the worker records a short reference sentence in `engines\omnivoice\voices\` and copies that voice for later sentences, so the voice stays the same. Delete a file there to make a voice again.
 
+## Settings of each speech model
+
+Window → **Model settings**, or the **Settings** button next to the model on the Models page. Choose a model at the top to see its settings. Each model keeps its own, also when it steps in as a fallback. **Reset to defaults** resets only the model shown.
+
+| Setting | Whisper | Groq (both) | Parakeet | SenseVoice | Default |
+| --- | --- | --- | --- | --- | --- |
+| Language you speak | yes, with Arabic and Automatic | yes, with Arabic and Automatic | English only | English, Chinese, Cantonese, Japanese, Korean, Automatic | English |
+| Words to expect (names and terms) | yes | yes | yes, English letters | no | empty |
+| Search width (1 to 8) | yes | no | yes | no | 1 |
+| Punctuation and digits | always | always | always | yes | on |
+| How sure it must be that you are speaking (0.2 to 0.9) | yes | yes | yes | yes | 0.5 |
+| Pause that ends a sentence (0.2 to 2 s) | yes | yes | yes | yes | 0.45 s |
+| *Advanced:* Quick mode for short sentences | yes | no | no | no | on |
+| *Advanced:* Try again when unsure | yes | no | no | no | on |
+| *Advanced:* Guessing freedom (0 to 1) | yes | yes | no | no | 0 |
+| *Advanced:* Allow symbols | yes | no | no | no | off |
+| *Advanced:* Pull of the expected words (0.5 to 5) | no | no | yes | no | 2 |
+| *Advanced:* Catch faint words (off to 4) | no | no | yes | no | off |
+| *Advanced:* Processor threads (1 to 8) | no | no | yes | yes | 4 |
+
+- **Whisper and Groq** take a change from the next sentence. **Parakeet and SenseVoice** are loaded again for most settings, which takes 3 to 5 seconds and waits for a recording to end.
+- The defaults are how Voice Hub worked before there were settings.
+- If a model cannot work with your settings, Voice Hub uses its defaults for that sentence and says so on the page.
+- They are saved in `settings.json` under `speech_options`; only changed values are written.
+
+Measured on a GTX 1650, for a sentence of 5 seconds with Whisper: 2.1 s at the defaults, 2.2 s with search width 5, no difference with expected words, about 4 s with Automatic language, and about 6.5 s with Quick mode off.
+
 ## Removing a model
 
 Delete its folder and restart Voice Hub. It disappears from the lists.

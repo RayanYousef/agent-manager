@@ -118,6 +118,20 @@ class Dictation:
     def groq_works(self) -> None:
         self._transcriber.groq_works()
 
+    def set_options(self, options: dict, on_trouble: Callable[[str], None] | None = None) -> bool:
+        """The settings of the speech models changed. Returns whether the model in use must be loaded again for it.
+
+        Everything else counts from the next sentence; how speech is found, from the next recording.
+        `on_trouble` hears the name of a model that could not work with its settings and uses its defaults.
+        """
+        if on_trouble is not None:
+            self._transcriber.on_trouble = on_trouble
+        return self._transcriber.needs_reload(options)
+
+    @property
+    def settings_refused(self) -> bool:
+        return self._transcriber.settings_refused
+
     def use(self, transcriber: Transcriber) -> bool:
         """Switch to another speech model. Refused (False) while a recording is running."""
         if self.recording:

@@ -64,6 +64,7 @@ import service_status
 import shortcuts
 from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber, speech_models
 from chain_editor import ChainEditor
+from model_settings import ModelSettings
 from service_status import IN_USE, NAMES as SERVICE_NAMES, SPEECH as GROQ_SPEECH, VOICE as GROQ_VOICE, ServiceStatus
 from speaker import GROQ_LIMIT_HOLD_SECONDS, chain_voices
 from transcriber import chain_speech_models, default_speech_chain
@@ -111,9 +112,9 @@ OUTPUTS = {"Speak out loud": "speak", "Show on screen, no sound": "show", "Speak
 SILENT = "Show on screen, no sound"
 FOLLOW_WINDOWS = "Follow Windows (the default microphone)"
 CAPTION_TIMES = {"Long enough to read it": -1, "10 seconds": 10, "30 seconds": 30, "Until I close it": UNTIL_CLOSED}
-TABS = ("Home", "Shortcuts", "Models", "Dictation", "Sign", "Sound", "Voice", "Microphone", "Connections")
+TABS = ("Home", "Shortcuts", "Models", "Model settings", "Dictation", "Sign", "Sound", "Voice", "Microphone", "Connections")
 OLD_TAB_NAMES = {"While dictating": "Dictation", "Speaking": "Voice"}  # names used before the tabs were regrouped
-TAB_ICONS = ("home", "keys", "sliders", "mic", "sign", "speaker", "voice", "bars", "plug")
+TAB_ICONS = ("home", "keys", "sliders", "tune", "mic", "sign", "speaker", "voice", "bars", "plug")
 
 log = logging.getLogger("app")
 
@@ -250,6 +251,12 @@ class App:
         self._speaker.on_voice = lambda voice: self._services.set_in_use("voice", voice)
 
         self._window = Window()
+        self._wheel_guard = WheelGuard(self._window)
+        self._loading_model = ""  # the speech model being loaded now
+        # A setting that needs the model loaded again waits a moment for the next change, and for a recording to end.
+        self._reload_timer = QTimer()
+        self._reload_timer.setSingleShot(True)
+        self._reload_timer.timeout.connect(self._reload_speech_model)
         self._build_window()
         if open_tab:
             open_tab = OLD_TAB_NAMES.get(open_tab, open_tab)
@@ -440,7 +447,7 @@ class App:
         column.addStretch(1)
         self._nav.idClicked.connect(self._pages.setCurrentIndex)
 
-        for build in (self._page_home, self._page_shortcuts, self._page_models, self._page_dictation, self._page_sign, self._page_sound,
+        for build in (self._page_home, self._page_shortcuts, self._page_models, self._page_model_settings, self._page_dictation, self._page_sign, self._page_sound,
                       self._page_voice, self._page_microphone, self._page_connections):
             self._pages.addWidget(build())
         middle = QHBoxLayout()
@@ -451,17 +458,19 @@ class App:
         root.addLayout(middle, 1)
         self._nav.button(0).setChecked(True)
 
-        # The wheel changes a slider or a list only after a click on it (see WheelGuard).
-        self._wheel_guard = WheelGuard(self._window)
         for kind in (QSlider, QComboBox):
             for control in self._window.findChildren(kind):
-                control.setFocusPolicy(Qt.StrongFocus)
-                control.installEventFilter(self._wheel_guard)
+                self._guard_wheel(control)
 
         footer = label("Closing this window keeps the app running in the tray.", "footer")
         footer.setAlignment(Qt.AlignCenter)
         footer.setContentsMargins(16, 8, 16, 10)
         root.addWidget(footer)
+
+    def _guard_wheel(self, control: QWidget) -> None:
+        """The wheel changes a slider or a list only after a click on it (see WheelGuard)."""
+        control.setFocusPolicy(Qt.StrongFocus)
+        control.installEventFilter(self._wheel_guard)
 
     def _open_tab(self, index: int) -> None:
         self._nav.button(index).setChecked(True)
@@ -678,7 +687,7 @@ class App:
         row.addWidget(label("Model", "rowTitle"))
         row.addStretch(1)
         self._model_menu = QComboBox()
-        self._model_menu.setMinimumWidth(360)
+        self._model_menu.setMinimumWidth(340)
         models = speech_models()
         self._model_menu.addItems(models)
         wanted = self._settings.get("speech_model")
@@ -686,6 +695,11 @@ class App:
             self._model_menu.setCurrentText(wanted if wanted in models else models[0])
         self._model_menu.textActivated.connect(self._on_speech_model)
         row.addWidget(self._model_menu)
+        settings = button("Settings", "secondary")
+        settings.setToolTip("The settings of this speech model")
+        settings.clicked.connect(lambda: self._open_model_settings(self._model_menu.currentText()))
+        row.addSpacing(8)
+        row.addWidget(settings)
         model.body.addLayout(row)
         model.body.addSpacing(6)
 
@@ -762,6 +776,63 @@ class App:
         column.addStretch(1)
         return page
 
+    # ---- the settings of each speech model ----
+
+    def _page_model_settings(self) -> QWidget:
+        page, column = self._page("How each speech model listens and writes. Every model keeps its own settings, "
+                                  "also when it steps in as a fallback.", scroll=True)
+        self._model_settings = ModelSettings(
+            speech_models(), self._model_menu.currentText(), lambda: self._settings.get("speech_options"),
+            self._on_speech_options, self._speech_model_state, self._guard_wheel)
+        column.addWidget(self._model_settings)
+        column.addStretch(1)
+        return page
+
+    def _open_model_settings(self, name: str) -> None:
+        self._model_settings.show_model(name)
+        self._open_tab(TABS.index("Model settings"))
+
+    def _speech_model_state(self, name: str) -> tuple[str, str]:
+        """How a speech model is used now, for the note above its settings."""
+        if self._dictation is None:
+            return "The speech model is still loading. Your changes are saved.", "checking"
+        if self._loading_model == name:
+            return "Loading this model with your settings. It takes a few seconds.", "checking"
+        if name == self._dictation.model:
+            if self._dictation.settings_refused:
+                return ("The model could not work with these settings, so it runs on its defaults. "
+                        "Change one, or reset them."), "problem"
+            if self._reload_timer.isActive():
+                return "Saved. The model loads again in a moment, after any recording that is running.", "checking"
+            return "This is the model you use now. Changes count from the next sentence.", "ok"
+        chain = list(self._settings.get("speech_chain")) or default_speech_chain()
+        if self._settings.get("groq_fallback") and name in chain:
+            return "This model is in your fallback order. It uses these settings when it steps in.", "checking"
+        return "You do not use this model now. Its settings are saved for when you choose it on the Models page.", "checking"
+
+    def _on_speech_options(self, options: dict) -> None:
+        self._settings.set("speech_options", options)
+        log.info("speech model settings: %s", {key: sorted(own) for key, own in options.items()})
+        self._apply_speech_options()
+
+    def _apply_speech_options(self) -> None:
+        """Hands the settings to the model in use. Those it only reads while loading make it load again."""
+        if self._dictation is None:
+            return
+        refused = lambda name: self._post(self._model_settings.refresh)
+        if self._dictation.set_options(self._settings.get("speech_options"), refused):
+            self._reload_timer.start(1200)
+        else:
+            self._reload_timer.stop()
+        self._model_settings.refresh()
+
+    def _reload_speech_model(self) -> None:
+        if self._dictation is None or self._recording() or self._processing or self._loading_model:
+            self._reload_timer.start(1000)  # later; until then the model goes on with its old settings
+        elif self._dictation.set_options(self._settings.get("speech_options")):
+            self._load_speech_model(self._dictation.model)
+        self._model_settings.refresh()
+
     def _apply_fallback(self) -> None:
         on = bool(self._settings.get("groq_fallback"))
         self._speaker.fallback = on
@@ -769,6 +840,7 @@ class App:
         if self._dictation is not None:
             self._dictation.set_groq(on, bool(self._settings.get("groq_at_end")), list(self._settings.get("speech_chain")),
                                      lambda name: self._services.set_in_use("speech", name))
+            self._apply_speech_options()
             self._post(self._paint_in_use)
 
     def _fallback_card(self, card) -> None:
@@ -1676,32 +1748,48 @@ class App:
             return
         self._hint.setText(f"Loading {name}...")
         self._button.setEnabled(False)
+        self._load_speech_model(name)
+
+    def _load_speech_model(self, name: str) -> None:
+        """Loads a speech model with its settings in the background, then dictation moves to it."""
+        self._loading_model = name
         self._model_menu.setEnabled(False)
+        self._model_settings.refresh()
+        options = self._settings.get("speech_options")
 
         def load() -> None:
             try:
-                transcriber = Transcriber(name)
+                transcriber = Transcriber(name, options)
             except Exception as error:
                 log.exception("could not load the speech model %s", name)
                 message = str(error)
 
                 def failed() -> None:
+                    self._loading_model = ""
                     self._model_menu.setEnabled(True)
                     self._model_menu.setCurrentText(self._dictation.model)
                     self._show_error(message)
+                    self._model_settings.refresh()
 
                 self._post(failed)
                 return
 
             def switch() -> None:
-                if self._dictation.use(transcriber):
-                    self._apply_fallback()
-                    self._settings.set("speech_model", name)
-                    log.info("speech model changed to %s", name)
+                again = name == self._dictation.model  # the same model, with changed settings
+                self._loading_model = ""
+                if not (again and self._processing) and self._dictation.use(transcriber):
+                    if not again:
+                        self._settings.set("speech_model", name)
+                    log.info("speech model %s: %s", "loaded again" if again else "changed to", name)
                 else:
                     transcriber.close()  # a recording started meanwhile; keep the old model
+                self._apply_fallback()  # also hands over the settings, and tries again when they still need loading
                 self._model_menu.setEnabled(True)
                 self._model_menu.setCurrentText(self._dictation.model)
+                if again:
+                    self._model_settings.refresh()
+                else:
+                    self._model_settings.show_model(self._dictation.model)
                 self._refresh()
 
             self._post(switch)
@@ -1753,6 +1841,8 @@ class App:
         if self._dictation is not None:
             self._dictation.cancel()
             self._dictation.close()
+        self._model_settings.flush()
+        self._reload_timer.stop()
         self._devices_timer.stop()
         self._bridge.stop()
         self._speaker.close()
@@ -1773,7 +1863,8 @@ class App:
         try:
             models = speech_models()
             wanted = self._settings.get("speech_model")
-            transcriber = Transcriber(wanted if wanted in models else (models[0] if models else wanted))
+            transcriber = Transcriber(wanted if wanted in models else (models[0] if models else wanted),
+                                      self._settings.get("speech_options"))
         except Exception as error:
             log.exception("could not load the speech model")
             message = str(error)
@@ -1800,6 +1891,7 @@ class App:
             self._dictation = dictation
             self._apply_fallback()
             self._model_menu.setCurrentText(dictation.model)
+            self._model_settings.refresh()
             self._refresh()
 
         self._post(ready)

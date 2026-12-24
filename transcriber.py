@@ -1,7 +1,8 @@
 """Turns a stream of microphone audio into finished sentences.
 
 Audio goes in as small chunks. A voice detector (Silero VAD) finds where each
-spoken sentence starts and ends, and SenseVoice turns each sentence into text.
+spoken sentence starts and ends, and a speech model turns each sentence into text.
+The settings of each model are declared in speech_options.py.
 """
 from __future__ import annotations
 
@@ -19,12 +20,16 @@ import urllib.request
 import uuid
 import wave
 from ctypes import wintypes
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
 import sherpa_onnx
 
 import groq
+import speech_options
+from speech_options import GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS, WHISPER_OPTIONS, Option
 
 SAMPLE_RATE = 16000
 MAX_SENTENCE_SECONDS = 120
@@ -47,16 +52,35 @@ def model_root() -> Path:
 
 WHISPER = "Whisper large v3 turbo (slow, uses the graphics card)"
 
-# The speech models the app can use: name shown in the window -> (folder, files it needs).
+
+@dataclass(frozen=True)
+class SpeechModel:
+    """Everything the app knows about one speech model. The window shows `note` and `options`."""
+
+    key: str  # its name in settings.json; it never changes, also when the name shown does
+    engine: str  # what runs it: "sense-voice", "parakeet", "whisper" (the helper program) or "groq"
+    folder: str = ""
+    files: tuple[str, ...] = ()
+    options: tuple[Option, ...] = ()
+    note: str = ""
+
+
+# The speech models the app can use, by the name shown in the window. A new model needs only an entry here.
 SPEECH_MODELS = {
-    "SenseVoice (fastest)": ("sensevoice-onnx", ("model.int8.onnx", "tokens.txt")),
-    "Parakeet (more accurate, English)": (
-        "parakeet-tdt-v2",
-        ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
-    ),
-    WHISPER: ("whisper-large-v3-turbo", ("ggml-large-v3-turbo.bin",)),
+    "SenseVoice (fastest)": SpeechModel(
+        "sensevoice", "sense-voice", "sensevoice-onnx", ("model.int8.onnx", "tokens.txt"), SENSE_OPTIONS,
+        "The fastest one. It has few settings: it cannot be given words to expect."),
+    "Parakeet (more accurate, English)": SpeechModel(
+        "parakeet-tdt-v2", "parakeet", "parakeet-tdt-v2",
+        ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"), PARAKEET_OPTIONS,
+        "Understands English only, so there is no language to choose."),
+    WHISPER: SpeechModel(
+        "whisper-large-v3-turbo", "whisper", "whisper-large-v3-turbo", ("ggml-large-v3-turbo.bin",), WHISPER_OPTIONS,
+        "Runs on the graphics card and has the most settings. All of them work without loading it again."),
     # These run on Groq's servers; nothing to load here.
-    **{name: ("", ()) for name in groq.SPEECH_TO_TEXT_MODELS},
+    **{name: SpeechModel("groq-" + model, "groq", options=GROQ_OPTIONS,
+                         note="Runs on Groq's servers. Groq accepts only a few settings.")
+       for name, model in groq.SPEECH_TO_TEXT_MODELS.items()},
 }
 OLD_NAMES = {"Groq Whisper (online, uses no memory here)": "Groq Whisper large v3 turbo (online, faster)"}
 GROQ_SECONDS = 600  # longest sound sent to Groq in one request (its file limit is about 13 minutes)
@@ -68,9 +92,9 @@ def speech_models() -> list[str]:
     root = model_root()
     return [
         name
-        for name, (folder, files) in SPEECH_MODELS.items()
-        if all((root / folder / file).is_file() for file in files)
-        and (name != WHISPER or WHISPER_PROGRAM.is_file())
+        for name, model in SPEECH_MODELS.items()
+        if all((root / model.folder / file).is_file() for file in model.files)
+        and (model.engine != "whisper" or WHISPER_PROGRAM.is_file())
     ]
 
 
@@ -85,13 +109,90 @@ def chain_speech_models() -> list[str]:
 
 def default_speech_chain() -> list[str]:
     """Without a chain in the settings: the first local model, as before there was a chain (Whisper last)."""
-    local = [name for name in local_speech_models() if name != WHISPER] or local_speech_models()
+    local = [name for name in local_speech_models() if SPEECH_MODELS[name].engine != "whisper"] or local_speech_models()
     return local[:1]
 
 
 # After Groq refuses for its limit it is not asked again for this long at least; 2 minutes after other failures.
 GROQ_LIMIT_HOLD_SECONDS = 30 * 60
 GROQ_FAILURE_HOLD_SECONDS = 2 * 60
+
+
+def app_folder() -> Path:
+    folder = Path(os.environ.get("LOCALAPPDATA", ".")) / "voice-hub"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def whisper_fields(values: dict[str, Any], seconds: float) -> dict[str, str]:
+    """What the Whisper helper is asked for, beside the sound. Only changed options add or change a field."""
+    fields = {
+        "response_format": "json",
+        "temperature": f"{values['temperature']:.1f}",
+        "no_timestamps": "true",
+        "suppress_nst": "false" if values["symbols"] else "true",
+        # Whisper always studies 30 seconds of sound, even for one word. Telling it how
+        # long the sound really is makes short sentences several times faster.
+        # Below 512 it starts repeating words on short sentences (tested). 0 is the whole 30 seconds.
+        "audio_ctx": str(min(1500, max(512, int(seconds * 50) + 100))) if values["short_window"] else "0",
+    }
+    if values["language"] != "en":  # the helper is started for English
+        fields["language"] = values["language"]
+    if values["words"]:
+        fields["prompt"] = values["words"]
+    if values["beam_size"] > 1:
+        fields["beam_size"] = str(values["beam_size"])
+    if not values["retry"]:
+        fields["temperature_inc"] = "0"
+    return fields
+
+
+def groq_arguments(values: dict[str, Any]) -> dict[str, Any]:
+    """The options of a Groq model as arguments of `groq.transcribe`."""
+    return {"language": "" if values["language"] == speech_options.AUTO else values["language"],
+            "prompt": values["words"], "temperature": values["temperature"]}
+
+
+def expected_words(text: str) -> str:
+    """The owner's word list in the form sherpa-onnx takes: phrases with "/" between them.
+
+    Only letters, digits, apostrophes and hyphens are kept: marks such as ":" and "#" mean something there.
+    """
+    phrases = (" ".join(re.sub(r"[^\w'\- ]|_", " ", phrase).split()) for phrase in re.split(r"[,;،؛]", text))
+    return "/".join(phrase for phrase in phrases if phrase)
+
+
+def load_arguments(engine: str, values: dict[str, Any]) -> dict[str, Any]:
+    """The options a model reads only while it loads. When these change, it has to be loaded again."""
+    if engine == "sense-voice":
+        return {"num_threads": values["threads"], "language": values["language"], "use_itn": values["use_itn"]}
+    if engine == "parakeet":
+        arguments: dict[str, Any] = {"num_threads": values["threads"]}
+        if values["blank_penalty"]:
+            arguments["blank_penalty"] = values["blank_penalty"]
+        words = bool(expected_words(values["words"]))
+        if words or values["beam_size"] > 1:
+            # Expected words work only in the wider search, and need some room in it.
+            arguments["decoding_method"] = "modified_beam_search"
+            arguments["max_active_paths"] = max(values["beam_size"], 4) if words else values["beam_size"]
+        if words:
+            arguments["hotwords_score"] = values["words_strength"]
+            arguments["modeling_unit"] = "bpe"
+        return arguments
+    return {}
+
+
+def word_pieces(tokens: Path) -> Path:
+    """The list Parakeet needs to cut expected words into its own word pieces, made from its tokens file.
+
+    The pieces are in the order the model learned them, so the place in the file is their score.
+    """
+    made = app_folder() / "parakeet-word-pieces.vocab"
+    rows = (line.rsplit(" ", 1) for line in tokens.read_text(encoding="utf-8").splitlines() if " " in line)
+    text = "".join(f"{piece}\t-{number}\n" for piece, number in rows if piece != "<blk>")
+    if not made.is_file() or made.read_text(encoding="utf-8") != text:
+        made.write_text(text, encoding="utf-8", newline="\n")
+    return made
 
 
 class WhisperHelper:
@@ -108,9 +209,7 @@ class WhisperHelper:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         self._address = f"http://127.0.0.1:{port}"
-        log_dir = Path(os.environ.get("LOCALAPPDATA", ".")) / "voice-hub"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        self._log = open(log_dir / "whisper.log", "w", encoding="utf-8", errors="replace")
+        self._log = open(app_folder() / "whisper.log", "w", encoding="utf-8", errors="replace")
         self._process = subprocess.Popen(
             [str(WHISPER_PROGRAM), "-m", str(model), "-l", "en", "--host", "127.0.0.1", "--port", str(port), "-t", str(threads)],
             cwd=str(WHISPER_PROGRAM.parent),
@@ -135,26 +234,21 @@ class WhisperHelper:
                     self.close()
                     raise OSError("The Whisper program did not start in time. See whisper.log.")
                 time.sleep(0.3)
-        self.recognize(np.zeros(SAMPLE_RATE, dtype=np.float32))  # the first run is slow; do it now
+        # The first run is slow; do it now.
+        self.recognize(np.zeros(SAMPLE_RATE, dtype=np.float32), speech_options.defaults(WHISPER_OPTIONS))
 
-    def recognize(self, samples: np.ndarray) -> str:
+    @property
+    def running(self) -> bool:
+        return self._process.poll() is None
+
+    def recognize(self, samples: np.ndarray, values: dict[str, Any]) -> str:
         sound = io.BytesIO()
         with wave.open(sound, "wb") as file:
             file.setnchannels(1)
             file.setsampwidth(2)
             file.setframerate(SAMPLE_RATE)
             file.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
-        # Whisper always studies 30 seconds of sound, even for one word. Telling it how
-        # long the sound really is makes short sentences several times faster.
-        seconds = len(samples) / SAMPLE_RATE
-        fields = {
-            "response_format": "json",
-            "temperature": "0.0",
-            "no_timestamps": "true",
-            "suppress_nst": "true",
-            # Below 512 it starts repeating words on short sentences (tested).
-            "audio_ctx": str(min(1500, max(512, int(seconds * 50) + 100))),
-        }
+        fields = whisper_fields(values, len(samples) / SAMPLE_RATE)
         mark = uuid.uuid4().hex
         body = b"".join(
             f'--{mark}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
@@ -232,86 +326,125 @@ def _stop_with_app(process: subprocess.Popen) -> None:
 
 
 class Transcriber:
-    def __init__(
-        self, model: str = DEFAULT_SPEECH_MODEL, language: str = "en", threads: int = 4, pause_seconds: float = 0.45
-    ) -> None:
+    options: dict = {}  # what the owner changed, for every model: {model key: {option: value}}
+    _refused: dict | None = None  # values this model could not work with; it runs on its defaults instead
+
+    def __init__(self, model: str = DEFAULT_SPEECH_MODEL, options: dict | None = None) -> None:
         root = model_root()
         model = OLD_NAMES.get(model, model)
         if model not in SPEECH_MODELS:
             model = DEFAULT_SPEECH_MODEL
-        folder, files = SPEECH_MODELS[model]
-        vad_model = root / "silero" / "silero_vad.onnx"
-        for path in [root / folder / file for file in files] + [vad_model]:
+        self._about = SPEECH_MODELS[model]
+        self._folder = root / self._about.folder
+        self._vad_model = root / "silero" / "silero_vad.onnx"
+        for path in [self._folder / file for file in self._about.files] + [self._vad_model]:
             if not path.is_file():
                 raise FileNotFoundError(f"Speech model file is missing: {path}")
         self.model = model
-        folder_path = root / folder
+        self.options = options or {}
 
         self._whisper: WhisperHelper | None = None
         self._recognizer = None
-        self._threads = threads
-        self._language = language
+        self._loaded: dict = {}  # the load arguments in use
         self._backups: dict[str, Transcriber] = {}  # fallback models, loaded only when one is needed
         self.fallback = True  # a model that fails hands over to the next one of `chain`
         self.chain: list[str] = []  # fallbacks in order (settings: speech_chain); empty: default_speech_chain()
         self.on_model = lambda name: None  # called when the model in use changes
+        self.on_trouble: Callable[[str], None] = lambda name: None  # called when a model could not use its settings
         self.last_model = ""
         self._groq_until = 0.0  # time.monotonic() before which Groq is not asked
-        self.online = model in groq.SPEECH_TO_TEXT_MODELS
+        self.online = self._about.engine == "groq"
         # With Groq: send the whole recording once at the end (one request, less quota)
         # instead of each sentence when the speaker pauses.
         self.send_at_end = True
         self._held: list[np.ndarray] = []
         # Whisper needs seconds per sentence here, and Groq would be asked again and again,
         # so guessing while the user speaks is off for both.
-        self.live_preview = model != WHISPER and not self.online
-        if self.online:
-            pass
-        elif model == WHISPER:
-            self._whisper = WhisperHelper(folder_path / files[0], threads)
-        elif folder == "sensevoice-onnx":
-            self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-                model=str(folder_path / "model.int8.onnx"),
-                tokens=str(folder_path / "tokens.txt"),
-                num_threads=threads,
-                language=language,
-                use_itn=True,  # adds punctuation and writes numbers as digits
-            )
-        else:
-            self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
-                encoder=str(folder_path / "encoder.int8.onnx"),
-                decoder=str(folder_path / "decoder.int8.onnx"),
-                joiner=str(folder_path / "joiner.int8.onnx"),
-                tokens=str(folder_path / "tokens.txt"),
-                num_threads=threads,
-                model_type="nemo_transducer",
-            )
+        self.live_preview = self._about.engine not in ("whisper", "groq")
+        try:
+            self._load(self.values())
+        except Exception:
+            engine = self._about.engine
+            if load_arguments(engine, self.values()) == load_arguments(engine, self._defaults()):
+                raise  # the settings did not play a part in loading
+            log.exception("%s did not load with its changed settings: loading it with the defaults", model)
+            self._refused = self.values()
+            self._load(self._defaults())
 
-        vad_config = sherpa_onnx.VadModelConfig()
-        vad_config.silero_vad.model = str(vad_model)
-        vad_config.silero_vad.threshold = 0.5
-        vad_config.silero_vad.min_silence_duration = pause_seconds
-        vad_config.silero_vad.min_speech_duration = 0.25
-        # A sentence ends when the speaker pauses. This is only a safety cut for
-        # someone who talks for minutes without any gap.
-        vad_config.silero_vad.max_speech_duration = MAX_SENTENCE_SECONDS
-        vad_config.sample_rate = SAMPLE_RATE
-        self.window_size = vad_config.silero_vad.window_size
-        self._vad = sherpa_onnx.VoiceActivityDetector(
-            vad_config, buffer_size_in_seconds=MAX_SENTENCE_SECONDS + 60
-        )
+        self._vad_values: tuple[float, float] | None = None
         self._pending = np.zeros(0, dtype=np.float32)
         # Audio of the sentence being spoken right now, used for the live preview.
         self._current = np.zeros(0, dtype=np.float32)
         self._lead_in = int(0.5 * SAMPLE_RATE)  # audio kept from before speech starts
         self.reset()
 
+    # ---- the settings of this model ----
+
+    def values(self) -> dict[str, Any]:
+        """The values to run with now: what the owner chose, or the defaults when the model refused that."""
+        chosen = speech_options.values(self._about.options, self.options.get(self._about.key))
+        return self._defaults() if chosen == self._refused else chosen
+
+    def _defaults(self) -> dict[str, Any]:
+        return speech_options.defaults(self._about.options)
+
+    @property
+    def settings_refused(self) -> bool:
+        """True while the model runs on its defaults because it could not work with the chosen settings."""
+        return self._refused is not None and self._refused == speech_options.values(
+            self._about.options, self.options.get(self._about.key))
+
+    def needs_reload(self, options: dict | None = None) -> bool:
+        """Whether the settings hold something this model only reads while it loads."""
+        if options is not None:
+            self.options = options
+        return load_arguments(self._about.engine, self.values()) != self._loaded
+
+    def _load(self, values: dict[str, Any]) -> None:
+        engine, folder = self._about.engine, self._folder
+        arguments = load_arguments(engine, values)
+        if engine == "whisper":
+            self._whisper = WhisperHelper(folder / self._about.files[0], threads=4)
+        elif engine == "sense-voice":
+            self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(folder / "model.int8.onnx"), tokens=str(folder / "tokens.txt"), **arguments)
+        elif engine == "parakeet":
+            extra = {"bpe_vocab": str(word_pieces(folder / "tokens.txt"))} if "modeling_unit" in arguments else {}
+            self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=str(folder / "encoder.int8.onnx"),
+                decoder=str(folder / "decoder.int8.onnx"),
+                joiner=str(folder / "joiner.int8.onnx"),
+                tokens=str(folder / "tokens.txt"),
+                model_type="nemo_transducer",
+                **arguments, **extra,
+            )
+        self._loaded = arguments
+
+    def _ready_vad(self) -> None:
+        """An empty voice detector, made again when its settings changed. Only between recordings."""
+        values = self.values()
+        wanted = (values["speech_threshold"], values["pause_seconds"])
+        if wanted == self._vad_values:
+            self._vad.reset()
+            return
+        config = sherpa_onnx.VadModelConfig()
+        config.silero_vad.model = str(self._vad_model)
+        config.silero_vad.threshold, config.silero_vad.min_silence_duration = wanted
+        config.silero_vad.min_speech_duration = 0.25
+        # A sentence ends when the speaker pauses. This is only a safety cut for
+        # someone who talks for minutes without any gap.
+        config.silero_vad.max_speech_duration = MAX_SENTENCE_SECONDS
+        config.sample_rate = SAMPLE_RATE
+        self.window_size = config.silero_vad.window_size
+        self._vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=MAX_SENTENCE_SECONDS + 60)
+        self._vad_values = wanted
+
     def reset(self) -> None:
         self._held = []
         self._heard = np.zeros(0, dtype=np.float32)  # sound since the end of the last sentence
         self._heard_from = 0  # sample number of the first sample in `_heard`
         self._sentences_seen = 0
-        self._vad.reset()
+        self._ready_vad()
         self._pending = np.zeros(0, dtype=np.float32)
         self._current = np.zeros(0, dtype=np.float32)
 
@@ -443,19 +576,46 @@ class Transcriber:
     def _recognize_with(self, name: str, samples: np.ndarray) -> str:
         if name == self.model:
             return self._recognize_own(samples)
-        if name in groq.SPEECH_TO_TEXT_MODELS:
-            return groq.transcribe(samples, SAMPLE_RATE, name, self._language)
-        if name not in self._backups:
+        # Each fallback runs with its own settings. A change that needs loading is picked up here.
+        backup = self._backups.get(name)
+        if backup is not None and backup.needs_reload(self.options):
+            self._backups.pop(name).close()
+            backup = None
+        if backup is None:
             log.info("loading %s as a fallback", name)
-            self._backups[name] = Transcriber(name, self._language, self._threads)
-        return self._backups[name]._recognize_own(samples)
+            backup = self._backups[name] = Transcriber(name, self.options)
+        return backup._recognize_own(samples, self.on_trouble)
 
-    def _recognize_own(self, samples: np.ndarray) -> str:
+    def _recognize_own(self, samples: np.ndarray, on_trouble: Callable[[str], None] | None = None) -> str:
+        """This model with its settings. When those are what is wrong, once more with the defaults."""
+        values = self.values()
+        try:
+            return self._run(samples, values)
+        except Exception as failure:
+            # Groq says when it refuses a request; a limit or no internet is not about the settings.
+            if values == self._defaults() or (self.online and getattr(failure, "code", None) not in (400, 413, 422)):
+                raise
+            log.warning("%s failed with its changed settings (%s): trying its defaults", self.model, failure)
+            if self._whisper is not None and not self._whisper.running:
+                self._whisper.close()
+                self._load(self._defaults())
+            elif self._recognizer is not None:
+                self._load(self._defaults())
+            text = self._run(samples, self._defaults())
+            self._refused = values  # until the owner changes them, the defaults are used
+            try:
+                (on_trouble or self.on_trouble)(self.model)
+            except Exception:
+                log.exception("the listener for refused settings failed")
+            return text
+
+    def _run(self, samples: np.ndarray, values: dict[str, Any]) -> str:
         if self.online:
-            return groq.transcribe(samples, SAMPLE_RATE, self.model, self._language)
+            return groq.transcribe(samples, SAMPLE_RATE, self.model, **groq_arguments(values))
         if self._whisper is not None:
-            return self._whisper.recognize(samples)
-        stream = self._recognizer.create_stream()
+            return self._whisper.recognize(samples, values)
+        words = expected_words(values["words"]) if self._loaded.get("modeling_unit") else ""
+        stream = self._recognizer.create_stream(hotwords=words) if words else self._recognizer.create_stream()
         stream.accept_waveform(SAMPLE_RATE, samples)
         self._recognizer.decode_stream(stream)
         return stream.result.text.strip()
