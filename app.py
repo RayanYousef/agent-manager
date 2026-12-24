@@ -54,8 +54,9 @@ from events import EventHub, post
 from icons import ICON_PATH, draw_icon
 from duck import Duck
 from mic_bridge import MicMemory, reload_devices
-from caption import PLACES as CAPTION_PLACES, UNTIL_CLOSED, Caption
-from minichat import MiniChat
+import characters
+from assistant_board import AssistantStore, expected
+from assistant_window import DROPPED as VIEW_DROPPED, PLACES as VIEW_PLACES, UNTIL_CLOSED, Assistant
 from overlay import DROPPED, PLACES, Overlay
 from quiet import Quiet
 from settings import Settings
@@ -65,10 +66,12 @@ import service_status
 import shortcuts
 from transcriber import OLD_NAMES as OLD_SPEECH_NAMES, SAMPLE_RATE, Transcriber, speech_models
 from chain_editor import ChainEditor
+from words_page import WordsList
 from model_settings import ModelList, ModelSettings
 from service_status import IN_USE, NAMES as SERVICE_NAMES, SPEECH as GROQ_SPEECH, VOICE as GROQ_VOICE, ServiceStatus
 from speaker import GROQ_LIMIT_HOLD_SECONDS, chain_voices, reads_arabic
-from transcriber import chain_speech_models, default_speech_chain
+from speech_options import MOST_LETTERS, MOST_PIECES
+from transcriber import SPEECH_MODELS, chain_speech_models, default_speech_chain
 from ui_widgets import (
     TONES,
     WheelGuard,
@@ -117,13 +120,14 @@ SIGN_NOT_MOVED = -100000  # the saved place of the sign when it was never dragge
 NO_MICROPHONE = "No microphone is connected."
 OUTPUTS = {"Speak out loud": "speak", "Show on screen, no sound": "show", "Speak and show": "both"}
 SILENT = "Show on screen, no sound"
+NO_CHARACTER = "No character"
 FOLLOW_WINDOWS = "Follow Windows (the default microphone)"
 CAPTION_TIMES = {"Long enough to read it": -1, "10 seconds": 10, "30 seconds": 30, "Until I close it": UNTIL_CLOSED}
 # The menu on the left. A page with several topics has tabs on top; see `_page_...` for what each holds.
 TABS = ("Home", "Dictation", "Voice", "Models", "Sound and mic", "Connections")
 TAB_ICONS = ("home", "mic", "voice", "sliders", "speaker", "plug")
 VIEWS = {
-    "Dictation": ("Talking", "Sign on screen"),
+    "Dictation": ("Talking", "Words", "Sign on screen"),
     "Voice": ("Voice", "Replies"),
     "Models": ("Speech to text", "Fallback order", "Groq"),
     "Sound and mic": ("Other sound", "Microphone"),
@@ -132,7 +136,7 @@ VIEWS = {
 PLACES_IN_WINDOW = {
     **{view: (page, index) for page, views in VIEWS.items() for index, view in enumerate(views)},
     **{page: (page, 0) for page in TABS},
-    "Shortcuts": ("Dictation", 0), "While dictating": ("Dictation", 0), "Sign": ("Dictation", 1),
+    "Shortcuts": ("Dictation", 0), "While dictating": ("Dictation", 0), "Sign": ("Dictation", 2),
     "Speaking": ("Voice", 0), "Model settings": ("Models", 0), "Sound": ("Sound and mic", 0),
 }
 
@@ -214,7 +218,8 @@ class App:
         self._duck_timer = QTimer()
         self._duck_timer.setSingleShot(True)
         self._duck_timer.timeout.connect(self._raise_others)
-        self._speaker.on_talking = lambda talking: self._post(lambda: self._on_talking(talking))
+        self._speaker.on_talking = lambda talking: self._post(
+            lambda about=dict(self._speaker.about): self._on_talking(talking, about))
         saved_voice = self._settings.get("voice")
         if saved_voice.startswith("Groq: "):  # the name before there were two Groq voice models
             saved_voice = "Groq (English): " + saved_voice[len("Groq: "):]
@@ -231,18 +236,14 @@ class App:
                 self._settings.set(key, default)
         self._speaker.output = OUTPUTS.get(self._settings.get("voice_output"), "speak")
         self._speaker.muted = bool(self._settings.get("voice_muted"))
-        self._caption_open = False  # read by the keyboard hook, so Escape can close the text box
-        self._caption = Caption()
-        self._caption.place = self._settings.get("caption_place")
-        self._caption.seconds = self._settings.get("caption_seconds")
-        self._caption.on_closed = lambda: setattr(self, "_caption_open", False)
-        self._speaker.on_text = lambda text, about: self._post(lambda: self._show_caption(text))
-        # The chat with the voice manager: what was said or typed, and the replies to it.
-        self._chat = MiniChat()
-        self._chat.on_send = lambda text: self._on_finished(text, False, from_chat=True)
-        self._chat.on_quiet = self._on_chat_quiet
-        self._caption.on_open_chat = self._chat.open_chat
-        self._caption.on_voice = self._set_voice
+        # The assistant window: what the voice manager says and asks, its tasks, and all messages.
+        self._reply_open = False  # read by the keyboard hook, so Escape can close a reply on screen
+        self._store = AssistantStore(LOG_DIR / "assistant.json", self._hub.publish)
+        self._assistant = Assistant(self._store, lambda: self._speaker.level, self._level)
+        self._store.on_change = lambda what: self._post(lambda: self._on_store(what))
+        self._hub.on_listeners = lambda count: self._post(lambda: self._assistant.set_program(count > 0))
+        self._speaker.on_text = lambda text, about: self._post(lambda: self._assistant.show_reply(text, about, self._speaker.output == "show"))
+        self._connect_assistant()
         self._sync_voice()
         self._speak_error = ""
         if not self._settings.get("speak_key"):
@@ -252,7 +253,7 @@ class App:
             try:
                 speak_server.start(self._speaker, self._settings.get("speak_port"), self._settings.get("speak_key"), self._hub,
                                    self._shortcuts_in_words,
-                                   on_spoken=lambda text, about: self._post(lambda: self._chat.add("manager", text)))
+                                   on_spoken=self._on_spoken, assistant=self._store)
             except OSError as error:
                 log.exception("could not open the speak address")
                 self._speak_error = str(error)
@@ -299,7 +300,7 @@ class App:
         self._tray_toggle.triggered.connect(lambda: self._toggle())
         menu.addAction(self._tray_toggle)
         menu.addAction("Stop the voice", self._stop_voice)
-        menu.addAction("Chat with the voice manager", self._chat.open_chat)
+        menu.addAction("Open the assistant", self._assistant.open_full)
         self._tray_silent = QAction("Silent: show replies as text", menu)
         self._tray_silent.setCheckable(True)
         self._tray_silent.setChecked(self._settings.get("voice_output") == SILENT)
@@ -468,7 +469,7 @@ class App:
         self._nav.idClicked.connect(self._on_nav)
 
         self._views: dict[str, tuple[Segments, QStackedWidget]] = {}
-        for page, builds in zip(TABS, ((self._page_home,), (self._page_talking, self._page_sign), (self._page_voice, self._page_replies),
+        for page, builds in zip(TABS, ((self._page_home,), (self._page_talking, self._page_words, self._page_sign), (self._page_voice, self._page_replies),
                                        (self._page_models, self._page_fallback, self._page_groq),
                                        (self._page_sound, self._page_microphone), (self._page_connections,))):
             built = [build() for build in builds]
@@ -912,7 +913,7 @@ class App:
         if self._dictation is None:
             return
         refused = lambda name: self._post(self._paint_models)
-        if self._dictation.set_options(self._settings.get("speech_options"), refused):
+        if self._dictation.set_options(self._settings.get("speech_options"), refused, self._expected_words()):
             self._reload_timer.start(1200)
         else:
             self._reload_timer.stop()
@@ -921,7 +922,7 @@ class App:
     def _reload_speech_model(self) -> None:
         if self._dictation is None or self._recording() or self._processing or self._loading_model:
             self._reload_timer.start(1000)  # later; until then the model goes on with its old settings
-        elif self._dictation.set_options(self._settings.get("speech_options")):
+        elif self._dictation.set_options(self._settings.get("speech_options"), words=self._expected_words()):
             self._load_speech_model(self._dictation.model)
         self._paint_models()
 
@@ -971,6 +972,119 @@ class App:
         voice.body.addSpacing(6)
         column.addStretch(1)
         return page
+
+    def _page_words(self) -> QWidget:
+        page, column = self._page("Names and terms the speech model should expect: companies, products, projects, people. "
+                                  "The assistant adds to this list too.", scroll=True)
+        card, switch = self._cards(column)
+        listed = card("Words to expect")
+        self._words_list = WordsList(lambda: self._store.words)
+        self._words_list.added.connect(lambda word: self._store.change_word(word, "add_word"))
+        self._words_list.removed.connect(lambda word: self._store.change_word(word, "remove_word"))
+        listed.body.addWidget(self._words_list, 1)
+        column.setStretchFactor(listed, 1)
+        use = switch(listed, "assistant_words", "Use these words when I speak",
+                     "They go to the speech model with each recording; a Groq model runs online. Words you typed in the settings "
+                     "of a model come first")
+        use.toggled.connect(lambda _on: self._apply_words())
+        self._show_words_used()
+        return page
+
+    # ---- the assistant window ----
+
+    def _connect_assistant(self) -> None:
+        """What the assistant window does in the app, and its settings."""
+        window = self._assistant
+        window.on_send = lambda text: self._on_finished(text, False, from_chat=True)
+        window.on_answer = lambda question, choice: self._tell_program("answer", question=question, choice=choice)
+        window.on_open_task = lambda task: self._tell_program("open", task=task)
+        window.talk_button = lambda: self._shortcut_name("request_button")
+        window.on_voice = self._set_voice
+        window.on_quiet = self._on_chat_quiet
+        window.on_moved = self._on_view_dropped
+        window.on_full_moved = lambda place: self._settings.set("assistant_full", place)
+        window.on_showing = lambda on: setattr(self, "_reply_open", on)
+        window.seconds = self._settings.get("caption_seconds")
+        window.set_place(self._settings.get("caption_place"), (self._settings.get("caption_x"), self._settings.get("caption_y")))
+        window.set_effects(bool(self._settings.get("assistant_effects")))
+        window.full.put(self._settings.get("assistant_full"))
+        self._load_character()
+
+    def _tell_program(self, action: str, **fields) -> bool:
+        """A button in the assistant window. False when no program is listening."""
+        if not self._hub.listeners:
+            return False
+        self._hub.publish("assistant.action", action=action, **fields)
+        return True
+
+    def _on_store(self, what: str) -> None:
+        if what == "words":
+            self._apply_words()
+        else:
+            self._assistant.changed(what)
+
+    def _on_spoken(self, text: str, about: dict) -> None:
+        """A program had a text spoken. Called from the server's thread; the store takes calls from any thread."""
+        self._store.add_message("manager", text, task=about.get("task", ""), message_id=about.get("message_id", ""))
+
+    def _on_view_dropped(self, x: int, y: int) -> None:
+        self._settings.set("caption_x", x)
+        self._settings.set("caption_y", y)
+        self._settings.set("caption_place", VIEW_DROPPED)
+        self._place_menu.setCurrentText(VIEW_DROPPED)
+
+    def _load_character(self) -> None:
+        """Reads the pictures in the background; a damaged character is no character."""
+        name = characters.chosen(self._settings.get("assistant_character"))
+
+        def read() -> None:
+            made = characters.load(name) if name else None
+            self._post(lambda: self._assistant.set_character(made))
+
+        threading.Thread(target=read, name="character", daemon=True).start()
+
+    def _list_characters(self) -> None:
+        """The characters whose folders are there now, and no character."""
+        menu = self._character_menu
+        menu.blockSignals(True)
+        menu.clear()
+        menu.addItem(NO_CHARACTER, characters.NOBODY)
+        for folder, shown in characters.names().items():
+            menu.addItem(shown, folder)
+        menu.setCurrentIndex(max(0, menu.findData(characters.chosen(self._settings.get("assistant_character")) or characters.NOBODY)))
+        menu.blockSignals(False)
+
+    def _on_character(self, folder: str) -> None:
+        self._settings.set("assistant_character", folder)
+        self._load_character()
+
+    # ---- the words to expect ----
+
+    def _expected_words(self) -> list[dict]:
+        return self._store.words if self._settings.get("assistant_words") else []
+
+    def _apply_words(self) -> None:
+        self._apply_speech_options()
+        self._show_words_used()
+
+    def _show_words_used(self) -> None:
+        """How many of the words the speech model in use takes."""
+        if not hasattr(self, "_words_list"):
+            return
+        name = self._dictation.model if self._dictation is not None else self._settings.get("speech_model")
+        about = SPEECH_MODELS.get(name)
+        words = self._store.words
+        if not words:
+            note = "The list is empty."
+        elif about is None or not any(option.key == "words" for option in about.options):
+            note = f"{len(words)} words. {name.partition(' (')[0]}, the speech model you use now, cannot be given words."
+        else:
+            typed = str((self._settings.get("speech_options").get(about.key) or {}).get("words", ""))
+            taken = {part.strip().casefold() for part in expected(typed, words, MOST_LETTERS, MOST_PIECES).split(",")}
+            fit = sum(" ".join(entry["word"].replace(",", " ").split()).casefold() in taken for entry in words)
+            note = (f"{len(words)} words." if fit == len(words) else
+                    f"{len(words)} words. The speech model you use now takes only a short list: {fit} of them, from the top.")
+        self._words_list.fill(note)
 
     def _page_sign(self) -> QWidget:
         page, column = self._page("The small sign on the screen that shows Voice Hub is recording or working.", scroll=True)
@@ -1103,22 +1217,36 @@ class App:
 
         def on_place(place: str) -> None:
             self._settings.set("caption_place", place)
-            self._caption.place = place
+            self._assistant.set_place(place)
 
         seconds = self._settings.get("caption_seconds")
         shown_time = next((name for name, value in CAPTION_TIMES.items() if value == seconds), "Long enough to read it")
 
         def on_time(name: str) -> None:
             self._settings.set("caption_seconds", CAPTION_TIMES[name])
-            self._caption.seconds = CAPTION_TIMES[name]
+            self._assistant.seconds = CAPTION_TIMES[name]
 
         for title, items, current, on_pick in (
-                ("Where the text appears", CAPTION_PLACES, self._settings.get("caption_place"), on_place),
+                ("Where the text appears", VIEW_PLACES, self._settings.get("caption_place"), on_place),
                 ("How long it stays", CAPTION_TIMES, shown_time, on_time)):
             output.body.addWidget(divider())
             row = ChoiceRow(title, items, current)
             row.picked.connect(on_pick)
             output.body.addWidget(row)
+            if title.startswith("Where"):
+                self._place_menu = row.menu
+
+        look = card("Character")
+        who = ChoiceRow("Character", [], "", "The picture in the assistant window. Its colour shows the mood. "
+                        "Each folder in assets/characters is one.")
+        self._character_menu = who.menu
+        self._character_menu.opening.connect(self._list_characters)
+        self._list_characters()
+        who.picked.connect(lambda _name: self._on_character(self._character_menu.currentData()))
+        look.body.addWidget(who)
+        effects = switch(look, "assistant_effects", "Let it move", "Off: a still picture that only changes its mood. It also stays still "
+                         "when Windows animations are off")
+        effects.toggled.connect(self._assistant.set_effects)
 
         stopping = card("Stopping")
         switch(stopping, "escape_stops_voice", "Escape stops the voice", "Press Escape while it talks. Other apps do not see that Escape", first=True)
@@ -1426,8 +1554,9 @@ class App:
         self._settings.set("sign_place", place)
         self._overlay.put(place)
 
-    def _on_talking(self, talking: bool) -> None:
+    def _on_talking(self, talking: bool, about: dict | None = None) -> None:
         """The voice started or ended: turn the other programs down, or back up."""
+        self._assistant.set_talking(talking, about)
         if talking:
             self._duck_timer.stop()
             if self._settings.get("lower_others") and not self._speaker.muted:  # a muted voice needs no room
@@ -1446,14 +1575,7 @@ class App:
         if self._speaker.busy:
             log.info("the voice was stopped by the owner")
         self._speaker.stop()
-        self._caption.close_now()
-
-    def _show_caption(self, text: str) -> None:
-        if self._chat.isVisible():  # the reply is in the open chat already
-            return
-        self._caption_open = True
-        self._caption.title.setText("Voice reply  ·  sound is off" if self._speaker.output == "show" else "Voice reply")
-        self._caption.show_text(text)
+        self._assistant.end_replies()  # an open question stays
 
     def _set_output(self, name: str) -> None:
         """Speak, show the text with no sound, or both. Used by the Voice page and the tray."""
@@ -1464,7 +1586,7 @@ class App:
         if OUTPUTS[name] == "show":
             self._speaker.stop()  # going silent also silences what is playing now
         log.info("voice output: %s", name)
-        if hasattr(self, "_chat"):
+        if hasattr(self, "_assistant"):
             self._sync_voice()
         if hasattr(self, "_tray_silent"):
             self._tray_silent.blockSignals(True)
@@ -1475,7 +1597,7 @@ class App:
             menu.setCurrentText(name)
 
     # ---- voice on and off ----
-    # The reply box's Voice button and the chat's Text only switch show the same thing: whether a
+    # The assistant window's Voice button and its Text only switch show the same thing: whether a
     # reply is heard. Voice off keeps playing at volume 0, so on again is heard at once; Text only
     # makes no sound at all, so it saves work but a reply in progress cannot come back.
 
@@ -1483,12 +1605,10 @@ class App:
         return self._speaker.output != "show" and not self._speaker.muted
 
     def _sync_voice(self) -> None:
-        on = self._voice_on()
-        self._caption.set_voice(on)
-        self._chat.set_quiet(not on)
+        self._assistant.set_voice(self._voice_on())
 
     def _set_voice(self, on: bool) -> None:
-        """The reply box's Voice button: off plays speech at volume 0, on at the chosen loudness."""
+        """The Voice button: off plays speech at volume 0, on at the chosen loudness."""
         self._settings.set("voice_muted", not on)
         self._speaker.muted = not on
         if on and self._speaker.output == "show":
@@ -1502,7 +1622,7 @@ class App:
         self._sync_voice()
 
     def _on_chat_quiet(self, quiet: bool) -> None:
-        """The chat's Text only switch."""
+        """The full view's Text only switch."""
         if quiet:
             self._set_output(SILENT)
             return
@@ -1731,11 +1851,11 @@ class App:
         self._loading_model = name
         self._model_list.set_choosing(False)
         self._paint_models()
-        options = self._settings.get("speech_options")
+        options, words = self._settings.get("speech_options"), self._expected_words()
 
         def load() -> None:
             try:
-                transcriber = Transcriber(name, options)
+                transcriber = Transcriber(name, options, words)
             except Exception as error:
                 log.exception("could not load the speech model %s", name)
                 message = str(error)
@@ -1763,6 +1883,7 @@ class App:
                 self._apply_fallback()  # also hands over the settings, and tries again when they still need loading
                 self._model_list.set_choosing(True)
                 self._model_list.set_current(self._dictation.model)
+                self._show_words_used()
                 self._say_model("")
                 self._paint_models()
                 self._refresh()
@@ -1781,15 +1902,17 @@ class App:
     def _on_finished(self, text: str, typed: bool, from_chat: bool = False) -> None:
         """A recording ended: tell the listeners, and deliver a Mouse 4 request to its address.
 
-        A message typed in the chat window comes here too (`from_chat`), and goes out the same way.
+        A message typed in the assistant window comes here too (`from_chat`), and goes out the same way,
+        marked as typed: its spelling can be trusted.
         """
         shortcut = "dictate" if typed else "assistant"
-        body = self._hub.publish("speech.finished", shortcut=shortcut, text=text)
+        how = "typed" if from_chat else "spoken"
+        url = self._settings.get("send_to").strip()
+        if not typed and text:  # kept first: the program's board may come back with it at once
+            self._store.add_message("you", text, how, unheard=not (self._hub.listeners or url))
+        body = self._hub.publish("speech.finished", shortcut=shortcut, text=text, input=how)
         if typed or not text:
             return
-        if not from_chat:  # the chat window shows its own typed messages already
-            self._post(lambda: self._chat.add("you", text))
-        url = self._settings.get("send_to").strip()
         if not url:
             if not self._hub.listeners:
                 self._post(lambda: self._show_error("Nothing received your request: no program is listening and no address is set."))
@@ -1800,12 +1923,15 @@ class App:
     def _listen_start(self) -> None:
         self._speaker.stop()  # never record the app's own voice
         self._hub.publish("listening.started", shortcut=self._shortcut())
+        request = self._shortcut() == "assistant"
+        self._post(lambda: self._assistant.set_listening(request))
         if self._settings.get("raise_mic_while_dictating"):
             self._mic_before = self._mic_seen
             self._set_mic(100)
         self._quiet.begin(self._settings.get("pause_media"), self._settings.get("mute_sound"))
 
     def _listen_stop(self) -> None:
+        self._post(lambda: self._assistant.set_listening(False))
         self._quiet.end()
         if self._settings.get("raise_mic_while_dictating"):
             before = self._settings.get("mic_level") if self._settings.get("keep_mic_level") else self._mic_before
@@ -1817,6 +1943,7 @@ class App:
             self._dictation.cancel()
             self._dictation.close()
         self._model_settings.flush()
+        self._assistant.close()
         self._reload_timer.stop()
         self._devices_timer.stop()
         self._bridge.stop()
@@ -1839,7 +1966,7 @@ class App:
             models = speech_models()
             wanted = self._settings.get("speech_model")
             transcriber = Transcriber(wanted if wanted in models else (models[0] if models else wanted),
-                                      self._settings.get("speech_options"))
+                                      self._settings.get("speech_options"), self._expected_words())
         except Exception as error:
             log.exception("could not load the speech model")
             message = str(error)
@@ -1866,6 +1993,7 @@ class App:
             self._dictation = dictation
             self._apply_fallback()
             self._model_list.set_current(dictation.model)
+            self._show_words_used()
             self._paint_models()
             self._refresh()
 
@@ -1904,7 +2032,7 @@ class App:
             if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 self._post(self._cancel)
             self._keys.suppress_event()  # the app in front does not see this Escape
-        elif data.vkCode == VK_ESCAPE and (self._speaker.busy or self._escape_held or self._caption_open) and self._settings.get("escape_stops_voice"):
+        elif data.vkCode == VK_ESCAPE and (self._speaker.busy or self._escape_held or self._reply_open) and self._settings.get("escape_stops_voice"):
             # Escape while the voice is talking stops it. The key going up again is hidden too,
             # so the app in front never sees half an Escape.
             if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
@@ -1960,7 +2088,9 @@ def _front_window() -> str:
 
 def already_running() -> bool:
     """True when another copy of the app holds the lock. Two copies would fight over Mouse 5."""
-    ctypes.windll.kernel32.CreateMutexW(None, False, "voice-hub-single-instance")
+    # A test copy with its own settings folder and port names itself, see AGENTS.md.
+    name = "voice-hub-single-instance" + os.environ.get("VOICE_HUB_INSTANCE", "")
+    ctypes.windll.kernel32.CreateMutexW(None, False, name)
     return ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS
 
 

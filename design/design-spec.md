@@ -212,7 +212,7 @@ This part replaces the five tabs described further below wherever they differ. T
 | Group | Entry | Tabs on top of the page |
 | --- | --- | --- |
 | Daily | Home | |
-| What you hear and say | Dictation | Talking · Sign on screen |
+| What you hear and say | Dictation | Talking · Words · Sign on screen |
 | | Voice | Voice · Replies |
 | | Models | Speech to text · Fallback order · Groq |
 | Around it | Sound and mic | Other sound · Microphone |
@@ -231,6 +231,33 @@ This part replaces the five tabs described further below wherever they differ. T
 **Advanced** (`Folded`): the last card of a page, closed at first, one line saying what is inside, a `Show` / `Hide` button.
 
 **Models → Speech to text:** one row per model: a round button to choose it, the name, a quiet line about it (also "2 settings changed"), a badge (`In use` green, `Fallback 1` grey, `Loading...`), and a `Settings` button. Settings opens the settings of that model in the place of the list, with `‹ All models`, the name and `Reset to defaults` at the top.
+
+---
+
+### Assistant window (since 23 December 2026)
+
+A window of its own, like a video call on a dark screen. It replaces the reply box and the mini chat. The owner approved a sample of it; keep text large and readable.
+
+**Panel:** fill `#04101A`, a `1.5 px` edge in the colour of the mood, soft light of `16 px` around it, and two cut corners of `26 px`: top right and bottom left. Everything coloured follows the mood: the edge, the dot, the mood's name, the task name, the open tab, the first button.
+
+| Mood | Word on screen | Colour |
+| --- | --- | --- |
+| calm, listening, talking | Calm, Listening, Talking | `#4FD8FF` |
+| thinking | Thinking | `#A878FF` |
+| happy | Happy | `#46F0A0` |
+| needs-you | Needs you | `#FFAA32` |
+| problem | Problem | `#FF4A40` |
+| tired | Tired | `#7C9CE0` |
+
+**Text:** messages and questions `16 px`, task names `15 px`, their news `14 px`, small facts `13 px`; never smaller. Always plain text.
+
+**Small view:** `408 px` wide, as high as its text, at most 40% of the screen for the text. From top to bottom: header (dot, name, mood, voice on or off, Open, close), the character (`328 px`), the task name, the text, and the buttons, which never scroll away. Dragged by its header.
+
+**Full view:** `920 × 690 px` at first, at least `700 × 520 px`. Left: tabs *Tasks* (Problem, Needs you, Working, Done today, Stopped today; a card with a `3 px` stripe in the colour of its state, a click opens it) and *Messages* (the owner's in blue, moved to the right). Right: the character, and below it the question or the last reply. Bottom: a text box and Send.
+
+**Buttons:** `primary` filled with the mood's colour and dark text, `plain` with an outline, `danger` red `#E5382E`. An answer that was sent is greyed out until the program reacts.
+
+**Character:** the body, a head that nods, lights in the mood's colour (eyes, forehead, chest, lines), fine scan lines, a little static, four corners and 64 sound bars. The chest and the bars follow the real voice; nothing pretends to be sound. 20 pictures a second while something lively happens, otherwise 10; none while hidden. Still when its switch or Windows' animations are off.
 
 ---
 

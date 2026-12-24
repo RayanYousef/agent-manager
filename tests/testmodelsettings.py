@@ -35,7 +35,8 @@ class ModelSettingsTest(unittest.TestCase):
         for name, model in SPEECH_MODELS.items():
             self.page.show_model(name)
             self.assertEqual(list(self.page.controls), sorted(self.page.controls, key=[o.key for o in model.options].index))
-            self.assertEqual({o.key: kinds[o.kind] for o in model.options}, {k: type(c) for k, c in self.page.controls.items()})
+            self.assertEqual({o.key: kinds[o.kind] for o in model.options}, {k: next(kind for kind in kinds.values() if isinstance(c, kind))
+                                                                            for k, c in self.page.controls.items()})
         self.assertEqual(self.saved, {})  # looking changes nothing
 
     def test_a_change_is_saved_for_that_model_only(self) -> None:

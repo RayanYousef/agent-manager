@@ -32,7 +32,13 @@ DEFAULTS = {
     "start_sound": True,  # a short tone when recording starts
     "voice_output": "Speak out loud",  # or "Show on screen, no sound" or "Speak and show"
     "voice_muted": False,  # the reply box's Voice off: speech plays at volume 0
-    "caption_place": "Bottom centre",  # where the text box appears
+    "caption_place": "Top right",  # where the assistant's small view appears, one of assistant_window.PLACES
+    "caption_x": -100000,  # where it was dragged to, used with "Where I dropped it"
+    "caption_y": -100000,
+    "assistant_full": [],  # place and size of the assistant's full view: x, y, width, height
+    "assistant_character": "",  # a folder in assets/characters; empty: the first one found; "none": no character
+    "assistant_effects": True,  # the character and its lights move
+    "assistant_words": True,  # the assistant's list of words helps the speech model
     "caption_seconds": -1,  # -1: time to read it; 0: until closed; else seconds
     "groq_fallback": True,  # a voice or speech model fails: go down the fallback order (the chains below)
     # The voices tried in order when the one a reply asks for cannot be used (speaker.DEFAULT_VOICE_CHAIN).

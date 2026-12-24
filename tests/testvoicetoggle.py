@@ -1,4 +1,4 @@
-"""The Voice on/off button of the reply box and the chat's Text only switch, inside the app."""
+"""The assistant window's Voice button and its Text only switch, inside the app."""
 import unittest
 from types import SimpleNamespace
 
@@ -7,15 +7,13 @@ from settings import DEFAULTS
 
 
 class Shown:
-    def __init__(self):
-        self.voice = None
-        self.quiet = None
+    voice = None
 
     def set_voice(self, on):
         self.voice = on
 
-    def set_quiet(self, on):
-        self.quiet = on
+    def set_talking(self, talking, about=None):
+        self.talking = talking
 
 
 def make_app(**settings):
@@ -24,8 +22,7 @@ def make_app(**settings):
     app._settings = SimpleNamespace(get=values.get, set=values.__setitem__, values=values)
     app._speaker = SimpleNamespace(output={"Speak out loud": "speak", SILENT: "show", "Speak and show": "both"}[values["voice_output"]],
                                    muted=values["voice_muted"], busy=False, stop=lambda: None)
-    app._caption = Shown()
-    app._chat = Shown()
+    app._assistant = Shown()
     ducked = []
     app._duck = SimpleNamespace(begin=lambda level: ducked.append("down"), end=lambda: ducked.append("up"))
     app._duck_timer = SimpleNamespace(stop=lambda: None, start=lambda ms: None)
@@ -39,7 +36,7 @@ class VoiceToggleTest(unittest.TestCase):
         self.assertTrue(app._speaker.muted)
         self.assertTrue(values["voice_muted"])  # remembered after a restart
         self.assertEqual(values["voice_output"], "Speak and show")
-        self.assertEqual((app._caption.voice, app._chat.quiet), (False, True))
+        self.assertEqual(app._assistant.voice, False)
 
     def test_voice_on_unmutes_at_the_chosen_loudness(self):
         app, values, _ = make_app(voice_output="Speak and show", voice_muted=True)
@@ -47,24 +44,24 @@ class VoiceToggleTest(unittest.TestCase):
         self.assertFalse(app._speaker.muted)
         self.assertFalse(values["voice_muted"])
         self.assertEqual(values["voice_loudness"], DEFAULTS["voice_loudness"])
-        self.assertEqual((app._caption.voice, app._chat.quiet), (True, False))
+        self.assertEqual(app._assistant.voice, True)
 
     def test_voice_on_from_text_only_speaks_and_still_shows(self):
         app, values, _ = make_app(voice_output=SILENT)
         app._set_voice(True)
         self.assertEqual(values["voice_output"], "Speak and show")
         self.assertEqual(app._speaker.output, "both")
-        self.assertEqual((app._caption.voice, app._chat.quiet), (True, False))
+        self.assertEqual(app._assistant.voice, True)
 
-    def test_text_only_in_the_chat_and_the_tray_show_as_voice_off_on_the_reply_box(self):
+    def test_text_only_shows_as_voice_off(self):
         app, values, _ = make_app(voice_output="Speak and show")
         app._on_chat_quiet(True)
         self.assertEqual(values["voice_output"], SILENT)
-        self.assertEqual((app._caption.voice, app._chat.quiet), (False, True))
+        self.assertEqual(app._assistant.voice, False)
         app._on_chat_quiet(False)
         self.assertNotEqual(values["voice_output"], SILENT)
         self.assertFalse(app._speaker.muted)
-        self.assertEqual((app._caption.voice, app._chat.quiet), (True, False))
+        self.assertEqual(app._assistant.voice, True)
 
     def test_unticking_text_only_also_turns_a_muted_voice_back_on(self):
         app, values, _ = make_app(voice_output="Speak and show", voice_muted=True)

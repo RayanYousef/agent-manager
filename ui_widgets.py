@@ -77,6 +77,12 @@ def style_sheet(chevron: Path) -> str:
     QLineEdit:hover {{ border-color: #404C66; }}
     QLineEdit:focus {{ border-color: #3B82F6; }}
 
+    QListWidget {{ background: #11141B; border: 1px solid #222836; border-radius: 10px; padding: 4px; outline: 0; }}
+    QListWidget:focus {{ border-color: #3B82F6; }}
+    QListWidget::item {{ min-height: 28px; padding: 0 8px; border-radius: 6px; color: #E8ECF4; }}
+    QListWidget::item:hover {{ background: #1D2230; }}
+    QListWidget::item:selected {{ background: #293245; color: #F3F5F8; }}
+
     QTextEdit {{ background: #11141B; border: 1px solid #222836; border-radius: 10px; padding: 8px 10px;
                  color: #E8ECF4; selection-background-color: #2563EB; }}
 
@@ -657,6 +663,16 @@ class SliderRow(QWidget):
             self.picked.emit(step)
 
 
+class Menu(QComboBox):
+    """A list that says when it is about to open, so it can be filled with what there is now."""
+
+    opening = Signal()
+
+    def showPopup(self) -> None:
+        self.opening.emit()
+        super().showPopup()
+
+
 class ChoiceRow(QWidget):
     """One setting picked from a list: a title on the left, the list on the right, a quiet note below."""
 
@@ -670,7 +686,7 @@ class ChoiceRow(QWidget):
         row = QHBoxLayout()
         row.addWidget(label(title, "strong"))
         row.addStretch(1)
-        self.menu = QComboBox()
+        self.menu = Menu()
         self.menu.setFixedWidth(width)
         self.menu.setAccessibleName(title)
         self.menu.setAccessibleDescription(note)

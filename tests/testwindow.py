@@ -21,7 +21,7 @@ from ui_widgets import Switch, WheelGuard  # noqa: E402
 
 qt = QApplication.instance() or QApplication([])
 # Not in the window: made by the program, kept beside another setting, or set by dragging the sign or the chat window.
-WITHOUT_A_CONTROL = {"speak_port", "speak_key", "voice_muted", "sign_x", "sign_y"}
+WITHOUT_A_CONTROL = {"speak_port", "speak_key", "voice_muted", "sign_x", "sign_y", "caption_x", "caption_y", "assistant_full"}
 SENSE = "SenseVoice (fastest)"
 
 
@@ -39,7 +39,8 @@ def window(folder: str) -> App:
     made._mic_seen = 50
     made._services = voice_hub.ServiceStatus()
     made._speaker = MagicMock(voice="Kokoro: Michael (American, male)", available=True)
-    made._duck, made._caption, made._overlay, made._hub, made._chat = (MagicMock() for _ in range(5))
+    made._duck, made._assistant, made._overlay, made._hub = (MagicMock() for _ in range(4))
+    made._store = voice_hub.AssistantStore(Path(folder) / "assistant.json")
     made._tray_silent = MagicMock()
     made._tray, made._tray_toggle = MagicMock(), MagicMock()
     made._reload_timer = QTimer()
@@ -59,6 +60,8 @@ class WindowTest(unittest.TestCase):
                                               "Supertonic (Arabic): Voice 2 (male, deep)"])):
             self.enterContext(patch.object(voice_hub, name, return_value=value))
         self.enterContext(patch.object(voice_hub.App, "_show_source_cost"))
+        self.enterContext(patch.object(voice_hub.App, "_load_character"))
+        self.enterContext(patch.object(voice_hub.characters, "names", return_value={"a-robot": "A robot"}))
         self.enterContext(patch.object(voice_hub.App, "_set_mic"))
         self.enterContext(patch.object(voice_hub.App, "_apply_microphone"))
         self.app = window(folder)
@@ -108,6 +111,7 @@ class WindowTest(unittest.TestCase):
                     index = (control.currentIndex() + 1) % control.count()
                     control.setCurrentIndex(index)
                     control.textActivated.emit(control.itemText(index))
+                    control.activated.emit(index)
             for button in pages.findChildren(QPushButton):
                 if button.text() in ("Save", "+  Add a fallback") and "groq" not in button.objectName():
                     if button.text() == "Save" and button.parent().findChildren(voice_hub.QLineEdit)[0].echoMode() == voice_hub.QLineEdit.Password:

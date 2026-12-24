@@ -90,6 +90,12 @@ The launcher uses `.venv\Scripts\pythonw.exe`, so no console window stays open. 
 
 The shortcuts can be changed under Dictation → Talking (a key, a key combination or a mouse button). While Voice Hub runs, the shortcut buttons no longer reach other programs; for example, Mouse 4 and Mouse 5 stop working as Back and Forward.
 
+## The assistant window
+
+When a program such as a voice manager answers, a small window shows the reply, the task it is about, and its question with buttons. It never takes the keyboard focus. Open the full view with its **Open** button or from the tray: your tasks, all messages, and a box to type in. Messages are still there after a restart. Without such a program it is a plain chat.
+
+It can show a character whose colour tells how things are: calm, listening, thinking, talking, happy, needs you, problem, tired. You can [add your own](assets/characters/README.md); none comes with this project.
+
 ## Configuration
 
 All settings are made in the window. The menu on the left has six pages; most have tabs on top:
@@ -98,9 +104,10 @@ All settings are made in the window. The menu on the left has six pages; most ha
 | --- | --- | --- |
 | Home | | The status card with the Start button, and the list of what you said. |
 | Dictation | Talking | The talk buttons, live typing, the start beep, Escape. Under Advanced: catching the first and last words, accidental clicks, keeping the last recording. |
+| | Words | Names and terms the speech model should expect: see all, add, remove. |
 | | Sign on screen | The small sign on the screen: show it or not, show the heard words, where it sits, a lock. |
 | Voice | Voice | The voice source and the voice, a Test button, speed, loudness, an Arabic voice for Arabic text. |
-| | Replies | Speak replies or show them as text, where and how long, Escape to stop the voice. |
+| | Replies | Speak replies or show them as text, where and how long, the character of the assistant window, Escape to stop the voice. |
 | Models | Speech to text | The list of speech models. Click one to use it. **Settings** opens its own settings: language, words to expect, search width and more. See [docs/models.md](docs/models.md#settings-of-each-speech-model). |
 | | Fallback order | What takes over when a model or voice cannot be used. |
 | | Groq | The Groq key, and how recordings are sent. |
