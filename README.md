@@ -22,7 +22,7 @@ Also there, and off until you switch them on: [starting a request with a word](d
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     you(["You"])
     app["<b>Agent Manager</b><br/>on your PC"]
     any["Any program<br/>(mail, editor, browser)"]
