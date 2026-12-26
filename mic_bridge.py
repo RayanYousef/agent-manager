@@ -1,16 +1,22 @@
 """Keeps the last moments of the microphone, so a recording does not cut the first word.
 
+It is the only place where the microphone is open all the time, and the only memory of it: `memory`. How much it keeps
+is what its longest reader needs (`keep`): 2 seconds always, more only while the owner has something on that needs it.
+
 Only Voice Hub listens: nothing is passed on to another device. (It used to copy the
 microphone into the VB-CABLE virtual microphone for call apps; that is gone, and call apps
 use the real microphone. A virtual cable that is still installed is never recorded from.)
 """
 from __future__ import annotations
 
-import collections
 import logging
+import time
 
 import numpy as np
 import sounddevice as sd
+
+import sound_memory
+from sound_memory import SoundMemory
 
 log = logging.getLogger("mic-bridge")
 
@@ -79,7 +85,13 @@ class MicMemory:
     def __init__(self) -> None:
         self.available = False
         self._stream = None
-        self._recent: collections.deque = collections.deque(maxlen=RECENT_SECONDS * RATE // BLOCK)
+        self._wanted = {"a recording": float(RECENT_SECONDS)}  # who needs how many seconds
+        self.memory = SoundMemory(RECENT_SECONDS, private=True)
+
+    def keep(self, who: str, seconds: float) -> None:
+        """`who` needs so many of the last seconds from now on; 0: nothing any more. What nobody needs is gone at once."""
+        self._wanted[who] = seconds
+        self.memory.resize(max(self._wanted.values()))
 
     def start(self) -> None:
         microphone = real_microphone()
@@ -109,17 +121,16 @@ class MicMemory:
                 log.exception("could not close the microphone")
         self._stream = None
         self.available = False
-        self._recent.clear()
+        self.memory.clear()
 
     def recent(self, seconds: float, rate: int) -> np.ndarray:
-        """The last `seconds` of the microphone at `rate` (a divisor of 48000). Empty when not running."""
-        blocks = list(self._recent)
-        if not blocks or seconds <= 0 or not self.available:
+        """The last `seconds` of the microphone at 16 kHz, at most 2. Empty when not running."""
+        if rate != sound_memory.RATE:
+            raise ValueError("the microphone is kept at 16 kHz")
+        if seconds <= 0 or not self.available:
             return np.zeros(0, dtype=np.float32)
-        sound = np.concatenate(blocks)[-int(seconds * RATE):]
-        step = RATE // rate
-        sound = sound[: len(sound) - len(sound) % step]
-        return sound.reshape(-1, step).mean(axis=1).astype(np.float32)  # averaging also removes high hiss
+        return self.memory.since(self.memory.total - int(min(seconds, RECENT_SECONDS) * rate))[0]
 
     def _on_input(self, indata, frames, time_info, status) -> None:
-        self._recent.append(indata[:, 0].copy())
+        # Averaging three samples also removes high hiss.
+        self.memory.write(indata[:, 0].reshape(-1, RATE // sound_memory.RATE).mean(axis=1), time.monotonic())

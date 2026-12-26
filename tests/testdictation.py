@@ -33,6 +33,7 @@ class Microphone:
 class Transcriber:
     window_size = 512
     model = "test"
+    in_memory = True
 
     def reset(self):
         self.heard_speech = False

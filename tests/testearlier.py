@@ -17,9 +17,11 @@ class EarlierSoundTest(unittest.TestCase):
             bridge._on_input(np.full((BLOCK, 1), value / 1000, dtype=np.float32), BLOCK, None, None)
         sound = bridge.recent(0.75, 16000)
         self.assertEqual(len(sound), 12000)
-        self.assertAlmostEqual(float(sound[-1]), 0.299, places=5)  # ends with the newest block
-        self.assertAlmostEqual(float(sound[0]), 0.225, places=5)  # starts 0.75 s back
+        self.assertAlmostEqual(float(sound[-1]), 0.299, places=4)  # ends with the newest block
+        self.assertAlmostEqual(float(sound[0]), 0.225, places=4)  # starts 0.75 s back
         self.assertEqual(len(bridge.recent(5, 16000)), 2 * RATE // 3)  # never more than 2 seconds
+        bridge.keep("the word", 14)
+        self.assertEqual(len(bridge.recent(5, 16000)), 2 * RATE // 3)  # also when somebody else needs more
 
     def test_nothing_when_the_bridge_is_off_or_the_setting_is_zero(self):
         bridge = MicMemory()

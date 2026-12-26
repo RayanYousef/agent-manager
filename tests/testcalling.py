@@ -1,0 +1,70 @@
+"""Was it said to the assistant? The owner's word in all its spellings, and talk that only sounds like it."""
+import unittest
+
+from calling import Call, problem, sound, stops_listening
+
+
+class CallTest(unittest.TestCase):
+    def test_every_spelling_the_speech_model_used_is_a_call(self):
+        call = Call("Phantom")
+        for text in ("Phantom, what time is it?", "Fantom, الساعة كام؟", "Fantum, افتح آخر session.", "يا فنتوم، شغل التايمر.",
+                     "طيب يا فانتوم، ابعت الرسالة.", "Okay Phantom, open it.", "Fan Tom, open it", "يا فانتون، إيه الأخبار؟", "Phantom."):
+            self.assertTrue(call.said_in(text), text)
+
+    def test_the_word_may_come_at_the_end_when_it_calls_somebody(self):
+        call = Call("Phantom")
+        self.assertTrue(call.said_in("شغل التايمر يا فانتوم"))
+        self.assertTrue(call.said_in("Start my timer, Phantom."))
+
+    def test_the_name_anywhere_is_a_call(self):
+        call = Call("Phantom")
+        for text in ("Tell me, Phantom, what time it is", "I told Phantom to do it.", "وبعدين فانتوم هيعمله"):
+            self.assertTrue(call.said_in(text), text)
+        self.assertFalse(call.said_in(""))
+
+    def test_the_owners_own_name_without_its_u_counts_at_the_beginning_only(self):
+        call = Call("Phantom")
+        for text in ("فانتم تاخد وقت عما ترد ليه", "فانتم", "يا فانتم، شغل التايمر"):
+            self.assertTrue(call.said_in(text), text)
+        self.assertFalse(call.said_in("الكلام ده فانتم عارفين"))
+        self.assertEqual(call.without("فانتم، شغل التايمر"), "شغل التايمر")
+
+    def test_words_that_sound_a_little_like_it_are_no_call(self):
+        call = Call("فانتوم")
+        for text in ("يا فندم حاضر", "أيوه يا فندم", "Fandom is big", "فين تمام كده", "فاهم، تمام", "Fantastic, thanks", "فانتازيا", "Found him there", "فأنتم بحاجة للتعامل معه"):
+            self.assertFalse(call.said_in(text), text)
+
+    def test_the_word_can_be_written_in_either_alphabet(self):
+        for word, text in (("فانتوم", "Phantom, go"), ("Jarvis", "جارفيس، افتح الملف"), ("نوفا", "Hey Nova, go"), ("Hey Nova", "hey nova go")):
+            self.assertTrue(Call(word).said_in(text), word)
+        self.assertFalse(Call("نوفا").said_in("Naive people"))
+
+    def test_the_request_is_left_without_the_call(self):
+        call = Call("Phantom")
+        for text, left in (("Phantom, stop talking.", "Stop talking."), ("Hey Phantom. What time is it?", "What time is it?"),
+                           ("طيب يا فانتوم، ابعت الرسالة.", "ابعت الرسالة."), ("شغل التايمر يا فانتوم.", "شغل التايمر."), ("Phantom.", ""), ("Phantom Phantom", ""), ("Phantom. Phantom, stop.", "Stop."),
+                           ("I told Phantom to do it.", "I told Phantom to do it.")):
+            self.assertEqual(call.without(text), left)
+        self.assertEqual(call.without("فنضم، شغل التايمر", said=True), "شغل التايمر")  # its sound was recognised: the spelling does not matter
+        self.assertEqual(call.without("شغل التايمر", said=True), "شغل التايمر")
+
+
+class WordTest(unittest.TestCase):
+    def test_a_word_that_cannot_work_is_refused_with_a_reason(self):
+        for word in ("Phantom", "فانتوم", "Jarvis", "Hey Nova"):
+            self.assertEqual(problem(word), "", word)
+        for word in ("", "yo", "okay", "R2D2x", "صباح الخير", "one two three four", "eeeyyy"):
+            self.assertTrue(problem(word), word)
+
+    def test_dal_and_ta_stay_two_sounds(self):
+        self.assertNotEqual(sound("فندم"), sound("فنتم"))
+
+    def test_only_a_plain_order_switches_the_listening_off(self):
+        for text in ("Stop listening.", "بطل تسمع", "Please stop listening now"):
+            self.assertTrue(stops_listening(text), text)
+        for text in ("Stop listening to music on Spotify", "Stop talking", ""):
+            self.assertFalse(stops_listening(text), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

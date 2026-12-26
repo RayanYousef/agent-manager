@@ -1,0 +1,173 @@
+"""Was this said to the assistant? Decided from the words a local speech model heard, by plain rules on this PC.
+
+The owner chooses the word. The speech model may write it in Arabic or in English letters and spell it its own way
+("Phantom", "Fantom", "Fantum", "فانتوم", "فنتوم"), so words are compared by how they sound, not letter by letter.
+
+The name anywhere is a call. It is taken off the request where one speaks *to* somebody: at the beginning, after
+"يا" or "hey", or as the very last word after a comma. In "Tell Phantom I am late" it stays.
+"""
+from __future__ import annotations
+
+import re
+from difflib import SequenceMatcher
+
+LEAST_LETTERS = 4  # a shorter word sounds like too many others
+MOST_LETTERS = 30
+LONG_ENOUGH = 4  # so many consonants in the same order are the word, however the vowels are written
+HARDLY_ALIKE = 0.6  # enough where the word was certainly said
+ALIKE = 0.8  # how equal the sounds must be otherwise, 0 to 1
+
+# Words that may stand before the name, in the way `sound` writes them. They are also taken off the request.
+BEFORE = ("hey", "hi", "hello", "ok", "okay", "yo", "oh", "so", "well", "please", "yes", "no", "now", "and", "listen", "good morning",
+          "يا", "طيب", "طب", "اوكي", "أوكيه", "هاي", "الو", "ألو", "بص", "اسمع", "لو سمحت", "ايوه", "أيوة", "لا", "صباح الخير", "مساء الخير", "و", "اه", "ماشي", "تمام")
+TO = ("يا", "hey", "ya", "هاي")  # right before the name these make it a call anywhere in a sentence
+
+# "Phantom, stop listening" switches always listening off, here on this PC.
+STOP_LISTENING = ("stop listening", "don't listen", "stop listening to me", "stop hearing", "بطل تسمع", "بطل تسمعني", "متسمعش", "ما تسمعش",
+                  "متسمعنيش", "وقف السمع", "وقف الاستماع", "اقفل السمع", "اقفل الاستماع", "وقف listening", "اقفل المايك")
+
+ARABIC = {
+    "ا": "a", "أ": "a", "إ": "i", "آ": "a", "ى": "a", "ة": "a", "ع": "", "ء": "", "ئ": "", "ؤ": "u", "و": "u", "ي": "i",
+    "ب": "b", "پ": "b", "ت": "t", "ط": "t", "د": "d", "ض": "d", "ث": "s", "س": "s", "ص": "s", "ذ": "z", "ز": "z", "ظ": "z",
+    "ج": "g", "چ": "g", "غ": "g", "ق": "k", "ك": "k", "ح": "h", "ه": "h", "خ": "h", "ف": "f", "ڤ": "f", "ل": "l", "م": "m", "ن": "n", "ر": "r", "ش": "$",
+}
+LATIN = (("tion", "$n"), ("sch", "$"), ("sh", "$"), ("ch", "$"), ("ph", "f"), ("th", "t"), ("kh", "h"), ("gh", "g"), ("ck", "k"), ("qu", "ku"), ("x", "ks"),
+         ("ce", "se"), ("ci", "si"), ("cy", "si"), ("c", "k"), ("q", "k"), ("j", "g"), ("p", "b"), ("v", "f"), ("w", "u"), ("oo", "u"), ("ee", "i"),
+         ("ou", "u"), ("o", "u"), ("e", "i"), ("y", "i"))
+_MARKS = re.compile("[\u064b-\u065f\u0670\u0640\u200c-\u200f]")  # vowel marks, the long stroke and hidden marks
+_WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+
+
+def sound(word: str) -> str:
+    """How a word sounds, in a few plain letters. The same for "Phantom", "fantom" and nearly for "فانتوم"."""
+    word = _MARKS.sub("", word.lower()).replace("'", "").replace("’", "")
+    for written, heard in LATIN:
+        word = word.replace(written, heard)
+    word = "".join(ARABIC.get(letter, letter) for letter in word)
+    word = re.sub(r"[^a-z0-9$]", "", word)
+    return re.sub(r"(.)\1+", r"\1", word)  # a doubled letter sounds like one
+
+
+def _bones(heard: str) -> str:
+    return re.sub(r"(.)\1+", r"\1", re.sub("[aiu]", "", heard))
+
+
+def _last_vowel(heard: str) -> str:
+    """What stands between the last two consonants."""
+    found = re.search(r"[^aiu]([aiu]*)[^aiu][aiu]*$", heard)
+    return found[1] if found else ""
+
+
+def _same(one: str, other: str, loose: bool = False) -> bool:
+    """Whether two sounds are the same word. `loose`: also without the "u" that is normally written."""
+    if one == other:
+        return True
+    bones, others = _bones(one), _bones(other)
+    if len(bones) >= LONG_ENOUGH:  # with noise around, the model writes an "m" at the end as an "n": "فانتون"
+        bones, others = (re.sub("n$", "m", found) for found in (bones, others))
+    if not bones or bones != others or one[0] != other[0] and one[0] not in "aiu":
+        return False
+    # An "o" or "u" in a name is always written, as "و" in Arabic: "فانتوم" is the name, "فأنتم" is "so you".
+    ends = _last_vowel(one), _last_vowel(other)
+    if not loose and "" in ends and any("u" in end for end in ends):
+        return False
+    # The same consonants. Arabic leaves short vowels out, so they only have to fit when there are few consonants.
+    return len(bones) >= LONG_ENOUGH or SequenceMatcher(None, one, other).ratio() >= ALIKE
+
+
+_BEFORE = {tuple(sound(part) for part in phrase.split()) for phrase in BEFORE}
+_TO = {sound(word) for word in TO}
+_STOP = {" ".join(sound(part) for part in _WORD.findall(phrase)) for phrase in STOP_LISTENING}
+
+
+def problem(word: str) -> str:
+    """Why this cannot be the word, in words for the owner, or ""."""
+    parts = _WORD.findall(word)
+    letters = sum(len(part) for part in parts)
+    if not parts:
+        return "Type a word first."
+    if len(parts) > 3 or letters > MOST_LETTERS:
+        return "That is too long. Use one word, or two or three short ones."
+    if letters < LEAST_LETTERS or len(_bones("".join(sound(part) for part in parts))) < 2:
+        return "That is too short: many other words sound like it. Use a longer word."
+    if any(character.isdigit() for character in word):
+        return "Use letters only. Numbers are written down in too many ways."
+    if tuple(sound(part) for part in parts) in _BEFORE:
+        return "You say that all the time, so it would start by mistake. Use a name."
+    return ""
+
+
+class Call:
+    """Finds the owner's word in what was heard."""
+
+    def __init__(self, word: str) -> None:
+        self.word = " ".join(word.split())
+        self._parts = [sound(part) for part in _WORD.findall(word)]
+
+    def _find(self, words: list[re.Match]) -> list[tuple[int, int]]:
+        """Every place of the word: (number of its first word, number of the word after it)."""
+        sounds = [sound(match[0]) for match in words]
+        size, found, joined = len(self._parts), [], "".join(self._parts)
+        for at in range(len(sounds)):
+            # The owner's own "Phantom" was once written down as "فانتم". At the beginning that is the name; "فأنتم" is "so you".
+            loose = size == 1 and "أ" not in words[at][0] and self._only_before(sounds[:at])
+            if at + size <= len(sounds) and all(_same(one, other, loose) for one, other in zip(sounds[at:at + size], self._parts)):
+                found.append((at, at + size))
+            elif size > 1 and _same(sounds[at], joined):  # two words written as one
+                found.append((at, at + 1))
+            elif size == 1 and at + 2 <= len(sounds) and sounds[at] and sounds[at + 1] and sounds[at] + sounds[at + 1] == joined:
+                found.append((at, at + 2))  # one word written as two: "Fan Tom"
+        return found
+
+    def _only_before(self, sounds: list[str]) -> bool:
+        """Whether these are only words such as "okay" and "يا"."""
+        while sounds:
+            size = next((size for size in (2, 1) if tuple(sounds[:size]) in _BEFORE), 0)
+            if not size:
+                return False
+            sounds = sounds[size:]
+        return True
+
+    def _calls(self, text: str) -> list[tuple[int, int]]:
+        """The places where the word calls somebody and is no part of the request, as (start, end), with the words that belong to it."""
+        words = list(_WORD.finditer(text))
+        sounds, places = [sound(match[0]) for match in words], []
+        for first, after in self._find(words):
+            begin, end = words[first].start(), words[after - 1].end()
+            if self._only_before(sounds[:first]) or places and places[-1] == (0, words[first - 1].end()):  # said twice: still only the call
+                places = [(0, end)]
+            elif first and sounds[first - 1] in _TO:
+                places.append((words[first - 1].start(), end))
+            elif after == len(words) and re.search(r"[,،.!?؟]\s*$", text[:begin]):
+                places.append((begin, end))
+        return places
+
+    def said_in(self, text: str) -> bool:
+        """Whether the name is in it. Anywhere counts: the owner hardly ever talks about the assistant (26 December 2026)."""
+        return bool(self._find(list(_WORD.finditer(text))))
+
+    def without(self, text: str, said: bool = False) -> str:
+        """The request without the call: "Hey Phantom, start my timer." -> "Start my timer."
+
+        `said`: the word was recognised by its sound, so at the beginning it may be written in any way that is a little like it.
+        """
+        places = self._calls(text)
+        if said and not places and len(self._parts) == 1:
+            words = list(_WORD.finditer(text))
+            for at, match in enumerate(words[:3]):
+                if not self._only_before([sound(word[0]) for word in words[:at]]):
+                    break
+                if SequenceMatcher(None, _bones(sound(match[0])), _bones(self._parts[0])).ratio() >= HARDLY_ALIKE:
+                    places = [(0, match.end())]
+        for begin, end in reversed(places):
+            left, right = text[:begin].rstrip(" ,،-–"), text[end:].lstrip(" ,،.!?؟:-–…")
+            text = f"{left} {right}".strip() if right else left + ("." if re.search(r"\w$", left) and "." in text[end:] else "")
+        text = text.strip()
+        return text[:1].upper() + text[1:] if re.search(r"\w", text) else ""
+
+
+def stops_listening(request: str) -> bool:
+    """Whether the request, without the call, only asks to stop listening."""
+    words = [sound(match[0]) for match in _WORD.finditer(request)]
+    please = {sound("please"), sound("now"), sound("دلوقتي"), sound("خلاص")}
+    return " ".join(word for word in words if word not in please) in _STOP

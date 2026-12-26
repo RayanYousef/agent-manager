@@ -28,6 +28,8 @@ STOP = object()
 CANCEL = object()  # like STOP, but everything said is thrown away
 
 PREVIEW_INTERVAL = 0.25  # seconds between live guesses
+SLOW_GUESS_SECONDS = 1.5  # a guess that took longer (a game uses the graphics card) is the last one of this recording: the end would wait for the next
+PREVIEW_SHARE = 2  # after a guess the model rests this many times as long as the guess took, so it stays free for the real work
 TRAILING_PUNCTUATION = ".,!?;:"
 # A recording stopped sooner than this is a double click by mistake: nothing is processed.
 # This is only the starting value; the app sets `too_short_seconds` from the settings.
@@ -99,10 +101,10 @@ class Dictation:
         return self._transcriber.model
 
     def set_groq(self, fallback: bool, at_end: bool, chain: list[str] | None = None,
-                 on_model: Callable[[str], None] | None = None) -> None:
+                 on_model: Callable[[str], None] | None = None, on_rest: Callable[[], None] | None = None) -> None:
         """Go down `chain` when the model fails; with a Groq model, send everything once at the end.
 
-        `on_model` hears which model is in use whenever that changes.
+        `on_model` hears which model is in use whenever that changes, `on_rest` when `resting` changes.
         """
         self._transcriber.fallback = fallback
         self._transcriber.send_at_end = at_end
@@ -110,6 +112,18 @@ class Dictation:
             self._transcriber.chain = list(chain)
         if on_model is not None:
             self._transcriber.on_model = on_model
+        if on_rest is not None:
+            self._transcriber.on_rest = on_rest
+
+    @property
+    def resting(self) -> str:
+        """Why the chosen model could not be loaded, or "". Until it can be, the fallbacks do its work."""
+        return self._transcriber.resting
+
+    def load_again(self) -> None:
+        """Tries the chosen model again now, in the background."""
+        self._transcriber.try_now()
+        threading.Thread(target=self._transcriber.load_early, daemon=True).start()
 
     def hold_groq(self, seconds: float) -> None:
         """Groq's limit is used up: skip Groq models for `seconds`."""
@@ -134,14 +148,52 @@ class Dictation:
         return self._transcriber.settings_refused
 
     def use(self, transcriber: Transcriber) -> bool:
-        """Switch to another speech model. Refused (False) while a recording is running."""
+        """Switch to another speech model. Refused (False) while a recording is running.
+
+        Models the owner keeps loaded stay, held by the new one.
+        """
         if self.recording:
             return False
         if self._worker is not None:
             self._worker.join()  # the last recording is still being typed
         old, self._transcriber = self._transcriber, transcriber
-        old.close()
+        transcriber.adopt(old)
         return True
+
+    # ---- the models in memory ----
+
+    @property
+    def busy(self) -> bool:
+        """A recording is running, or being turned into text."""
+        return self.recording or (self._worker is not None and self._worker.is_alive())
+
+    def in_memory(self, name: str) -> bool:
+        found = self._transcriber.find(name)
+        return found is not None and found.in_memory
+
+    def load(self, name: str) -> None:
+        """Loads a speech model into memory. Takes seconds; not for the window's thread."""
+        if name == self._transcriber.model:
+            self._transcriber.ready()
+        else:
+            self._transcriber.hold(name).ready()
+
+    def unload(self, name: str) -> bool:
+        """Frees the memory of a speech model. False while it may be needed: it is asked again later."""
+        found = self._transcriber.find(name)
+        return found is None or not found.in_memory or (not self.busy and found.unload())
+
+    def read_with(self, name: str, sound: np.ndarray) -> str:
+        """The words of a sound with exactly this local model, whatever is chosen: no fallback, and no trace of it here.
+
+        Raises when the model cannot be used. Takes seconds; not for the window's thread.
+        """
+        chosen = self._transcriber
+        return (chosen if chosen.model == name else chosen.hold(name))._recognize_own(sound)
+
+    def take(self, name: str, options: dict, words: list) -> Transcriber | None:
+        """A model that is already loaded beside the one in use, to switch to it at once."""
+        return self._transcriber.take(name, options, words)
 
     def close(self) -> None:
         """Stops the speech model's helper program, if it has one. Call when the app ends."""
@@ -167,6 +219,9 @@ class Dictation:
         self._last_guess = []
         self._worker = threading.Thread(target=self._work, args=(self._audio,), daemon=True)
         self._worker.start()
+        if not self._transcriber.in_memory:
+            # It was unloaded: load it while the user speaks, so the text comes nearly as fast as always.
+            threading.Thread(target=self._transcriber.load_early, daemon=True).start()
         try:
             microphone = real_microphone()  # never the virtual cable, even if it is the default
             if microphone is None:
@@ -251,7 +306,7 @@ class Dictation:
         self._audio.put(sound)
 
     def _work(self, audio: queue.Queue) -> None:
-        last_preview = 0.0
+        next_preview = 0.0
         heard: list = []  # the raw sound of this recording
         try:
             while True:
@@ -283,9 +338,11 @@ class Dictation:
                     self._finish_sentences(sentences)
                 elif not ((self.typing and self.live) or self.show_words):
                     pass  # nothing is shown while speaking, so do not spend time guessing
-                elif time.monotonic() - last_preview >= PREVIEW_INTERVAL:
+                elif (begun := time.monotonic()) >= next_preview:
                     self._preview(self._transcriber.partial())
-                    last_preview = time.monotonic()
+                    now = time.monotonic()
+                    slow = now - begun > SLOW_GUESS_SECONDS
+                    next_preview = float("inf") if slow else now + max(PREVIEW_INTERVAL, PREVIEW_SHARE * (now - begun))
         except Exception as error:
             log.exception("transcription failed")
             self._on_processing(False)
