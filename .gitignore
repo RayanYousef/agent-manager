@@ -13,6 +13,11 @@ engines/whisper-cpp/
 engines/omnivoice/.venv/
 engines/omnivoice/hf/
 engines/omnivoice/voices/
+engines/pocket-tts/
+engines/sherpa-onnx-gpu/
+engines/transcribe-cpp/
+engines/name-sound/
+engines/tiny-voca/
 
 # Generated test sounds
 tests/voice-samples/
@@ -43,6 +48,9 @@ settings.json
 .env
 .env.*
 last-recording.wav
+
+# Notes that are only for the owner
+docs/private/
 
 # Editors and OS
 .vscode/

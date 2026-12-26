@@ -207,18 +207,17 @@ This part replaces the five tabs described further below wherever they differ. T
 
 **Window:** `820 × 700 px`, one fixed size. Title bar `40 px`, footer as before.
 
-**Menu on the left** (`168 px` wide, `#161A23`, radius `12 px`): six entries, in three groups with a thin line between them. It must stay short; a new topic becomes a tab or a card, not an entry.
+**Menu on the left** (`168 px` wide, `#161A23`, radius `12 px`): five entries, in the order of a conversation (since 25 December 2026). It must stay short; a new topic becomes a card or a closed group, not an entry.
 
-| Group | Entry | Tabs on top of the page |
-| --- | --- | --- |
-| Daily | Home | |
-| What you hear and say | Dictation | Talking · Words · Sign on screen |
-| | Voice | Voice · Replies |
-| | Models | Speech to text · Fallback order · Groq |
-| Around it | Sound and mic | Other sound · Microphone |
-| | Connections | |
+| Entry | What it answers | Open cards | Closed groups |
+| --- | --- | --- | --- |
+| Home | Is it working? The daily settings | Status, warnings (only while true), Quick settings, What you said | |
+| Talking | What happens when I speak | Talk buttons and Escape, Always listening, While I talk | Microphone, Words to expect, Sign on screen, Starting and stopping |
+| Replies | What happens when it answers | How a reply reaches me, Avatar, While the voice talks | Reply window |
+| Models | Which model, which voice | Two tabs, *Speech to text* and *Text to speech*; the graphics card's memory in one line above both | If it fails (both), Arabic text |
+| Setup, at the bottom under a line | What I set up once | Groq | Other programs, Finding problems |
 
-**Tabs** (`Segments`): the old top navigation bar, now inside a page. Track `#161A23`, border `#252B38`, radius `12 px`, inner padding `4 px`; equal-width pills, radius `8 px`, the active one filled like the active menu entry. The tabs stay in place while the content below scrolls.
+**Tabs** (`Segments`): only on Models. The same control chooses *Speak · Speak and show · Text only*. Track `#161A23`, border `#252B38`, radius `12 px`, inner padding `4 px`; pills with radius `8 px`, the active one filled like the active menu entry. The tabs stay in place while the content below scrolls.
 
 **Page:** one intro line, then cards `8 px` apart. Card radius `12 px`, padding `16, 12, 16, 8 px`, a small uppercase heading. Cards are equally wide on every page, with or without a scroll bar. A page should fit without scrolling; the settings of one model may scroll.
 
@@ -228,9 +227,13 @@ This part replaces the five tabs described further below wherever they differ. T
 - Slider: title and value above, the slider with its two ends written beside it, note below (`SliderRow`).
 - A control that depends on a switch is greyed out while the switch is off.
 
-**Advanced** (`Folded`): the last card of a page, closed at first, one line saying what is inside, a `Show` / `Hide` button.
+**Closed group** (`Folded`): closed at first. Its title in `strong`, and below it one quiet line that **says the present value** ("On, with words · Top centre · Locked"), amber when something is wrong. A `Show` / `Hide` button; a click on the heading works too.
 
-**Models → Speech to text:** one row per model: a round button to choose it, the name, a quiet line about it (also "2 settings changed"), a badge (`In use` green, `Fallback 1` grey, `Loading...`), and a `Settings` button. Settings opens the settings of that model in the place of the list, with `‹ All models`, the name and `Reset to defaults` at the top.
+**Warning** (`Warnings`): amber, on Home, only while it is true, always with a button that fixes it.
+
+**Keyboard:** the control the keyboard is on has a `#93C5FD` edge, only when it was reached with the keyboard.
+
+**Models, both tabs:** one row per model: a round button to choose it, the name, a quiet line about it (also "2 settings changed"), a second quiet line with its state and place ("Loaded · processor"), a badge (`In use` green, `Backup 1` grey, `Loading...`), and a `Settings` button. Settings opens the settings of that model in the place of the list, with `‹ All models`, the name and (speech models) `Reset to defaults` at the top, then the card *On this PC*: Runs on, Stay ready, Load now or Unload now. Opening the settings never chooses the model.
 
 ---
 
@@ -249,15 +252,61 @@ A window of its own, like a video call on a dark screen. It replaces the reply b
 | problem | Problem | `#FF4A40` |
 | tired | Tired | `#7C9CE0` |
 
-**Text:** messages and questions `16 px`, task names `15 px`, their news `14 px`, small facts `13 px`; never smaller. Always plain text.
+**Text:** messages and questions `16 px`, task names `15 px`, their news `14 px`, small facts `13 px`; never smaller. Always plain text. A paragraph with mostly Arabic words reads from right to left and stands at the right, any other from left to right.
 
-**Small view:** `408 px` wide, as high as its text, at most 40% of the screen for the text. From top to bottom: header (dot, name, mood, voice on or off, Open, close), the character (`328 px`), the task name, the text, and the buttons, which never scroll away. Dragged by its header. A reply never closes while the voice speaks, is being made or waits in the queue, and stays at least 3 seconds after it.
+**Small view:** `408 px` wide, as high as its text, at most 40% of the screen for the text. From top to bottom: header (dot, name, mood, voice on, muted or text only, Open, close), the character (`328 px`) or the voice wave (`92 px`), the task name, the text, and the buttons, which never scroll away. Dragged by its header. A reply never closes while the voice speaks, is being made or waits in the queue, and stays at least 3 seconds after it.
 
-**Full view:** `920 × 690 px` at first, at least `700 × 520 px`. Left: tabs *Tasks* (Problem, Needs you, Working, Done today, Stopped today; a card with a `3 px` stripe in the colour of its state, a click opens it) and *Messages* (the owner's in blue, moved to the right). Right: the character, and below it the question or the last reply. Bottom: a text box and Send.
+**Smaller looks of the small view** (since 26 December 2026; the owner chooses, "Now" is the window above). All have cut corners of `14 px`, no avatar, and a header of `32 px`: a small wave, the task name in the colour of the mood, voice, Open, close. A click on the wave shows the whole reply, and the small look again.
+
+| Look | While a reply is spoken | Text |
+| --- | --- | --- |
+| One sentence | `380 px` wide: a wave with 9 bars and the sentence that is spoken now, at least two lines high. Clicks go through; only the wave takes the mouse. | `16 px` |
+| Slim window | `320 px` wide: the header and four whole lines that move along with the voice. | `15 px` |
+| Only a small sign | A pill `34 px` high: a wave with 13 bars and the task name, cut at `220 px`. After `200 ms` under the mouse it opens. | `16 px` |
+
+**Moving it:** six dots at the left of every look (`#8FB0BE`, white while the mouse is over the window) and the move cursor. The dots, the waves, the header and everything around the text and the buttons can be dragged. Over the sentence, where clicks go through, a tip says where to hold it.
+
+A question opens the card in every look. Settings: a picture of each window to scale on a small screen, its name, and its share of the screen.
+
+**Full view:** `920 × 690 px` at first, at least `700 × 520 px`. Left: tabs *Tasks* (Problem, Needs you, Working, Done today, Stopped today; a card with a `3 px` stripe in the colour of its state, a click opens it) and *Messages* (the owner's in blue, moved to the right). Right: the character or the voice wave (`132 px`), and below it the question or the last reply. In the header *Text only* and *Show the avatar*. Bottom: a text box and Send.
 
 **Buttons:** `primary` filled with the mood's colour and dark text, `plain` with an outline, `danger` red `#E5382E`. An answer that was sent is greyed out until the program reacts.
 
 **Character:** the body, a head that nods, lights in the mood's colour (eyes, forehead, chest, lines), fine scan lines, a little static, four corners and 64 sound bars. The chest and the bars follow the real voice; nothing pretends to be sound. The robot's mouth never moves: the owner wants only the lights, the bars and the head to follow the voice. 20 pictures a second while something lively happens, otherwise 10; none while hidden. Still when its switch or Windows' animations are off.
+
+**Voice wave** (avatar off): 61 thin rounded bars on `#051521` with a soft light in the mood's colour. The newest sound is in the middle and runs to both sides, lower and fainter towards the ends. It follows only real sound: the microphone while a request is recorded, the voice while it speaks, 25 pictures a second. At rest it is a still line of short bars in the mood's colour, so a waiting question is still seen. Still when *Let it move* or Windows' animations are off.
+
+---
+
+### Review window (since 26 December 2026)
+
+For lists, questions, reports and plans of programs. Fill from `#13161E` down to `#0E1016`, corners of `14 px`, an edge of `1 px`, a soft shadow. Three looks, chosen with the switch in the header of the window, or under Replies with pictures to scale. Both show the same setting:
+
+| Look | What it shows |
+| --- | --- |
+| Desk (the default) | Left: every request as a card with its workspace, its session and its own questions. The requests of one workspace stand together, and in it those of one session. Right: the open one. |
+| List | One request, all its points in one list with groups and a filter. |
+| One at a time | One point with large buttons, numbers for the way, and a summary before sending. |
+
+- **Who asks** stands on top of every request, in all looks, in the menu, in *While you were away* and on every small question: a folder with the workspace in blue, then the title of the session in white. What the assistant asks for a session shows that session, and *Through* its name in grey. What belongs to no session shows only the name of the program. A session that is renamed is renamed here too.
+- **Always in sight:** who asks, the title, how many points are answered, and *Send*. Below it, quieter: *Later* (one button that opens the times to choose from), *Set aside* and *Dismiss*. The mouse on one of them says in plain words what it does.
+- **A plan or a report** is one text (letters `14 px`, at most `900 px` wide in full size) above the points; in *One at a time* it is the first page. Headings, lists, tables and code keep their shape, and each paragraph has its own direction. It must open and scroll without a wait at 30 pages: it is laid out in parts, the seen ones first.
+- **Notes:** a selection opens a small bar below it: *Comment* `C`, *Change to* `R`, *Remove* `D`, *Question* `A`, thumbs up `V` and down `X`, as in the Planning plugin. The first, second and fourth open a small card with a text box; `Enter` ends it, `Shift+Enter` begins a new line, `Esc` in an empty one takes it back. The part is marked in the colour of its kind: amber, blue, red with a line through it, violet, green, red with a wave. All notes stand in a folded list above the foot. A new version begins with *What became of your notes*.
+- **Approve** is a green button of its own, only on a plan, and never what `Ctrl+Enter` does. With notes it says *Approve with 3 notes*, beside *Send 3 notes*.
+- **Set aside** is one click without a question. The request goes with all its marks to the folded section *Set aside* at the bottom of the list (in the other two looks below a line in the menu), and the next one opens, with *Put back* in a line at the top. With nothing left the window closes. From the section it can be answered, sent, put back or dismissed. A line says that things stay there for 30 days. A report without questions goes there as *Read* when it was open for two seconds and is closed or left.
+- **Dismiss** is one click, without an answer and without a question. It is gone from everywhere at once: neither a yes nor a no. For 6 seconds a line has *Undo*; then it is deleted, and who asked hears that it was dismissed. After the last request this line stands in the request itself, and the window closes with it. A small question is taken off the board of its program.
+- **Later** closes it, and it comes up again by itself as a number in the sign, never as a window: when the owner comes back, after 1 hour at the earliest, or in 1 hour, this evening at 19:00, tomorrow at 9:00. The X of the window only closes it.
+- **Colours of an answer:** yes green, no red, a chosen option blue. A changed point and an answer from the voice are amber, because the owner has to look at them. The colour never stands alone: a mark or a word says the same.
+- **Every point with buttons** has *Yes*, *No* and *Other*, or the options and *Other*; below them, quieter, *Explain* and *Details*. *Other* opens a text box and counts when there are words in it: blue. *Explain* asks back: violet, with a question mark. Neither is ever a yes or a no.
+- **Full size** (the button in the header, a double click on the header, `F11`; back with the same or `Esc`): the whole screen but the taskbar, without shadow and round corners. Built for it, not stretched: letters 15% larger (25% in *One at a time*), points at most `1060 px` wide (`900 px`), paragraphs `780 px`, and a column of `350 px` at the side: the requests, or what the request is with its groups, or with all numbers. Other programs can come in front of it, and it is found again with Alt+Tab. The last size is remembered; what opens by itself never opens in full size.
+- **Changing the look or the size** keeps the point, the place in the list, the filter, and the cursor in what is being typed. In the normal size the corner with the buttons stays where it is.
+- **Text:** points `14.5 px`, large in *One at a time*; reasons and sources `12 px`. A paragraph follows the direction of most of its words.
+- **Keys:** `Y`, `N`, `O` for other, `E` for explain, `1` to `9`, `D` for details, `F11`, arrows, `Ctrl+Tab` for the next request, `Ctrl+Enter` sends, `Esc` closes. They work only after a click into the window.
+- **Long lists:** the first rows are there at once, the others follow in small steps. An answer, and another look, must feel immediate with 138 points: built again, only the rows that are seen are made first, then those below, and those above get their place together.
+
+**Round sign:** a circle of `44 px`, at first at the bottom right, dragged anywhere. **Always there** (the owner decided this on 26 December 2026), also beside the other windows and in a call. Amber with the number of decisions; dark and quiet with the number of news; dark with a grey tick when nothing waits. A click opens the review window when a request waits, else *While you were away*. Only the owner hides it: a right-click, the switch under Replies, or the tray menu, which also bring it back. It steps aside for a game, a film or a presentation with the whole screen. No blinking, no sound, and it is only drawn when something in it changes.
+
+**While you were away:** `540 × 620 px` beside the sign: what waits for an answer first, then finished and failed tasks, then messages. When nothing waits, the last five requests, to read them again. A small question of the assistant is in it from the moment it is asked until it is answered anywhere. Every decision has *Later*, *Set aside* and *Dismiss*; what was put away is folded at the bottom. *Not now* closes the window, and everything in it stays in the number of the sign.
 
 ---
 
@@ -414,7 +463,7 @@ A single lightweight borderless, click-through, always-on-top Qt `QWidget` posit
 - **Surface:** `rgba(34, 15, 19, 0.90)` semi-transparent dark crimson-obsidian fill; crisp `1.5 px` border `rgba(239, 68, 68, 0.85)`; subtle outer glow (`blur 16 px`, `rgba(239, 68, 68, 0.30)`) + soft dark drop shadow (`0, 6 px, blur 18 px`, `rgba(0, 0, 0, 0.45)`).
 - **Contents (left → right, vertically centered, `14 px` horizontal inner padding):**
   1. Pulsing red dot (`10 px` solid `#EF4444` circle inside animated `18 px` halo ring `rgba(239, 68, 68, 0.30)`).
-  2. `10 px` gap → `Dictating` (`Segoe UI 14 px Semibold #FFFFFF`).
+  2. `10 px` gap → `Dictating`, or `Listening` when the owner's word started it (`Segoe UI 14 px Semibold #FFFFFF`).
   3. `12 px` gap → 4 minimalist rounded vertical audio-level bars (`2.5 px` wide, `3 px` gap, height `6–18 px` driven by live mic RMS at `30 FPS`, coloured `#FCA5A5` center bars and `#EF4444` outer bars).
 
 ### State 2: Recording with Live Words (`sign-recording-with-words.png`)
@@ -423,6 +472,16 @@ A single lightweight borderless, click-through, always-on-top Qt `QWidget` posit
 - **Live words bar:** `560 × 36 px`, corner radius `12 px`, centered horizontally.
   - **Surface:** `rgba(17, 21, 30, 0.88)` semi-transparent dark obsidian fill; crisp `1 px` border `rgba(148, 163, 184, 0.20)` (`#2E3648`); soft drop shadow (`0, 6 px, blur 18 px`, `rgba(0, 0, 0, 0.42)`).
   - **Text:** Centered single line, `Segoe UI 13.5 px Regular #E8ECF4`, horizontal padding `16 px`. Shows the last ~70 characters starting on a word boundary with leading `…` when truncated. Hidden smoothly (`120 ms` fade) when empty or when `show_words` is OFF.
+
+### The small listening sign (`listening_sign.py`)
+
+**Teaching and testing the word** ([teach_page.py](../teach_page.py)) happen inside the card *Always listening*, not in a window of their own: a quiet counter, what to say in `24 px` semibold in the middle, a quiet line on how to say it, a banner with what came of the last one, and *Stop* on the right. The list of tries stays until it is closed.
+
+**Nothing steady by default** (26 December 2026). The sign shows only short messages, one pill in the place described here: *Writing it down...*, *Sent to Phantom* (2.5 seconds), why nothing was sent (4 seconds), and a problem of Always listening or Talk memory that lasts, in amber, once, for 6 seconds. Whether they listen or keep is said in their cards, on Home and in the tray menu (*Always listening: say "Phantom"*, *Talk memory: keeping 30 s*, *Pause talk memory*). The two steady pills below are only there with *Keep the small signs on the screen* (`steady_signs`), the last switch of the group *Sign on screen*.
+
+As long as *Always listening* is on: a pill of `26 px`, as wide as its words, `12 px` semibold, in the middle of the place of the big sign, which replaces it while recording. Green (`TONES["ok"]`) with *Say "Phantom"*, grey while it pauses, amber when it cannot listen. It stands still, and a click switches the listening off.
+
+As long as *Talk memory* is on, a second pill of the same height stands `6 px` to the right of it, or alone when nothing listens. They are one window. The reply window keeps clear of it and of the big sign. Violet, a colour nothing else here has: `rgba(28, 23, 48, 0.88)`, border `#40346B`, dot `#A78BFA`, text `#DDD6FE`, with *Keeping 30 s* and a pause symbol on the right; amber when only a part is kept. Paused: grey, *Talk memory paused* with a play symbol. The symbol says what a click does. While the talk is written down it is amber (*Writing it down...  Esc stops*, a click stops it too), then violet *Sent to Phantom* for 2.5 seconds, or amber with the reason for 4.
 
 ### State 3: Processing *(exact pixel spec — matching `sign-recording.png` geometry & `window-dictation-processing.png` amber palette)*
 - **Pill geometry:** `172 × 38 px`, full capsule corner radius `19 px`, exact same screen position as Recording pill (no layout jump when switching from Recording → Processing).

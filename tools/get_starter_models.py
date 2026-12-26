@@ -75,6 +75,7 @@ def put(model: Model, file: Path) -> None:
     if not model.needs:
         file.replace(model.place)
         return
+    print("  unpacking, this takes a minute or two", flush=True)
     unpacked = file.with_suffix(".unpacked")
     shutil.rmtree(unpacked, ignore_errors=True)
     with tarfile.open(file) as packed:

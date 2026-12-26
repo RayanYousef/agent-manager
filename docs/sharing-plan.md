@@ -1,4 +1,4 @@
-# Sharing Voice Hub with other people
+# Sharing Agent Manager with other people
 
 Notes from 10 December 2026. Nothing here is built yet. This is the plan to follow if the owner decides to give the app to others.
 
