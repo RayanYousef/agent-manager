@@ -34,7 +34,7 @@ class ChainEditorTest(unittest.TestCase):
         self.assertEqual(self.saved[-1], [MICHAEL, AUSTIN])
 
     def test_adding_takes_the_next_unused_choice(self) -> None:
-        [add] = [b for b in self.editor.findChildren(QPushButton) if b.text().endswith("Add a fallback")]
+        [add] = [b for b in self.editor.findChildren(QPushButton) if b.text().endswith("Add a backup")]
         add.click()
         self.assertEqual(self.saved[-1], [AUSTIN, MICHAEL, ADAM])
 
@@ -50,6 +50,11 @@ class ChainEditorTest(unittest.TestCase):
         menus = [menu for menu in editor.findChildren(QComboBox)]
         first = [menus[0].itemText(i) for i in range(menus[0].count())]
         self.assertEqual(first, [AUSTIN, ADAM])
+
+    def test_a_change_made_elsewhere_is_shown_and_not_reported_back(self) -> None:
+        self.editor.show_chain([ADAM])
+        self.assertEqual((self.editor.chain, self.saved), ([ADAM], []))
+        self.assertEqual([menu.currentText() for menu in self.menus()][-1:], [ADAM])  # the old rows go with the next event
 
     def test_an_entry_no_longer_on_this_pc_is_shown_marked(self) -> None:
         editor = ChainEditor([MICHAEL], [AUSTIN, MICHAEL], lambda chain: None)

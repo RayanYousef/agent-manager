@@ -115,7 +115,9 @@ def style_sheet(chevron: Path) -> str:
     QPushButton#secondary {{ color: #E8ECF4; background: #202634; border: 1px solid #2E3648; }}
     QPushButton#secondary:hover {{ background: #293143; border-color: #404C66; }}
     QPushButton#secondary:pressed {{ background: #1A1F2B; }}
-    QPushButton[cta="true"] {{ min-height: 44px; border-radius: 10px; font-size: 14px; }}
+    QPushButton#link {{ background: transparent; border: 1px solid transparent; border-radius: 6px; min-height: 24px; padding: 0 6px;
+                        color: #60A5FA; font-size: 12px; font-weight: 500; text-align: left; }}
+    QPushButton#link:hover {{ color: #93C5FD; text-decoration: underline; }}
 
     QPushButton#nav {{ background: transparent; border: 1px solid transparent; border-radius: 8px; min-height: 34px;
                        padding: 0 10px; color: #8F9BB0; font-size: 13px; font-weight: 500; text-align: left; }}
@@ -125,14 +127,17 @@ def style_sheet(chevron: Path) -> str:
 
     QFrame#segments {{ background: #161A23; border: 1px solid #252B38; border-radius: 12px; }}
     QPushButton#segment {{ background: transparent; border: 1px solid transparent; border-radius: 8px; min-height: 30px;
-                           padding: 0 16px; color: #8F9BB0; font-size: 13px; font-weight: 500; }}
+                           padding: 0 8px; color: #8F9BB0; font-size: 13px; font-weight: 500; }}
     QPushButton#segment:hover {{ background: #1D2230; }}
     QPushButton#segment:checked {{ color: #F3F5F8; font-weight: 600; border: 1px solid #38435B;
         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #293245, stop:1 #202736); }}
 
+    QPushButton[keys="true"], QComboBox[keys="true"] {{ border: 1px solid #93C5FD; }}
+
     QRadioButton {{ color: #F3F5F8; font-size: 13px; font-weight: 600; spacing: 12px; }}
     QRadioButton:disabled {{ color: #7B869E; }}
     QRadioButton::indicator {{ width: 16px; height: 16px; border-radius: 9px; border: 1px solid #4A5672; background: #11141B; }}
+    QRadioButton[keys="true"] {{ color: #93C5FD; text-decoration: underline; }}
     QRadioButton::indicator:hover {{ border-color: #60A5FA; }}
     QRadioButton::indicator:checked {{ border: 1px solid #3B82F6;
         background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 #F8FAFC, stop:0.42 #F8FAFC, stop:0.5 #2563EB, stop:1 #2563EB); }}
@@ -320,7 +325,8 @@ class Switch(QAbstractButton):
         if not self.isEnabled():
             p.setOpacity(0.45)
         track = QRectF(0.5, 0.5, 39, 21)
-        p.setPen(QPen(QColor("#3A4358"), 1))
+        ring = bool(self.property("keys"))
+        p.setPen(QPen(QColor("#93C5FD" if ring else "#3A4358"), 1))
         p.setBrush(QColor("#2A3142"))
         p.drawRoundedRect(track, 10.5, 10.5)
         if self._place > 0:
@@ -328,7 +334,7 @@ class Switch(QAbstractButton):
             gradient.setColorAt(0, QColor("#2563EB"))
             gradient.setColorAt(1, QColor("#3B82F6"))
             p.setOpacity(p.opacity() * self._place)
-            p.setPen(Qt.NoPen)
+            p.setPen(QPen(QColor("#F8FAFC"), 1.5) if ring else Qt.NoPen)
             p.setBrush(gradient)
             p.drawRoundedRect(track, 10.5, 10.5)
             p.setOpacity(0.45 if not self.isEnabled() else 1.0)
@@ -347,11 +353,15 @@ class Card(QFrame):
         self.body = QVBoxLayout(self)
         self.body.setContentsMargins(*margins)
         self.body.setSpacing(0)
+        self._heading: QLabel | None = None
         if title:
-            heading = QLabel(title.upper())
-            heading.setObjectName("group")
-            self.body.addWidget(heading)
+            self._heading = label(title.upper(), "group")
+            self.body.addWidget(self._heading)
             self.body.addSpacing(6)
+
+    def set_title(self, title: str) -> None:
+        if self._heading is not None:
+            self._heading.setText(title.upper())
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -544,6 +554,13 @@ class Banner(QFrame):
         self._text.setStyleSheet(f"color: {color}; font-size: 12.5px; background: transparent; border: none;")
         self._text.setText(text)
 
+    def add_button(self, press: QPushButton) -> None:
+        """A button on the right that does something about it."""
+        row = self.layout()
+        row.setContentsMargins(12, 6, 6, 6)
+        row.setAlignment(self._dot, Qt.AlignVCenter)
+        row.addWidget(press, 0, Qt.AlignVCenter)
+
 
 class Badge(QLabel):
     """A small rounded label. `set_tone` colours it like a Banner; no tone is the neutral grey."""
@@ -609,6 +626,8 @@ class SwitchRow(QWidget):
                 row.addWidget(label(note, "rowSub"))
             row.addStretch(1)
         self.switch = Switch(on)
+        self.switch.setAccessibleName(title)
+        self.switch.setAccessibleDescription(note)
         self.switch.setEnabled(enabled)
         self.switch.toggled.connect(self.toggled)
         row.addWidget(self.switch, 0, Qt.AlignVCenter)
@@ -701,22 +720,32 @@ class ChoiceRow(QWidget):
 
 
 class Folded(Card):
-    """A card for rarely needed settings: closed at first, opened with its button. Fill `inside`."""
+    """A closed group of settings, opened with its button or a click on its heading. Fill `inside`.
 
-    def __init__(self, note: str = "Rarely needed.", is_open: bool = False) -> None:
-        super().__init__("", radius=12, margins=(16, 10, 16, 10))
-        head = QHBoxLayout()
+    The line under the title says how the settings inside are now (`set_value`), so nobody has to open it to look.
+    """
+
+    def __init__(self, note: str = "Rarely needed.", is_open: bool = False, title: str = "Advanced") -> None:
+        super().__init__("", radius=12, margins=(16, 8, 16, 8))
+        self.title = title
+        self._head = QWidget()
+        head = QHBoxLayout(self._head)
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(12)
         texts = QVBoxLayout()
         texts.setSpacing(1)
-        texts.addWidget(label("ADVANCED", "group"))
+        texts.addWidget(label(title, "strong"))
         self.note = label(note, "quiet", wrap=True)
         texts.addWidget(self.note)
         head.addLayout(texts, 1)
         self.toggle = button("", "secondary")
-        self.toggle.setFixedWidth(84)
+        self.toggle.setMinimumWidth(84)
         self.toggle.clicked.connect(lambda: self.set_open(not self.is_open))
         head.addWidget(self.toggle)
-        self.body.addLayout(head)
+        self._head.setCursor(Qt.PointingHandCursor)
+        self._head.mouseReleaseEvent = lambda event: (
+            self.set_open(not self.is_open) if self._head.rect().contains(event.position().toPoint()) else None)
+        self.body.addWidget(self._head)
         self._holder = QWidget()
         self.inside = QVBoxLayout(self._holder)
         self.inside.setContentsMargins(0, 8, 0, 0)
@@ -724,11 +753,17 @@ class Folded(Card):
         self.body.addWidget(self._holder)
         self.set_open(is_open)
 
+    def set_value(self, text: str, warning: bool = False) -> None:
+        """How the settings inside are now, in a few words. A warning is amber."""
+        self.note.setText(text)
+        self.note.setStyleSheet(f"color: {TONES['warning'][3]}; font-size: 12px;" if warning else "")
+        self.toggle.setAccessibleDescription(text)
+
     def set_open(self, is_open: bool) -> None:
         self.is_open = is_open
         self._holder.setVisible(is_open)
         self.toggle.setText("Hide" if is_open else "Show")
-        self.toggle.setAccessibleName("Hide the advanced settings" if is_open else "Show the advanced settings")
+        self.toggle.setAccessibleName(f"{self.toggle.text()} the settings: {self.title}")
 
 
 class Segments(QFrame):
@@ -747,12 +782,40 @@ class Segments(QFrame):
             tab = button(name, "segment")
             tab.setCheckable(True)
             self._group.addButton(tab, index)
-            row.addWidget(tab, 1)
+            row.addWidget(tab, max(9, len(name)))  # a longer name gets more room
         self._group.button(0).setChecked(True)
         self._group.idClicked.connect(self.chosen)
 
     def choose(self, index: int) -> None:
         self._group.button(index).setChecked(True)
+
+    def button(self, index: int) -> QPushButton:
+        return self._group.button(index)
+
+
+class KeyboardFocus(QObject):
+    """Marks the control the keyboard is on, only when it was reached with the keyboard. A click marks nothing.
+
+    The style sheet and `Switch` draw the mark for the property `keys`.
+    """
+
+    def __init__(self, qt: QApplication, window: QWidget) -> None:
+        super().__init__(window)
+        self._window = window
+        qt.focusChanged.connect(self._moved)
+
+    def _moved(self, old: QWidget | None, new: QWidget | None) -> None:
+        by_mouse = QApplication.mouseButtons() != Qt.NoButton
+        for control, on in ((old, False), (new, not by_mouse)):
+            try:
+                if control is None or bool(control.property("keys")) == on or control.window() is not self._window:
+                    continue
+                control.setProperty("keys", on)
+                control.style().unpolish(control)
+                control.style().polish(control)
+                control.update()
+            except RuntimeError:  # its row was just built again
+                pass
 
 
 class WheelGuard(QObject):

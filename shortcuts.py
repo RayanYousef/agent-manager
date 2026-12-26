@@ -31,6 +31,7 @@ MOUSE_NAMES = {3: "Middle mouse button", 4: "Mouse 4", 5: "Mouse 5"}
 
 DEFAULT_DICTATE = {"mouse": 5}
 DEFAULT_REQUEST = {"mouse": 4}
+DEFAULT_TALK = {"key": 0x54, "mods": ["Ctrl", "Alt"]}  # T
 
 _user32 = ctypes.WinDLL("user32")
 _user32.GetAsyncKeyState.restype = ctypes.c_short

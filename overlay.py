@@ -1,4 +1,4 @@
-"""The small sign on top of every window: red "Dictating" while recording, amber "Processing" after.
+"""The small sign on top of every window: red "Dictating" or "Listening" while recording, amber "Processing" after.
 
 It can also show the words the app heard, in a dark bar under the sign. It never takes
 the keyboard focus, so it cannot disturb the typing. It can be dragged to another place
@@ -12,6 +12,9 @@ from typing import Callable
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QWidget
+
+from directions import layout_direction
+from names import APP_NAME
 
 PAD = 16  # see-through room around the shapes, so the soft glow is not cut off
 PILL_W, PILL_H = 172, 38
@@ -41,12 +44,13 @@ class Overlay(QWidget):
         self.place: tuple[int, int] | None = None  # where the user dropped it, used with DROPPED
         self.on_moved: Callable[[int, int], None] = lambda x, y: None  # called when a drag ends
         self._grip: QPoint | None = None  # where on the sign the mouse holds it during a drag
-        self.setWindowTitle("Voice Hub indicator")
+        self.setWindowTitle(f"{APP_NAME}: recording")
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFixedSize(BAR_W + 2 * PAD, PAD + PILL_H + GAP + BAR_H + PAD)
         self._read_level = read_level  # a function that returns the loudness right now, 0 to 1
         self._state = "recording"
+        self._title = "Dictating"
         self._words = ""
         self._step = 0  # counts ticks, drives the pulse and the dots
         self._bars = [0.0] * 4
@@ -64,9 +68,9 @@ class Overlay(QWidget):
         self._fade.finished.connect(self._faded)
         self._leaving = False
 
-    def show_sign(self, processing: bool = False) -> None:
-        """Red "Dictating" sign, or the amber "Processing" sign when `processing` is true."""
-        self._state = "processing" if processing else "recording"
+    def show_sign(self, processing: bool = False, title: str = "Dictating") -> None:
+        """The red sign with `title`, or the amber "Processing" sign when `processing` is true."""
+        self._state, self._title = "processing" if processing else "recording", title
         self._leaving = False
         if not self.isVisible():
             self.setWindowFlags(FLAGS if self.movable else FLAGS | Qt.WindowTransparentForInput)
@@ -206,11 +210,11 @@ class Overlay(QWidget):
         if self._state == "processing":
             words = "Processing" + "." * ((self._step // 7) % 4)  # the dots move, the word stays put
         else:
-            words = "Dictating"
+            words = self._title
         p.drawText(QRectF(left, pill.top(), pill.width(), pill.height()), Qt.AlignVCenter | Qt.AlignLeft, words)
 
         if self._state == "recording":
-            x = left + QFontMetrics(self._font).horizontalAdvance("Dictating") + 12
+            x = left + QFontMetrics(self._font).horizontalAdvance(self._title) + 12
             p.setPen(Qt.NoPen)
             for index, level in enumerate(self._bars):
                 height = 6 + min(1.0, level) * 12
@@ -224,4 +228,5 @@ class Overlay(QWidget):
             p.drawRoundedRect(bar, 12, 12)
             p.setPen(QColor("#E8ECF4"))
             p.setFont(self._words_font)
+            p.setLayoutDirection(layout_direction(self._words))
             p.drawText(bar.adjusted(16, 0, -16, 0), Qt.AlignCenter, self._words)

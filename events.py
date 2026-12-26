@@ -8,6 +8,7 @@ Events (JSON):
     {"event": "listening.started",  "shortcut": "dictate" | "assistant"}
     {"event": "speech.sentence",    "shortcut": ..., "text": "one sentence"}
     {"event": "speech.finished",    "shortcut": ..., "text": "the whole recording", "input": "spoken" | "typed"}
+    {"event": "talk.recent",        "id": ..., "asked": "voice" | "key", "text": ..., ...}   the last moments of talk, see docs/api.md
     {"event": "assistant.action",   "action": ..., ...}   a button in the assistant window, see docs/api.md
 """
 from __future__ import annotations

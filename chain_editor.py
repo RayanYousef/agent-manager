@@ -10,7 +10,7 @@ NOT_HERE = "  (not on this PC)"
 
 
 class ChainEditor(QWidget):
-    """Rows of "1. [choice] up down remove", and "Add a fallback" below.
+    """Rows of "1. [choice] up down remove", and "Add a backup" below.
 
     `options` are what can be used on this PC. An entry that is not among them (taken away since)
     stays in the list, marked, so nothing changes behind the owner's back; it is skipped when used.
@@ -32,6 +32,12 @@ class ChainEditor(QWidget):
     def chain(self) -> list[str]:
         return list(self._chain)
 
+    def show_chain(self, chain: list[str]) -> None:
+        """Follows a change made elsewhere, without reporting it back."""
+        if list(chain) != self._chain:
+            self._chain = list(chain)
+            self._build()
+
     def _changed(self) -> None:
         self._build()
         self._on_change(list(self._chain))
@@ -45,7 +51,7 @@ class ChainEditor(QWidget):
                 _clear(item.layout())
         for index, entry in enumerate(self._chain):
             self._rows.addLayout(self._row(index, entry))
-        add = QPushButton("+  Add a fallback")
+        add = QPushButton("+  Add a backup")
         add.setObjectName("secondary")
         add.setCursor(Qt.PointingHandCursor)
         unused = [option for option in self._options if option not in self._chain]
@@ -76,7 +82,7 @@ class ChainEditor(QWidget):
         else:
             menu.insertItem(0, entry + NOT_HERE)
             menu.setCurrentIndex(0)
-        menu.setAccessibleName(f"Fallback {index + 1}")
+        menu.setAccessibleName(f"Backup {index + 1}")
         menu.textActivated.connect(lambda text, index=index: self._pick(index, text))
         row.addWidget(menu, 1)
         for text, tip, step, enabled in (("Up", "Try this one earlier", -1, index > 0),

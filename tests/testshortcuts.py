@@ -25,6 +25,7 @@ class Hooks:
         self.app._settings = SimpleNamespace(values=dict(DEFAULTS, **settings))
         self.app._settings.get = self.app._settings.values.get
         self.app._capture = None
+        self.app._waiting = SimpleNamespace(away=False, input_came="the owner is back")
         self.app._swallow_keys = set()
         self.app._swallow_mouse = set()
         self.app._escape_held = False
@@ -67,6 +68,15 @@ class ShortcutWordsTest(unittest.TestCase):
 
 
 class HookTest(unittest.TestCase):
+    def test_the_first_input_after_being_away_is_told_once_and_never_swallowed(self) -> None:
+        hooks = Hooks()
+        hooks.app._waiting.away = True
+        self.assertTrue(hooks.app._on_mouse_message(0x0200, SimpleNamespace(mouseData=0, flags=1)))
+        self.assertEqual(hooks.posted, [], "a program that moves the mouse is no owner")
+        for _ in range(2):
+            self.assertTrue(hooks.app._on_mouse_message(0x0200, SimpleNamespace(mouseData=0, flags=0)))
+        self.assertEqual(hooks.posted, ["the owner is back"])
+
     def test_default_mouse_buttons_keep_their_jobs(self):
         hooks = Hooks()
         self.assertTrue(hooks.mouse(WM_XBUTTONDOWN, 2))  # Mouse 5

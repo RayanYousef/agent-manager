@@ -1,4 +1,4 @@
-"""The speech models on the Models page: the list to choose one from, and the settings of one model.
+"""The Models page: the list to choose a model from (both tabs), and the settings of one speech model.
 
 Nothing here knows a particular model. A model that declares options in transcriber.py
 (`SPEECH_MODELS`) shows up by itself, with the right control for each option.
@@ -8,16 +8,17 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLineEdit, QRadioButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QComboBox, QHBoxLayout, QLineEdit, QRadioButton, QVBoxLayout, QWidget
 
 import speech_options
 from speech_options import ADVANCED, LISTENING, MAIN, MOST_LETTERS, Option
 from transcriber import SPEECH_MODELS
+from names import APP_NAME
+from place_page import WARNING
 from ui_widgets import Badge, Banner, Card, ChoiceRow, Folded, SliderRow, SwitchRow, button, divider, label
 
 TYPING_MS = 700  # a word list is saved this long after the last key
-CARDS = ((MAIN, "What it writes"), (LISTENING, "Finding your speech"))
-LISTENING_NOTE = ("Voice Hub finds the speech before the model hears it. These two count from the next recording, "
+LISTENING_NOTE = (f"{APP_NAME} finds the speech before the model hears it. These two count from the next recording, "
                   "and only while this is your chosen model.")
 
 
@@ -29,19 +30,48 @@ def changed_options(name: str, saved: dict) -> dict[str, Any]:
     return {key: value for key, value in values.items() if value != defaults[key]}
 
 
-class ModelList(QWidget):
-    """One row per speech model: choose it on the left, open its settings on the right.
+def name_and_note(name: str) -> tuple[str, str]:
+    """"SenseVoice (fastest)" is shown as a name with a quiet line below it.
 
-    `picked` gives the name of a model the owner chose. The choice shown follows `set_current`,
+    Some names, which are also the saved ones, say "graphics card". Where a model runs is the owner's choice now, so
+    that part is left out: the line about its state says where it really is.
+    """
+    title, _, about = name.partition(" (")
+    parts = [part for part in about.rstrip(")").split(", ") if "graphics card" not in part]
+    about = ", ".join(parts)
+    return title, about[:1].upper() + about[1:]
+
+
+def list_note(name: str) -> tuple[str, str]:
+    """The same for the list of models, which also says what a model costs."""
+    title, about = name_and_note(name)
+    cost = SPEECH_MODELS[name].cost if name in SPEECH_MODELS else ""
+    return title, f"{about}. {cost}" if about and cost else about or cost
+
+
+def shown_name(name: str) -> str:
+    """The same in one line, for a list."""
+    title, about = name_and_note(name)
+    return f"{title} ({about[:1].lower() + about[1:] if not about.startswith('Arabic') else about})" if about else title
+
+
+class ModelList(QWidget):
+    """One row per model: choose it on the left, open its settings on the right. Opening the settings never chooses it.
+
+    `about(name)` gives the title and the line under it. `picked` gives the name of a model the owner chose. The choice shown follows `set_current`,
     so a model that could not be loaded is not shown as chosen.
     """
 
     picked = Signal(str)
     settings_wanted = Signal(str)
 
-    def __init__(self, models: list[str], current: str) -> None:
+    def __init__(self, models: list[str], current: str, about: Callable[[str], tuple[str, str]] | None = None,
+                 nothing: str = "No speech model is installed. See docs/models.md.") -> None:
         super().__init__()
         self._current = current
+        self._about = about or list_note
+        self._abouts: dict[str, str] = {}
+        self.states: dict[str, Any] = {}
         self._group = QButtonGroup(self)
         self.rows: dict[str, tuple[QRadioButton, Badge, Any]] = {}
         self.settings_buttons: dict[str, Any] = {}
@@ -49,7 +79,7 @@ class ModelList(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
         if not models:
-            column.addWidget(label("No speech model is installed. See docs/models.md.", "quiet", wrap=True))
+            column.addWidget(label(nothing, "quiet", wrap=True))
         for index, name in enumerate(models):
             if index:
                 column.addWidget(divider())
@@ -57,9 +87,7 @@ class ModelList(QWidget):
         self.set_current(current)
 
     def _row(self, name: str) -> QWidget:
-        # "SenseVoice (fastest)" is shown as a name with a quiet line below it.
-        title, _, about = name.partition(" (")
-        about = about.rstrip(")")
+        title, about = self._about(name)
         holder = QWidget()
         row = QHBoxLayout(holder)
         row.setContentsMargins(0, 7, 0, 7)
@@ -72,22 +100,25 @@ class ModelList(QWidget):
         choose.clicked.connect(lambda _on=False, name=name: self._clicked(name))
         self._group.addButton(choose)
         texts.addWidget(choose)
-        quiet = label(about[:1].upper() + about[1:], "quiet")
-        quiet.setContentsMargins(30, 0, 0, 0)  # under the name, not under the round button
-        texts.addWidget(quiet)
+        quiet, state = label(about, "quiet", wrap=True), label("", "quiet", wrap=True)
+        for line in (quiet, state):
+            line.setContentsMargins(30, 0, 0, 0)  # under the name, not under the round button
+            texts.addWidget(line)
+        state.hide()
         row.addLayout(texts, 1)
         badge = Badge()
         badge.hide()
         row.addWidget(badge, 0, Qt.AlignVCenter)
         settings = button("Settings", "secondary")
-        settings.setFixedWidth(92)
+        settings.setMinimumWidth(92)
         settings.setAccessibleName(f"Settings of {title}")
         settings.clicked.connect(lambda _on=False, name=name: self.settings_wanted.emit(name))
         row.addWidget(settings)
         holder.mouseReleaseEvent = lambda event, choose=choose: choose.click() if holder.rect().contains(event.position().toPoint()) else None
         self.rows[name] = (choose, badge, quiet)
         self.settings_buttons[name] = settings
-        self._abouts = {**getattr(self, "_abouts", {}), name: quiet.text()}
+        self.states[name] = state
+        self._abouts[name] = about
         return holder
 
     def _clicked(self, name: str) -> None:
@@ -109,14 +140,22 @@ class ModelList(QWidget):
         for choose, _badge, _quiet in self.rows.values():
             choose.setEnabled(on)
 
-    def paint(self, badges: dict[str, tuple[str, str | None]], saved: dict) -> None:
-        """Shows how each model is used: {name: (text, tone)}, and how many of its settings were changed."""
+    def show_states(self, states: dict[str, tuple[str, bool]]) -> None:
+        """A second line for each model: how it is now, and whether that is a problem."""
+        for name, (text, wrong) in states.items():
+            if name in self.states:
+                self.states[name].setText(text)
+                self.states[name].setStyleSheet(WARNING if wrong else "")
+                self.states[name].setVisible(bool(text))
+
+    def paint(self, badges: dict[str, tuple[str, str | None]], saved: dict | None = None) -> None:
+        """Shows how each model is used: {name: (text, tone)}, and how many settings of a speech model were changed."""
         for name, (_choose, badge, quiet) in self.rows.items():
             text, tone = badges.get(name, ("", None))
             badge.setText(text)
             badge.set_tone(tone)
             badge.setVisible(bool(text))
-            changed = len(changed_options(name, saved))
+            changed = len(changed_options(name, saved)) if saved is not None else 0
             extra = f"  ·  {changed} setting{'s' if changed > 1 else ''} changed" if changed else ""
             quiet.setText(self._abouts[name] + extra)
 
@@ -127,15 +166,18 @@ class ModelSettings(QWidget):
     `saved()` gives the saved options of all models, `on_change(options)` gets them after a change.
     `state(name)` says how that model is used right now, as (text, tone) for the coloured note.
     `adopt(control)` is called for each new slider and list, for the mouse wheel guard.
+    `place(key)` makes the card about where the model runs and how long it stays ready, or None for a model without one.
     """
 
     back = Signal()
 
     def __init__(self, model: str, saved: Callable[[], dict], on_change: Callable[[dict], None],
-                 state: Callable[[str], tuple[str, str]], adopt: Callable[[QWidget], None] = lambda control: None) -> None:
+                 state: Callable[[str], tuple[str, str]], adopt: Callable[[QWidget], None] = lambda control: None,
+                 place: Callable[[str], QWidget | None] = lambda key: None) -> None:
         super().__init__()
         self.model = model
-        self._saved, self._on_change, self._state, self._adopt = saved, on_change, state, adopt
+        self._saved, self._on_change, self._state, self._adopt, self._place = saved, on_change, state, adopt, place
+        self.place_card: QWidget | None = None
         self._waiting: Callable[[], None] | None = None  # saves the text being typed now
         self._typing = QTimer(self)
         self._typing.setSingleShot(True)
@@ -169,6 +211,7 @@ class ModelSettings(QWidget):
         column.addWidget(self._body)
         self._column = column
         self.controls: dict[str, QWidget] = {}
+        self._groups: list[tuple[Folded, list[Option], str]] = []
         self.folded: Folded | None = None
         self.rebuild()
 
@@ -203,7 +246,8 @@ class ModelSettings(QWidget):
         self._column.replaceWidget(old, self._body)
         old.hide()
         old.deleteLater()
-        self.controls, self.folded = {}, None
+        self.controls, self.folded, self.place_card = {}, None, None
+        self._groups = []
         column = QVBoxLayout(self._body)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(8)
@@ -213,22 +257,38 @@ class ModelSettings(QWidget):
         about = SPEECH_MODELS[self.model]
         self._title.setText(self.model.partition(" (")[0])
         self._note.setText(about.note if about.options else "This model has no settings: it always works the same way.")
+        self.place_card = self._place(about.key)
+        if self.place_card is not None:
+            column.addWidget(self.place_card)
+            for menu in self.place_card.findChildren(QComboBox):
+                self._adopt(menu)
         values = speech_options.values(about.options, self._saved().get(about.key))
-        for group, title in CARDS:
+        options = [option for option in about.options if option.group == MAIN]
+        if options:
+            card = Card("What it writes", radius=12, margins=(16, 12, 16, 8))
+            self._fill(card.body, options, values)
+            column.addWidget(card)
+        for group, title, usual in ((LISTENING, "Finding your speech", "Normal"), (ADVANCED, "Advanced", "Rarely needed. Nothing changed")):
             options = [option for option in about.options if option.group == group]
-            if options:
-                card = Card(title, radius=12, margins=(16, 12, 16, 8))
-                if group == LISTENING:
-                    card.body.addWidget(label(LISTENING_NOTE, "quiet", wrap=True))
-                    card.body.addSpacing(4)
-                self._fill(card.body, options, values)
-                column.addWidget(card)
-        advanced = [option for option in about.options if option.group == ADVANCED]
-        if advanced:
-            changed = sum(values[option.key] != option.default for option in advanced)
-            self.folded = Folded("Rarely needed." + (f" {changed} changed." if changed else ""))
-            self._fill(self.folded.inside, advanced, values)
-            column.addWidget(self.folded)
+            if not options:
+                continue
+            made = Folded(usual, title=title)
+            if group == LISTENING:
+                made.inside.addWidget(label(LISTENING_NOTE, "quiet", wrap=True))
+                made.inside.addSpacing(4)
+            else:
+                self.folded = made
+            self._groups.append((made, options, usual))
+            self._fill(made.inside, options, values)
+            column.addWidget(made)
+        self._show_changed()
+
+    def _show_changed(self) -> None:
+        """The heading of a closed group says how many of its settings are not at their default."""
+        changed = changed_options(self.model, self._saved())
+        for made, options, usual in self._groups:
+            named = [option.title for option in options if option.key in changed]
+            made.set_value(f"Changed: {', '.join(named)}" if named else usual)
 
     def _fill(self, column: QVBoxLayout, options: list[Option], values: dict[str, Any]) -> None:
         for index, option in enumerate(options):
@@ -288,6 +348,8 @@ class ModelSettings(QWidget):
         if after != before:
             self._on_change(after)
         self.refresh()
+        if model == self.model:
+            self._show_changed()
 
     def _reset(self) -> None:
         self._typing.stop()

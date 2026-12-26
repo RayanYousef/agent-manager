@@ -2,7 +2,9 @@
 
 Only programs on this computer can reach it, and they must send the secret key.
 
-    POST /speak       {"text": "Hello", "interrupt": false}  -> says the text; optional voice and speed
+    POST /speak       {"text": "Hello", "interrupt": false}  -> says the text; optional voice and speed, and
+                                                                `speech` for one piece of a longer reply
+    POST /phrases     {"phrases": ["On it."]}                -> keeps the sound of short phrases ready
     POST /stop                                               -> stops speaking
     GET  /status                                             -> {"speaking": true/false, ...}
     GET  /voices                                             -> the voices that can be used
@@ -13,8 +15,14 @@ Only programs on this computer can reach it, and they must send the secret key.
          optional: "voice" (a name from /voices), "speed" (1.0 = normal),
          "save_to" (a file path; the answer is then JSON with the path, not the sound itself)
          formats: wav, mp3, ogg, webm, m4a, flac (all but wav need ffmpeg)
+    GET  /settings                                           -> the settings a program may change, and what each can be
+    POST /settings    {"voice": "...", "keep_loaded": {"kokoro": "always"}}  -> changes them, at once
+    GET  /models                                             -> the local models: loaded, loading, failed, and their size
+    POST /models/load, /models/unload  {"model": "kokoro"}   -> loads or unloads one now
     POST /assistant/board  the tasks, questions and messages for the assistant window
     POST /assistant/words  {"words": [{"word": "AcmeLabs", "from": "you"}]}  -> words the speech model should expect
+    POST /reviews  a list, questions, a report or a plan for the owner to answer in the review window
+    GET, PUT, DELETE /reviews/{id}, POST /reviews/{id}/show, POST /reviews/{id}/fill  -> see docs/api.md and reviews.py
 
 The key goes in the header `X-Voice-Key`.
 """
@@ -36,8 +44,12 @@ from uuid import uuid4
 
 import numpy as np
 
-from assistant_board import clean_about
+import reviews
+from assistant_board import clean_about, clean_name
 from events import EventHub
+from names import APP_NAME
+from ready_phrases import clean_phrases
+from remote_control import Refused
 from speaker import Speaker, current_name, voice_names
 
 log = logging.getLogger("speak-server")
@@ -45,6 +57,7 @@ log = logging.getLogger("speak-server")
 HOST = "127.0.0.1"
 MAX_BODY = 200_000
 MAX_BOARD = 8_000_000  # the whole board with every text in it
+MAX_REVIEW = 2_000_000
 
 # Sound formats: (media type, ffmpeg options). wav needs no ffmpeg.
 FORMATS = {
@@ -81,11 +94,15 @@ def encode(samples: np.ndarray, rate: int, format_: str) -> bytes:
 
 
 def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda: {},
-          on_spoken=lambda text, about: None, assistant=None) -> ThreadingHTTPServer:
+          on_spoken=lambda text, about: None, assistant=None, control=None,
+          review_store: reviews.ReviewStore | None = None) -> ThreadingHTTPServer:
     """`shortcuts` returns the talk shortcuts in words, for GET /settings/shortcuts.
 
-    `on_spoken` gets the text of every accepted POST /speak and what it is about, on the server's thread.
+    `on_spoken` gets the text of every accepted POST /speak and what it is about, on the server's thread. For a piece
+    of a longer reply it gets the whole reply so far.
     `assistant` is the AssistantStore that takes the board and the words; without it those addresses are unknown.
+    `control` is the Control for the settings and the loaded models; without it those addresses are unknown.
+    `review_store` takes the requests for the review window; without it those addresses are unknown.
     """
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args) -> None:  # keep the console quiet
@@ -119,10 +136,41 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 self._reply(200, {"selected": speaker.voice, "voices": voice_names()})
             elif self.path == "/settings/shortcuts":
                 self._reply(200, shortcuts())
+            elif control is not None and self.path == "/settings":
+                self._control(control.settings)
+            elif control is not None and self.path == "/models":
+                self._control(control.models)
             elif self.path == "/events":
                 self._stream_events()
-            else:
+            elif not self._review("GET"):
                 self._reply(404, {"error": "unknown address"})
+
+        def do_PUT(self) -> None:
+            if self._allowed() and not self._review("PUT"):
+                self._reply(404, {"error": "unknown address"})
+
+        def do_DELETE(self) -> None:
+            if self._allowed() and not self._review("DELETE"):
+                self._reply(404, {"error": "unknown address"})
+
+        def _review(self, method: str) -> bool:
+            """A request for the review window. False when the address is not one of those."""
+            if review_store is None or reviews.ADDRESS.match(self.path) is None:
+                return False
+            body: dict | None = None
+            if method != "GET" and (method != "DELETE" and reviews.ADDRESS.match(self.path)["more"] != "/show" or self.headers.get("Content-Length", "0") != "0"):
+                try:
+                    body = self._read_body(MAX_REVIEW)
+                except ValueError as error:  # also broken JSON and broken text
+                    self._reply(400, {"error": f"{error}. The format is in docs/api.md."})
+                    return True
+            try:
+                answer = reviews.handle(review_store, method, self.path, body)
+            except Exception:
+                log.exception("a request for the review window failed")
+                answer = 500, {"error": f"{APP_NAME} could not take it. See app.log."}
+            self._reply(*(answer or (404, {"error": "unknown address"})))
+            return True
 
         def _stream_events(self) -> None:
             """Keeps the connection open and writes one line per event (server-sent events)."""
@@ -170,9 +218,41 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 self._reply(400, {"error": f"{error}. The format is in docs/api.md."})
             except Exception:
                 log.exception("could not take what the program sent")
-                self._reply(500, {"error": "Voice Hub could not take it. See app.log."})
+                self._reply(500, {"error": f"{APP_NAME} could not take it. See app.log."})
             else:
                 self._reply(200, {"ok": True})
+
+        def _control(self, work, *arguments) -> None:
+            """Answers with what `work` returns, or says what is wrong."""
+            try:
+                body = work(*arguments)
+            except Refused as error:
+                self._reply(error.status, {"error": str(error)})
+            except Exception:
+                log.exception("a request for the settings or the models failed")
+                self._reply(500, {"error": f"{APP_NAME} could not do it. See app.log."})
+            else:
+                self._reply(200, body)
+
+        def _change(self) -> None:
+            try:
+                body = self._read_body()
+            except ValueError as error:  # also broken JSON
+                self._reply(400, {"error": f"{error}. The format is in docs/api.md."})
+                return
+            self._control({"/settings": control.change, "/models/load": control.load, "/models/unload": control.unload}[self.path], body)
+
+        def _keep_ready(self) -> None:
+            try:
+                body = self._read_body()
+                phrases, voice = clean_phrases(body), body.get("voice")
+                voice = current_name(voice) if isinstance(voice, str) else voice
+                if voice is not None and voice not in voice_names():
+                    raise ValueError(f"unknown voice: {voice!r}. Choose a name from GET /voices")
+            except ValueError as error:  # also broken JSON
+                self._reply(400, {"error": f"{error}. The format is in docs/api.md."})
+                return
+            self._reply(200, {"ok": True, "phrases": len(phrases), "ready": speaker.ready.want(phrases, voice)})
 
         def _synthesize(self) -> None:
             try:
@@ -214,11 +294,19 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 speaker.stop()
                 self._reply(200, {"ok": True})
                 return
+            if self.path == "/phrases":
+                self._keep_ready()
+                return
+            if control is not None and self.path in ("/settings", "/models/load", "/models/unload"):
+                self._change()
+                return
             if assistant is not None and self.path == "/assistant/board":
                 self._assistant(assistant.set_board)
                 return
             if assistant is not None and self.path == "/assistant/words":
                 self._assistant(assistant.set_words)
+                return
+            if self._review("POST"):
                 return
             if self.path != "/speak":
                 self._reply(404, {"error": "unknown address"})
@@ -229,6 +317,12 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 voice = body.get("voice")
                 speed = body.get("speed")
                 about = clean_about(body)
+                reply = clean_name(body, "speech")
+                show_only, aloud = body.get("show_only", False), body.get("aloud", False)
+                if not isinstance(show_only, bool) or not isinstance(aloud, bool):
+                    raise ValueError("show_only and aloud must be true or false")
+                if show_only and aloud:
+                    raise ValueError("show_only and aloud exclude each other")
                 if speed is not None:
                     if isinstance(speed, bool):
                         raise ValueError("speed must be a positive number")
@@ -251,10 +345,13 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 return
             speech_id = uuid4().hex
             sentences = speaker.say(text, interrupt=bool(body.get("interrupt", False)),
-                                    voice=voice, speed=speed, speech_id=speech_id, about=about)
+                                    voice=voice, speed=speed, speech_id=speech_id, about=about, reply=reply, show_only=show_only, aloud=aloud)
+            if reply and not sentences:
+                self._reply(200, {"ok": True, "sentences": 0, "dropped": True})  # the owner stopped this reply
+                return
             if sentences:
                 try:
-                    on_spoken(text, about)
+                    on_spoken(speaker.so_far(reply) or text if reply else text, about)
                 except Exception:
                     log.exception("could not pass the spoken text on")
             self._reply(200, {"ok": True, "sentences": sentences, "speech_id": speech_id})

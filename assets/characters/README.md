@@ -1,6 +1,6 @@
 # Characters of the assistant window
 
-Each folder here is one character. Voice Hub lists every folder that has a `character.json` under **Voice → Replies → Character**. A new folder shows up the next time the list is opened; no restart is needed.
+Each folder here is one character. Agent Manager lists every folder that has a `character.json` under **Replies → Character**. A new folder shows up the next time the list is opened; no restart is needed.
 
 A character needs only two things:
 

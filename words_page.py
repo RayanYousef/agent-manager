@@ -1,4 +1,4 @@
-"""The list of words the speech model should expect, on the Dictation page: see all, add, remove."""
+"""The list of words the speech model should expect, on the Talking page: see all, add, remove."""
 from __future__ import annotations
 
 from typing import Callable
@@ -32,7 +32,7 @@ class WordsList(QWidget):
         self.box.returnPressed.connect(self._add)
         line.addWidget(self.box, 1)
         self.add_button = button("Add", "primary")
-        self.add_button.setFixedWidth(92)
+        self.add_button.setMinimumWidth(92)
         self.add_button.clicked.connect(self._add)
         line.addWidget(self.add_button)
         column.addLayout(line)
@@ -41,12 +41,13 @@ class WordsList(QWidget):
         self.list.setSelectionMode(QListWidget.ExtendedSelection)
         self.list.setAccessibleName("Words to expect")
         self.list.itemSelectionChanged.connect(self._selected)
+        self.list.setMaximumHeight(320)
         column.addWidget(self.list, 1)
         line = QHBoxLayout()
         self.note = label("", "quiet", wrap=True)
         line.addWidget(self.note, 1)
         self.remove_button = button("Remove", "secondary")
-        self.remove_button.setFixedWidth(92)
+        self.remove_button.setMinimumWidth(92)
         self.remove_button.setStyleSheet("QPushButton:disabled { color: #4B5468; background: transparent; border-color: #1E2433; }")
         self.remove_button.clicked.connect(self._remove)
         line.addWidget(self.remove_button)
