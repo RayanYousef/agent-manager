@@ -35,11 +35,42 @@ def board(**changes) -> dict:
     return {**copy.deepcopy(BOARD), **changes}
 
 
+class GrowingReplyTest(unittest.TestCase):
+    """A reply that is spoken while it is written comes with its id and its whole text so far."""
+
+    def setUp(self) -> None:
+        self.store = AssistantStore(Path(self.enterContext(tempfile.TemporaryDirectory())) / "assistant.json")
+
+    def said(self) -> list[str]:
+        return [message["text"] for message in self.store.board["messages"]]
+
+    def test_it_is_one_message_that_grows(self) -> None:
+        changes = []
+        self.store.on_change = changes.append
+        self.store.add_message("manager", "It runs.", message_id="m1")
+        self.store.add_message("manager", "It runs. All is well.", message_id="m1")
+        self.store.add_message("manager", "It runs.", message_id="m1")  # an old one that comes late
+        self.assertEqual(self.said(), ["It runs. All is well."])
+        self.assertEqual(changes, ["messages", "messages"])
+
+    def test_a_board_from_a_moment_ago_does_not_shorten_it_and_the_whole_one_wins(self) -> None:
+        self.store.add_message("manager", "It runs. All is well.", message_id="m1")
+        sent = {"id": "m1", "who": "manager", "at": now_ms()}
+        self.store.set_board({"version": 1, "messages": [{**sent, "text": "It runs."}]})
+        self.assertEqual(self.said(), ["It runs. All is well."])
+        self.store.set_board({"version": 1, "messages": [{**sent, "text": "It runs.\n\nAll is well.\n\nSee the log."}]})
+        self.assertEqual(self.said(), ["It runs.\n\nAll is well.\n\nSee the log."])
+        self.store.add_message("manager", "It runs. All is well.", message_id="m1")
+        self.assertEqual(self.said(), ["It runs.\n\nAll is well.\n\nSee the log."])
+
+
 class CheckTest(unittest.TestCase):
     def test_a_good_board_comes_through_whole_and_unknown_fields_are_dropped(self) -> None:
         sent = board(later="new")
         sent["tasks"][0]["colour"] = "red"
-        self.assertEqual(clean_board(sent), BOARD)
+        made = clean_board(sent)
+        self.assertEqual([question.pop("who") for question in made["questions"]], [("deepseek-plugins", "Sidebar fixes", "")] * len(BOARD["questions"]), "made from its task")
+        self.assertEqual(made, {**BOARD, "sessions": []})
 
     def test_a_small_board_is_enough(self) -> None:
         made = clean_board({"version": 1})
@@ -106,6 +137,20 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(again.board, self.store.board)
         self.assertEqual(again.words, [{"word": "Opus", "from": "manager"}])
         self.assertTrue(again.board["messages"][-1]["unheard"])
+
+    def test_a_reply_the_owner_did_not_hear_keeps_its_mark_until_the_board_takes_it_away(self) -> None:
+        said = {"id": "m5", "who": "manager", "text": "It is ready.", "at": now_ms()}
+        self.store.add_message("manager", "It is ready.", message_id="m5")
+        self.store.set_board(board(messages=[{**said, "unheard": True}]))
+        self.assertTrue(self.store.board["messages"][0]["unheard"])
+        self.assertTrue(self.open().board["messages"][0]["unheard"])  # also after a restart
+        self.store.set_board(board(messages=[said]))
+        self.assertNotIn("unheard", self.store.board["messages"][0])
+        self.store.set_board(board(messages=[{**said, "unheard": "waiting"}]))  # only true counts, and it is no error
+        self.assertNotIn("unheard", self.store.board["messages"][0])
+        self.store.set_board(board(messages=[{**said, "unheard": True, "at": 1}]))
+        self.store.set_board(board())
+        self.assertEqual(self.texts(), ["Fix it"])  # one the program dropped does not stay for its mark
 
     def test_a_damaged_file_falls_back_to_the_copy_before_it_and_then_to_nothing(self) -> None:
         self.store.set_board(board())
@@ -183,7 +228,7 @@ class ExpectedWordsTest(unittest.TestCase):
             model = Transcriber.__new__(Transcriber)
             model._about, model.options, model.expected_words = about, {about.key: {"words": "Hermes"}}, words
             got = model.values().get("words")
-            self.assertEqual(got, None if about.engine == "sense-voice" else "Hermes, AcmeLabs" if about.engine == "parakeet"
+            self.assertEqual(got, None if about.engine in ("sense-voice", "cohere") else "Hermes, AcmeLabs" if about.engine == "parakeet"
                              else "Hermes, AcmeLabs, عربي", name)
 
     def test_a_new_word_does_not_load_whisper_again(self) -> None:

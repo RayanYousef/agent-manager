@@ -1,0 +1,1089 @@
+"""What programs want the owner to answer in the review window: lists, questions, reports and plans.
+
+A program sends a request with points. The owner answers yes, no, one of the options, or in words, and can add details to
+every point. Each click is kept at once as a draft in `reviews.json`, so closing the window or a restart loses nothing.
+Programs get the answers only after the owner pressed Send.
+
+The owner can also put a request away without an answer. Set aside: it no longer waits and stays to look up, or to answer after
+all. Later: it still waits, and counts again when its time has come. Dismissed: it is gone from everywhere at once, and deleted
+when the few seconds to undo that are over; only then its program hears of it. A report without points is read and needs no Send.
+A small question of a program's board can be put away in the same ways: the question itself stays on the board, and only a mark is
+kept here. When it is dismissed, its program is asked to take it off the board.
+
+Every request belongs to one session, or to the program that sent it (`who`). The title and the workspace of a session come from
+the board of the program that knows it (`sessions_are`), so a session that is renamed is renamed here too.
+
+A plan or a report can come as one long text (`document`, in Markdown). The owner selects any part of it and leaves notes; they all go
+back together with Send. A plan also has its own button to approve it.
+
+Six rules that must stay true:
+- A point without an answer is told as "not answered", never as yes.
+- "Other" and "Explain" are answers of their own, on every point with buttons: never a yes, a no or one of the options. An
+  option of a program can have the id "other" or "ask" too, so they have names here that no option can have.
+- An answer belongs to the text the owner saw. When a program changes a point, the old answer no longer counts. What a program
+  puts in or changes is drawn before it can be sent (`version` and `fills`, which the window hands back with Send).
+- A note never approves a plan, whatever its kind. Only `approved` does, and only the owner's button sets it.
+- What is set aside, read or dismissed is told as that, never as an answer.
+- An answer does nothing here. No text a program sends is run, opened or loaded: it is only shown.
+
+The format is in docs/api.md. Nothing here touches the window, so it can be used from any thread: programs write from the threads of the API while the window
+reads. So a dict of answers is never changed, only replaced.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+from uuid import uuid4
+
+from assistant_board import MOST_NAME, Who, _Reader, now_ms
+
+log = logging.getLogger("reviews")
+
+YES_NO, CHOICE, TEXT, STEP = KINDS = ("yes-no", "choice", "text", "step")
+BLOCKS = ("text", "heading", "list", "table", "warning")
+WAITING, SENT, EXPIRED, WITHDRAWN, DISMISSED = STATES = ("waiting", "sent", "expired", "withdrawn", "dismissed")
+SET_ASIDE, READ, REMOVED = "set-aside", "read", "removed"  # what a program hears of one the owner put away; in the file it still waits
+UNDO_MS = 6000  # so long a dismissed one can be brought back; its program hears of it after that
+TELL_AGAIN_SECONDS = 60  # a program that leaves a dismissed question on its board is told again, but not over and over
+NO_ANSWER = "The owner dismissed it. That is neither a yes nor a no."
+BACK, HOUR, EVENING, TOMORROW = "back", "hour", "evening", "tomorrow"  # when "Later" is over
+EVENING_AT, TOMORROW_AT = 19, 9  # o'clock
+OTHER, ASK = "#other", "#ask"  # answers every point with buttons has: in the owner's own words, and "I do not understand, explain"
+MARKS = {OTHER: ("other", "Other"), ASK: ("ask", "Does not understand it: explain")}  # what a program gets for them
+NOTES = COMMENT, REPLACE, DELETE, QUESTION, APPROVE, REJECT = ("comment", "replace", "delete", "question", "approve", "reject")  # what a note on the text wants
+WRITTEN = (COMMENT, REPLACE, QUESTION)  # the others say everything by their kind
+CLICK, VOICE, REST = "click", "voice", "rest"  # who gave an answer: the owner here, their words, "yes to the rest"
+
+MOST_ITEMS, MOST_OPTIONS, MOST_BLOCKS, MOST_ROWS, MOST_COLUMNS = 500, 9, 200, 200, 8
+MOST_WORDS = 4000  # letters of one text
+MOST_DOCUMENT = 300_000  # about 100 pages
+MOST_NOTES, MOST_QUOTE = 300, 20_000  # on one request; letters of the text a note is about
+MOST_CELLS = 2000  # of all tables of one request: they are drawn at once
+MOST_WAITING, MOST_OF_ONE = 50, 20  # requests that wait at once, in all and from one program
+KEEP_DAYS = 30  # how long a finished request stays in the file, and how long one can wait at most
+DAY_MS = 86_400_000
+HOUR_MS = 3_600_000
+LONGEST_WAIT = 50  # seconds one GET may wait
+MOST_LISTED = 30  # requests in one list for a program
+
+
+class Unknown(LookupError):
+    """There is no such request."""
+
+
+class Closed(RuntimeError):
+    """The request was sent, expired or taken back, so nothing can change in it."""
+
+
+class TooMany(RuntimeError):
+    """Too many requests wait already."""
+
+
+# ---- checking what a program sends ----
+
+def _words(value: Any, where: str) -> str:
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        raise ValueError(f"{where} must be a text")
+    return str(value).replace("\x00", "").strip()[:MOST_WORDS]
+
+
+def _option(value: Any, where: str) -> dict:
+    option = _Reader(value, where).text("id", True, MOST_NAME).text("label", True, 300).text("note", most=500).out
+    if option["id"] in MARKS:
+        raise ValueError(f"{where}.id must not be {option['id']}")
+    return option
+
+
+def _item(value: Any, where: str) -> dict:
+    read = (_Reader(value, where).text("id", True, MOST_NAME).one_of("kind", KINDS).text("text", True, MOST_WORDS).text("group", most=MOST_NAME)
+            .text("source", most=MOST_NAME).text("why", most=1000).text("hint", most=300).text("suggested", most=MOST_NAME))
+    item = read.out
+    item.setdefault("kind", CHOICE if value.get("options") else YES_NO)
+    if item["kind"] == CHOICE:
+        read.items("options", MOST_OPTIONS, _option)
+        if len(item["options"]) < 2:
+            raise ValueError(f"{where}.options needs at least two entries")
+    allowed = [option["id"] for option in item["options"]] if item["kind"] == CHOICE else ["yes", "no"] if item["kind"] == YES_NO else []
+    if "suggested" in item and item["suggested"] not in allowed:
+        raise ValueError(f"{where}.suggested must be " + (f"one of: {', '.join(allowed)}" if allowed else "left out for this kind"))
+    return item
+
+
+def _block(value: Any, where: str) -> dict:
+    read = _Reader(value, where).one_of("type", BLOCKS, True)
+    block = read.out
+    if block["type"] == "list":
+        read.items("items", MOST_ROWS, _words)
+    elif block["type"] == "table":
+        row = lambda each, at: [_words(cell, f"{at}[{index}]") for index, cell in enumerate(each)] if isinstance(each, list) else _no_list(at)
+        read.items("rows", MOST_ROWS, row)
+        if value.get("head") is not None:
+            block["head"] = row(value["head"], f"{where}.head")
+        if any(len(each) > MOST_COLUMNS for each in [*block["rows"], block.get("head", [])]):
+            raise ValueError(f"{where} has more than {MOST_COLUMNS} columns")
+    else:
+        read.text("text", True, MOST_WORDS * 5)
+    return block
+
+
+def _no_list(where: str) -> None:
+    raise ValueError(f"{where} must be a list")
+
+
+def _document(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("request.document must be a text")
+    if len(value) > MOST_DOCUMENT:  # half a plan must not look like a whole one
+        raise ValueError(f"request.document has more than {MOST_DOCUMENT} letters: send it in parts")
+    return value.replace("\x00", "").replace("\r\n", "\n").strip("\n")
+
+
+def _reply(value: Any, where: str) -> dict:
+    return _Reader(value, where).text("note", True, MOST_NAME).text("text", True, MOST_WORDS).out
+
+
+def clean_request(body: Any) -> dict:
+    """The request with only what is known and allowed. Raises ValueError with what to fix."""
+    read = _Reader(body, "request").text("title", True, 300).text("why", most=1000).text("after", most=500).text("task", most=MOST_NAME)
+    read.mark("now").mark("asked")
+    sender = body.get("from")
+    read.out["from"] = _Reader({"name": sender} if isinstance(sender, str) else sender, "request.from").text("name", True, 60).text("place", most=MOST_NAME).text("id", most=MOST_NAME).out
+    if body.get("session") is not None:
+        read.out["session"] = _Reader(body["session"], "request.session").text("title", True, MOST_NAME).text("place", most=MOST_NAME).text("id", most=MOST_NAME).out
+    read.items("blocks", MOST_BLOCKS, _block).items("items", MOST_ITEMS, _item)
+    if body.get("document") is not None and (document := _document(body["document"])).strip():
+        read.out["document"] = document
+    if read.out.get("document") and read.out["blocks"]:
+        raise ValueError("request has a document and blocks: send only one of them")
+    if not read.out["items"] and not has_text(read.out):
+        raise ValueError("request.items is empty: send at least one point, or a document or blocks for a report")
+    read.mark("plan").text("follows", most=MOST_NAME).items("replies", MOST_NOTES, _reply)
+    if read.out.get("plan") and not has_text(read.out):
+        raise ValueError("request.plan needs a document or blocks: the text the owner approves")
+    if sum(len(row) for block in read.out["blocks"] if block["type"] == "table" for row in block["rows"]) > MOST_CELLS:
+        raise ValueError(f"request.blocks has tables with more than {MOST_CELLS} cells in all")
+    minutes = body.get("expires_minutes")
+    if minutes is not None:
+        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 1 <= minutes <= KEEP_DAYS * 1440:
+            raise ValueError(f"request.expires_minutes must be a number from 1 to {KEEP_DAYS * 1440}")
+        read.out["expires_minutes"] = int(minutes)
+    return read.out
+
+
+# ---- one request ----
+
+def waits(request: dict) -> bool:
+    """It waits for the owner now: neither answered, nor set aside, nor left for later."""
+    return request["state"] == WAITING and not request.get("aside") and not request.get("later")
+
+
+def put_away(request: dict) -> bool:
+    """It is in the section "Set aside": the owner put it there, and it was not sent since. After 30 days it is gone from there."""
+    return bool(request.get("aside")) and request["state"] not in (SENT, DISMISSED) and now_ms() - request["aside"] < KEEP_DAYS * DAY_MS
+
+
+def who(request: dict) -> Who:
+    """The session a request belongs to, else the program that sent it."""
+    sender, session = request["from"], request.get("session")
+    if session is None:
+        return Who(sender.get("place", ""), sender["name"])
+    itself = sender["name"] == session["title"] or bool(sender.get("id")) and sender["id"] == session.get("id")
+    return Who(session.get("place", ""), session["title"], "" if itself else sender["name"])
+
+
+def by_session(requests: list[dict]) -> list[dict]:
+    """What waits, the urgent ones and the oldest first. The requests of one workspace stand together, and in it those of one session."""
+    rank = lambda request: (request["state"] != WAITING, not waits(request), not request.get("now"), request["at"])
+    ordered = sorted(requests, key=rank)
+    place, session = {}, {}
+    for request in ordered:
+        asks = who(request)
+        place.setdefault(asks.place, len(place))
+        session.setdefault(asks[:2], len(session))
+    return sorted(ordered, key=lambda request: (*rank(request)[:2], place[who(request).place], session[who(request)[:2]]))
+
+
+def has_text(request: dict) -> bool:
+    """It has a report or a plan to read, on which the owner can leave notes."""
+    return bool(request.get("document") or request["blocks"])
+
+
+def is_report(request: dict) -> bool:
+    """Only to read: there is nothing to answer or to approve, and the owner left no note."""
+    return not request["items"] and not request.get("plan") and not request.get("notes")
+
+
+def told_state(request: dict) -> str:
+    """The state as a program hears it. While a click on "Dismiss" can be undone, it is the one from before."""
+    if request["state"] == DISMISSED:
+        request = {**request, "state": request["dismissed"]["was"]}
+    return READ if request.get("read") else SET_ASIDE if request["state"] == WAITING and request.get("aside") else request["state"]
+
+
+def later_times(now: datetime) -> dict[str, datetime]:
+    """What the owner can pick for "Later", and when that is. This evening only while there is some time until then."""
+    evening = now.replace(hour=EVENING_AT, minute=0, second=0, microsecond=0)
+    found = {BACK: now + timedelta(hours=1), HOUR: now + timedelta(hours=1)}
+    if evening - now >= timedelta(hours=1):
+        found[EVENING] = evening
+    return {**found, TOMORROW: (now + timedelta(days=1)).replace(hour=TOMORROW_AT, minute=0, second=0, microsecond=0)}
+
+
+def _mark(value: dict) -> dict:
+    """The saved mark of a question. Raises when it is damaged."""
+    if value.get("dismissed"):
+        return {"dismissed": int(value["dismissed"]), **({"undo": _mark(value["undo"]) if value["undo"] else {}} if "undo" in value else {})}
+    return {"aside": int(value["aside"])} if value.get("aside") else {"later": _later(value["later"])}
+
+
+def _later(value: Any) -> dict:
+    """A saved "later". Raises when it is damaged."""
+    return {"at": int(value["at"]), "back": value["back"] is True}
+
+
+def counts(item: dict) -> bool:
+    """Whether a point needs an answer. A comment on the step of a plan is welcome, never needed."""
+    return item["kind"] != STEP
+
+
+def has_buttons(item: dict) -> bool:
+    """Its answer is picked, so it also has "Other" and "Explain". Where the owner writes, the words are the answer."""
+    return item["kind"] in (YES_NO, CHOICE)
+
+
+def mark_in(item: dict, answer: str) -> str:
+    """OTHER or ASK when the answer is one of these. In a point to write in, the same letters are only words."""
+    return answer if answer in MARKS and has_buttons(item) else ""
+
+
+def answer_of(request: dict, item: dict) -> str:
+    """The answer, or nothing while there is none that counts: "Other" is one with the owner's words."""
+    draft = request["answers"].get(item["id"], {})
+    answer = draft.get("answer", "")
+    return "" if mark_in(item, answer) == OTHER and not draft.get("details", "").strip() else answer
+
+
+def answer_words(item: dict, answer: str) -> str:
+    """An answer as the owner reads it."""
+    if mark := mark_in(item, answer):
+        return {OTHER: "Other", ASK: "Explain"}[mark]
+    if item["kind"] == CHOICE:
+        return next((option["label"] for option in item["options"] if option["id"] == answer), answer)
+    return {"yes": "Yes", "no": "No"}.get(answer, answer) if item["kind"] == YES_NO else answer
+
+
+def progress(request: dict, group: str | None = None) -> tuple[int, int]:
+    """How many points have an answer, and how many need one."""
+    needed = [item for item in request["items"] if counts(item) and (group is None or item.get("group", "") == group)]
+    return sum(1 for item in needed if answer_of(request, item)), len(needed)
+
+
+def changed_items(request: dict) -> list[dict]:
+    """Points the program changed, that wait for a new answer."""
+    return [item for item in request["items"] if item.get("was") and counts(item) and not answer_of(request, item)]
+
+
+def for_rest(request: dict, group: str | None = None) -> list[dict]:
+    """What "yes to the rest" answers: only open yes-no points. Never one with options, one to write, one that was changed, or one
+    where the owner pressed "Other" and has not written yet."""
+    return [item for item in request["items"] if item["kind"] == YES_NO and not item.get("was") and not request["answers"].get(item["id"], {}).get("answer")
+            and (group is None or item.get("group", "") == group)]
+
+
+def groups(request: dict) -> list[str]:
+    """The names of its groups in their order; "" stands for the points without one."""
+    return list(dict.fromkeys(item.get("group", "") for item in request["items"] if counts(item)))
+
+
+def same_point(one: dict, other: dict) -> bool:
+    """The owner would read the same question: an answer to one is an answer to the other."""
+    asked = lambda item: (item["kind"], " ".join(item["text"].split()), *(item.get(key, "") for key in ("group", "why")),
+                          [(option["id"], option["label"], option.get("note", "")) for option in item.get("options", [])])
+    return asked(one) == asked(other)
+
+
+def _was_said(item: dict, draft: dict) -> str:
+    """An answer that no longer counts, in the owner's words: it stands beside the new text."""
+    return " · ".join(words for words in (answer_words(item, draft.get("answer", "")), draft.get("details", "")) if words)
+
+
+def _same_request(one: dict, other: dict) -> bool:
+    kept = lambda request: {key: request.get(key) for key in ("title", "why", "after", "task", "blocks", "items", "document", "plan", "follows", "replies")}
+    named = lambda about: about.get("id") or tuple(about.get(key) for key in ("name", "title", "place"))  # a session can get another title
+    return kept(one) == kept(other) and all(named(one.get(key, {})) == named(other.get(key, {})) for key in ("from", "session"))
+
+
+class ReviewStore:
+    """All requests, saved in one file.
+
+    `on_change(what, id)` is called after a change on the thread that made it, with "new", "changed", "answers", "filled",
+    "sent", "expired", "withdrawn", "show" or "named" (its session has another title), or with what the owner did with it: "aside",
+    "read", "later", "back" (it waits again), "dismissed", "undone" or "removed" (deleted for good). The id of a question of the
+    board begins with "q:".
+    `publish(event, **fields)` sends an event to the listening programs.
+    """
+
+    def __init__(self, path: Path, publish: Callable[..., Any] = lambda event, **fields: None) -> None:
+        self._path, self._publish = path, publish
+        self._lock = threading.Condition(threading.RLock())
+        self.on_change: Callable[[str, str], None] = lambda what, request_id: None
+        self.requests: dict[str, dict] = {}  # by id, the oldest first
+        self.marks: dict[str, dict] = {}  # questions of the board the owner put away, by "q:" and id: "aside", "later" or "dismissed"
+        self.removed: dict[str, int] = {}  # requests the owner dismissed: only the id and the time
+        self._known: tuple[str, dict, dict] = ("", {}, {})  # from the board: its program, the sessions by id, and by the name of a task
+        self._told: dict[str, float] = {}  # when the program was last asked to take a dismissed question off its board
+        self.on_screen = ""  # the id of the request the owner sees now
+        self._undo: tuple[str, dict] | None = None  # what the answers of a request were before the last big step
+        self._load()
+
+    # ---- the file ----
+
+    def _load(self) -> None:
+        # ".new" is there without the file itself only when the app was killed between the two renames of `_save`.
+        for path in (self._path, self._path.with_suffix(".new"), self._path.with_suffix(".bak")):
+            try:
+                whole = json.loads(path.read_text(encoding="utf-8"))
+                saved = whole["requests"]
+            except FileNotFoundError:
+                continue
+            except Exception:
+                log.exception("the saved requests could not be read: %s", path.name)
+                continue
+            for raw in saved:
+                try:
+                    request = self._read(raw)
+                    self.requests[request["id"]] = request
+                except Exception:  # one damaged request must not cost the others
+                    log.exception("one saved request could not be read")
+            try:
+                self.removed = {str(key): int(at) for key, at in whole.get("removed", {}).items()}
+                self.marks = {str(key): _mark(mark) for key, mark in whole.get("questions", {}).items()}
+            except Exception:
+                log.exception("which questions the owner put away could not be read")
+            return
+
+    @staticmethod
+    def _read(raw: dict) -> dict:
+        request = clean_request(raw)
+        request.update({key: raw[key] for key in ("sent_at", "closed_at", "reason", "declined", "approved") if key in raw})
+        request["notes"] = [ReviewStore._note(note) for note in raw.get("notes", [])]
+        if isinstance(earlier := raw.get("earlier"), dict):
+            request["earlier"] = {"document": str(earlier.get("document", "")), "blocks": earlier.get("blocks", []), "version": int(earlier["version"])}
+        request.update(id=str(raw["id"]), version=int(raw["version"]), state=raw["state"], at=int(raw["at"]), expires=int(raw["expires"]),
+                       comment=str(raw.get("comment", "")),
+                       fills=int(raw.get("fills", 0)), around=int(raw.get("around", 0)), shown=int(raw.get("shown", 0)))
+        if request["state"] not in STATES:
+            raise ValueError("unknown state")
+        if request["state"] == DISMISSED:
+            request["dismissed"] = {"at": int(raw["dismissed"]["at"]), "was": str(raw["dismissed"]["was"])}
+        if raw.get("aside"):
+            request.update(aside=int(raw["aside"]), **({"read": True} if raw.get("read") is True else {}))
+        elif raw.get("later"):
+            request["later"] = _later(raw["later"])
+        was = {item["id"]: item["was"] for item in raw["items"] if isinstance(item.get("was"), dict)}
+        for item in request["items"]:
+            if item["id"] in was:
+                item["was"] = {"text": str(was[item["id"]].get("text", "")), "answer": str(was[item["id"]].get("answer", ""))}
+        known = {item["id"] for item in request["items"]}
+        request["answers"] = {str(key): {part: str(value[part]) for part in ("answer", "details", "by") if value.get(part)}
+                              for key, value in raw.get("answers", {}).items() if key in known and isinstance(value, dict)}
+        return request
+
+    @staticmethod
+    def _note(raw: Any) -> dict:
+        """A note on the text. `start` is where the selected part begins, for drawing it again; the other places are for the program."""
+        note = {"id": str(raw["id"]), "kind": raw["kind"], "quote": str(raw["quote"])[:MOST_QUOTE], "text": str(raw.get("text", ""))[:MOST_WORDS],
+                "start": int(raw["start"]), "nth": int(raw.get("nth", 0)), "of": int(raw.get("of", 1)), "version": int(raw["version"]),
+                **{key: str(raw[key])[:500] for key in ("heading", "around") if raw.get(key)}}
+        if note["kind"] not in NOTES or not note["quote"].strip():
+            raise ValueError("not a note")
+        return note
+
+    def _save(self) -> None:
+        now = now_ms()
+        self.requests = {key: request for key, request in self.requests.items()
+                         if request["state"] == WAITING or now - request.get("closed_at", now) < KEEP_DAYS * DAY_MS}
+        self.removed = {key: at for key, at in self.removed.items() if now - at < KEEP_DAYS * DAY_MS}
+        new = self._path.with_suffix(".new")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            new.write_text(json.dumps({"requests": list(self.requests.values()), "questions": self.marks, "removed": self.removed}, ensure_ascii=False), encoding="utf-8")
+            if self._path.exists():
+                os.replace(self._path, self._path.with_suffix(".bak"))
+            os.replace(new, self._path)
+        except OSError:
+            log.exception("the requests could not be saved")
+
+    def _changed(self, what: str, request_id: str) -> None:
+        try:
+            self.on_change(what, request_id)
+        except Exception:
+            log.exception("the listener for the requests failed")
+
+    # ---- what a program does ----
+
+    def get(self, request_id: str) -> dict:
+        request = self.requests.get(request_id)
+        if request is None and request_id in self.removed:
+            raise Closed("the owner dismissed this request")
+        if request is None:
+            raise Unknown(f"there is no request {request_id!r}")
+        return request
+
+    def _open(self, request_id: str) -> dict:
+        """A request that still waits. Call with the lock held."""
+        request = self.get(request_id)
+        if request["state"] != WAITING:
+            raise Closed(f"this request is {request['state']} already")
+        return request
+
+    def waiting(self) -> list[dict]:
+        """The requests that wait for the owner now, the oldest first."""
+        return [request for request in list(self.requests.values()) if waits(request)]
+
+    def open(self) -> list[dict]:
+        """All that can still be answered, also what is set aside or left for later."""
+        return [request for request in list(self.requests.values()) if request["state"] == WAITING]
+
+    def add(self, body: Any) -> dict:
+        """A new request. The same one again, for example after a lost answer, is the one that waits already. `from.id` keeps two
+        senders of one name apart; a report the owner has read is shown again."""
+        made = clean_request(body)
+        with self._lock:
+            self._name(made)
+            waiting = [request for request in self.open() if not request.get("aside")]  # what is put away must not keep a program from asking
+            same = next((request for request in self.open() if request["version"] == 1 and not request.get("read") and _same_request(request, made)), None)
+            if same is not None:
+                return self.told(same["id"])
+            if len(waiting) >= MOST_WAITING or sum(1 for request in waiting if request["from"]["name"] == made["from"]["name"]) >= MOST_OF_ONE:
+                raise TooMany("too many requests wait for the owner already: change or take back one of yours")
+            now = now_ms()
+            made.update(id=f"r-{uuid4().hex[:8]}", version=1, state=WAITING, at=now, comment="", answers={}, notes=[], fills=0, around=0,
+                        expires=now + made.get("expires_minutes", KEEP_DAYS * 1440) * 60_000)
+            self.requests = {**self.requests, made["id"]: made}  # a new one, so that the window can go through the old one meanwhile
+            self._save()
+        self._changed("new", made["id"])
+        return self.told(made["id"])
+
+    def change(self, request_id: str, body: Any) -> dict:
+        """The whole request again. Answers to points that stayed the same are kept."""
+        made = clean_request(body)
+        with self._lock:
+            old = self._open(request_id)
+            if "session" in old:
+                made.setdefault("session", old["session"])
+            self._name(made)
+            before, answers = {item["id"]: item for item in old["items"]}, {}
+            for item in made["items"]:
+                known = before.get(item["id"])
+                if known is None:
+                    continue
+                given = old["answers"].get(item["id"], {})
+                if same_point(known, item):
+                    if given:
+                        answers[item["id"]] = given
+                    if known.get("was"):
+                        item["was"] = known["was"]
+                    continue
+                # Changed twice before a new answer: what the owner said to the first text is still the last they said.
+                item["was"] = known["was"] if known.get("was") and not given else {"text": known["text"], "answer": _was_said(known, given)}
+            now, words = now_ms(), lambda request: [request.get(key) for key in ("title", "why", "after", "blocks", "document", "plan")]
+            # What stands around the points, such as the report, changed after the owner answered: they are told, their answers stay.
+            # A plan they have had on the screen counts too: what they read is not what they would approve now.
+            touched = old["answers"] or old["comment"] or old["notes"] or (made.get("plan") and old.get("shown"))
+            around = old["version"] + 1 if words(old) != words(made) and touched else old["around"]
+            made.update(id=old["id"], version=old["version"] + 1, state=WAITING, at=old["at"], comment=old["comment"], answers=answers, notes=old["notes"], fills=old["fills"], around=around, shown=old.get("shown", 0),
+                        expires=now + made["expires_minutes"] * 60_000 if "expires_minutes" in made else old["expires"])
+            # What the owner put away stays there. A report they have read is a new one to read.
+            made.update({key: old[key] for key in ("aside", "later") if key in old and not old.get("read")})
+            if made["notes"] and [old.get("document"), old["blocks"]] != [made.get("document"), made["blocks"]]:
+                # The text the notes were made on, so the owner can see what became of each part.
+                made["earlier"] = {"document": old.get("document", ""), "blocks": old["blocks"], "version": old["version"]}
+            elif made["notes"] and "earlier" in old:
+                made["earlier"] = old["earlier"]
+            self.requests[request_id] = made
+            self._forget_undo(request_id)
+            self._save()
+        self._changed("changed", request_id)
+        return self.told(request_id)
+
+    def withdraw(self, request_id: str, reason: str = "") -> dict:
+        with self._lock:
+            request = self._open(request_id)
+            self._close(request, WITHDRAWN, reason=_words(reason, "reason")[:500])
+        self._changed("withdrawn", request_id)
+        return self.told(request_id)
+
+    def show(self, request_id: str) -> dict:
+        """The owner asked to see it: the window opens."""
+        with self._lock:
+            self._open(request_id)
+        self._changed("show", request_id)
+        return self.told(request_id)
+
+    def fill(self, request_id: str, body: Any) -> dict:
+        """Puts in what the owner said, marked "from your voice". It is a draft like a click, and never sends."""
+        if not isinstance(body, dict) or not isinstance(body.get("answers"), list) or not body["answers"]:
+            raise ValueError('send {"answers": [{"item": "p1", "answer": "yes", "details": ""}]}')
+        if len(body["answers"]) > MOST_ITEMS:
+            raise ValueError(f"answers has more than {MOST_ITEMS} entries")
+        with self._lock:
+            request = self._open(request_id)
+            items, wanted = {item["id"]: item for item in request["items"]}, []
+            for index, value in enumerate(body["answers"]):
+                where = f"answers[{index}]"
+                given = _Reader(value, where).text("item", True, MOST_NAME).text("answer", most=MOST_WORDS).text("details", most=MOST_WORDS).one_of("mark", ("other", "ask")).out
+                item = items.get(given["item"])
+                if item is None:
+                    raise ValueError(f"{where}.item is not one of this request")
+                if any(given["item"] == other["item"] for other in wanted):
+                    raise ValueError(f"{where}.item is in the list twice")
+                self._fill_mark(item, given, where)
+                if "answer" in given:
+                    self._check_answer(item, given["answer"], where)
+                elif "details" not in given:
+                    raise ValueError(f"{where} has no answer and no details")
+                wanted.append(given)
+            self._undo = (request_id, request["answers"])
+            new = {given["item"]: {**request["answers"].get(given["item"], {}), **{key: given[key] for key in ("answer", "details") if key in given}, "by": VOICE}
+                   for given in wanted}
+            request["answers"] = {**request["answers"], **new}
+            request["fills"] += 1
+            self._save()
+        self._changed("filled", request_id)
+        return self.told(request_id)
+
+    @staticmethod
+    def _fill_mark(item: dict, given: dict, where: str) -> None:
+        """"other" or "ask" as a program writes them, in `mark` or as the answer. An option with that id is the option."""
+        mark, answer = given.pop("mark", ""), given.get("answer", "")
+        if has_buttons(item) and answer in MARKS:
+            raise ValueError(f"{where}.answer is not allowed: use mark")
+        if not mark and has_buttons(item) and answer in ("other", "ask") and answer not in [option["id"] for option in item.get("options", [])]:
+            mark = answer
+        if not mark:
+            return
+        if not has_buttons(item):
+            raise ValueError(f"{where}.mark is only for yes-no and choice: write the words as the answer")
+        if answer not in ("", mark):
+            raise ValueError(f"{where} has a mark and another answer")
+        if mark == "other" and not given.get("details"):
+            raise ValueError(f"{where}.details must have the owner's words for \"other\"")
+        given["answer"] = next(key for key, (name, _label) in MARKS.items() if name == mark)
+
+    @staticmethod
+    def _check_answer(item: dict, answer: str, where: str) -> None:
+        if mark_in(item, answer):
+            return
+        allowed = {YES_NO: ["yes", "no"], CHOICE: [option["id"] for option in item.get("options", [])], STEP: []}.get(item["kind"])
+        if allowed is not None and answer not in allowed:
+            raise ValueError(f"{where}.answer must be " + (f"one of: {', '.join(allowed)}" if allowed else "left out for a step: use details"))
+
+    def told(self, request_id: str, wait: float = 0) -> dict:
+        """What a program may know. Drafts are never told. `wait`: seconds to wait until the request is closed, or the owner sets
+        it aside or takes it back from there."""
+        end = time.monotonic() + min(max(wait, 0), LONGEST_WAIT)
+        with self._lock:
+            before = None
+            while request_id not in self.removed:
+                request = self.get(request_id)
+                state = told_state(request)
+                before = before or state
+                if state not in (WAITING, SET_ASIDE, READ) or state != before or (left := end - time.monotonic()) <= 0:
+                    break
+                self._lock.wait(left)
+            else:
+                return {"id": request_id, "version": 0, "state": REMOVED, "on_screen": False, "reason": NO_ANSWER}
+            told = {"id": request["id"], "version": request["version"], "state": state, "on_screen": self.on_screen == request_id}
+            if state == WITHDRAWN and request.get("reason"):
+                told["reason"] = request["reason"]
+            if request["state"] != SENT:
+                return told
+            given = []
+            for item in request["items"]:
+                draft = request["answers"].get(item["id"], {})
+                if draft.get("answer") or draft.get("details"):
+                    answer, more = draft.get("answer", ""), {}
+                    if mark := mark_in(item, answer):
+                        name, label = MARKS[mark]
+                        # A program that does not know marks must not take it for its own option with the same id.
+                        answer, more = "" if name in [option["id"] for option in item.get("options", [])] else name, {"mark": name, "label": label}
+                    elif item["kind"] == CHOICE and answer:
+                        more = {"label": answer_words(item, answer)}
+                    given.append({"item": item["id"], "answer": answer, **more,
+                                  "details": draft.get("details", ""), "by": draft.get("by", CLICK), "text_seen": item["text"]})
+            if request.get("plan"):
+                told["approved"] = request.get("approved") is True
+            if has_text(request) or request["notes"]:
+                told["notes"] = [{**{key: note[key] for key in ("id", "kind", "quote", "text", "version")},
+                                  "where": {key: note[key] for key in ("heading", "around", "nth", "of") if key in note}} for note in request["notes"]]
+            return {**told, "sent_at": request["sent_at"], "comment": request["comment"], "answers": given,
+                    "not_answered": [item["id"] for item in request["items"] if counts(item) and not answer_of(request, item)],
+                    "asked_back": [item["id"] for item in request["items"] if mark_in(item, answer_of(request, item)) == ASK],
+                    **({"declined": True} if request.get("declined") else {})}
+
+    def listed(self) -> dict:
+        """Every request in short, for a program that wants to know how things stand: the open ones, then the last closed ones."""
+        def short(request: dict) -> dict:
+            made = {"id": request["id"], "from": {key: value for key, value in request["from"].items() if key != "id"}, "title": request["title"][:200], "state": told_state(request), "at": request["at"],
+                    "points": progress(request)[1]}
+            if request.get("task"):
+                made["task"] = request["task"]
+            if request.get("session"):
+                made["session"] = {key: value for key, value in request["session"].items() if key != "id"}
+            if request.get("later"):
+                made["later"] = True
+            if "closed_at" in request:
+                made["closed_at"] = request["closed_at"]
+            if request["state"] == SENT:
+                made["answered"] = progress(request)[0]
+                if request.get("plan"):
+                    made["approved"] = request.get("approved") is True
+                if request["notes"]:
+                    made["notes"] = len(request["notes"])
+            return made
+
+        with self._lock:
+            order = lambda request: (request["state"] != WAITING, not waits(request), -request.get("closed_at", request["at"]))
+            found = sorted(self.requests.values(), key=order)
+            return {"requests": [short(request) for request in found[:MOST_LISTED]], "more": max(0, len(found) - MOST_LISTED),
+                    "questions": [{"id": key[2:], "state": SET_ASIDE if mark.get("aside") else next(iter(mark))}
+                                  for key, mark in ((key, mark.get("undo", mark)) for key, mark in self.marks.items()) if mark]}
+
+    # ---- the owner puts it away ----
+
+    def _put(self, key: str, what: str, **mark: Any) -> bool:
+        """Sets the mark of a request or a question, and takes away the ones it had. False when there is no such open request."""
+        with self._lock:
+            if key.startswith("q:"):
+                before, now = self.marks.get(key, {}), mark
+                self.marks = {**{other: value for other, value in self.marks.items() if other != key}, **({key: mark} if mark else {})}
+            else:
+                request = self.requests.get(key)
+                if request is None or request["state"] != WAITING:
+                    return False
+                before, told = {part: request[part] for part in ("aside", "read", "later") if part in request}, told_state(request)
+                now = mark
+                for part in before:
+                    del request[part]
+                request.update(mark)
+                if mark.get("aside") and (mark.get("read") or "expires_minutes" not in request):
+                    request["expires"] = mark["aside"] + KEEP_DAYS * DAY_MS
+            if before == now:
+                return False
+            self._save()
+            self._lock.notify_all()
+        if not key.startswith("q:") and told != told_state(request):
+            self._tell_state(request)
+        self._changed(what, key)
+        return True
+
+    def _tell_state(self, request: dict, state: str = "", **more: str) -> None:
+        self._publish("review.state", id=request["id"], state=state or told_state(request), title=request["title"], **more, **{"from": request["from"]["name"]})
+
+    def saw(self, request_id: str, version: int) -> None:
+        """The owner has this version on the screen."""
+        with self._lock:
+            request = self.requests.get(request_id)
+            if request is not None and request["state"] == WAITING and request["version"] == version != request.get("shown"):
+                request["shown"] = version
+                self._save()
+
+    def set_aside(self, key: str) -> bool:
+        """Away from what waits, with everything the owner marked. Neither a yes nor a no, and it can still be answered."""
+        return self._put(key, "aside", aside=now_ms())
+
+    def read(self, request_id: str) -> bool:
+        """The owner has read a report. It needs no Send."""
+        with self._lock:
+            request = self.requests.get(request_id)
+            fresh = request is not None and is_report(request) and request["state"] == WAITING and not request.get("read")
+        return fresh and self._put(request_id, "read", aside=now_ms(), read=True)
+
+    def later(self, key: str, when: str = BACK) -> bool:
+        """It goes on waiting, and counts again at that time; with BACK when the owner comes back after it."""
+        times = later_times(datetime.now())
+        return self._put(key, "later", later={"at": round(times.get(when, times[BACK]).timestamp() * 1000), "back": when not in times or when == BACK})
+
+    def put_back(self, key: str) -> bool:
+        """It waits again, from "Set aside" or from "Later"."""
+        return self._put(key, "back")
+
+    def _left(self) -> dict[str, dict]:
+        """What is left for later, by its key."""
+        with self._lock:
+            return {key: about["later"] for key, about in [*self.requests.items(), *self.marks.items()] if about.get("later") and about.get("state", WAITING) == WAITING}
+
+    def wake(self, back: bool = False) -> list[str]:
+        """What was left for later and is due waits again. `back`: the owner has just come back."""
+        due = [key for key, later in self._left().items() if later["at"] <= now_ms() and (back or not later["back"])]
+        return [key for key in due if self.put_back(key)]
+
+    def next_due(self) -> int | None:
+        """When `wake` has something to do by the clock alone."""
+        return min((later["at"] for later in self._left().values() if not later["back"]), default=None)
+
+    # ---- dismissed: gone at once, and deleted a few seconds later ----
+
+    def dismiss(self, key: str) -> bool:
+        """Away from everywhere, without an answer. Its program hears of it only when this can no longer be undone."""
+        with self._lock:
+            request = self.requests.get(key)
+            if key.startswith("q:"):
+                if "dismissed" in (before := self.marks.get(key, {})):
+                    return False
+                self.marks = {**self.marks, key: {"dismissed": now_ms(), "undo": before}}
+            elif request is None or request["state"] == DISMISSED:
+                return False
+            else:
+                request.update(dismissed={"at": now_ms(), "was": request["state"]}, state=DISMISSED)
+            self._save()
+        self._changed("dismissed", key)
+        return True
+
+    def dismissed(self) -> list[str]:
+        """The keys of what can still be brought back, the newest last."""
+        with self._lock:
+            found = [(request["dismissed"]["at"], key) for key, request in self.requests.items() if request["state"] == DISMISSED]
+            found += [(mark["dismissed"], key) for key, mark in self.marks.items() if "undo" in mark]
+        return [key for _at, key in sorted(found)]
+
+    def undismiss(self, key: str) -> bool:
+        """As it was before that click."""
+        with self._lock:
+            if key not in self.dismissed():
+                return False
+            if key.startswith("q:"):
+                before = self.marks[key]["undo"]
+                self.marks = {**{other: mark for other, mark in self.marks.items() if other != key}, **({key: before} if before else {})}
+            else:
+                self.requests[key].update(state=self.requests[key].pop("dismissed")["was"])
+            self._save()
+        self._changed("undone", key)
+        return True
+
+    def finish_dismissed(self, all_of_them: bool = False) -> int:
+        """Deletes for good what can no longer be undone, and tells the programs. Returns the milliseconds until the next one is
+        due, or -1."""
+        with self._lock:
+            now, wait, gone, asked = now_ms(), -1, [], []
+            for key in self.dismissed():
+                at = self.marks[key]["dismissed"] if key.startswith("q:") else self.requests[key]["dismissed"]["at"]
+                if not all_of_them and 0 <= now - at < UNDO_MS:
+                    wait = UNDO_MS - (now - at)
+                    break
+                (asked if key.startswith("q:") else gone).append(key)
+            # Of one that is over, or that they have read, its program has heard how it ended.
+            closed = [self.requests[key] for key in gone]
+            unheard = [request["id"] for request in closed if request["dismissed"]["was"] == WAITING and not request.get("read")]
+            self.requests = {key: request for key, request in self.requests.items() if key not in gone}
+            self.removed = {**self.removed, **{key: now for key in unheard}}
+            self.marks = {key: {"dismissed": mark["dismissed"]} if key in asked else mark for key, mark in self.marks.items()}
+            if gone or asked:
+                self._save()
+                self._lock.notify_all()
+            if gone:
+                self._save()  # the copy from before had them too
+        for request in closed:
+            self._forget_undo(request["id"])
+            if request["id"] in unheard:
+                self._tell_state(request, REMOVED, reason=NO_ANSWER)
+            self._changed("removed", request["id"])
+        for key in asked:
+            self._ask_to_close(key)
+            self._changed("removed", key)
+        return wait
+
+    def _ask_to_close(self, key: str) -> None:
+        if (now := time.monotonic()) - self._told.get(key, -TELL_AGAIN_SECONDS) >= TELL_AGAIN_SECONDS:
+            self._told[key] = now
+            self._publish("assistant.action", action="dismiss", question=key[2:])
+
+    def program_came(self) -> None:
+        """Another program listens now. What was said before may have reached nobody, so its next board is answered at once."""
+        self._told = {}
+
+    # ---- what the board says ----
+
+    def board_is(self, board: dict) -> None:
+        """The board of a program that is connected. Marks of questions that are no longer on it are gone, and a dismissed one that is
+        still there was not heard: the program was away."""
+        known = {f"q:{question['id']}" for question in board["questions"]}
+        with self._lock:
+            if self.marks.keys() - known:
+                self.marks = {key: mark for key, mark in self.marks.items() if key in known}
+                self._told = {key: at for key, at in self._told.items() if key in known}
+                self._save()
+            again = [key for key, mark in self.marks.items() if "dismissed" in mark and "undo" not in mark]
+        for key in again:
+            self._ask_to_close(key)
+
+    def sessions_are(self, board: dict) -> None:
+        """The titles and workspaces of the sessions, as the program of the board knows them now."""
+        said = lambda title, place, key=None: {"title": title, **({} if place is None else {"place": place}), **({"id": key} if key else {})}
+        by_id = {task["sessionId"]: said(task["session"], task.get("place")) for task in board["tasks"] if task.get("sessionId") and task.get("session")}
+        by_id |= {session["id"]: said(session["title"], session.get("place")) for session in board.get("sessions", [])}
+        by_task = {task["name"].casefold(): said(task["session"], task.get("place"), task.get("sessionId")) for task in board["tasks"] if task.get("session")}
+        if self._known == (known := (board["name"], by_id, by_task)):
+            return
+        with self._lock:
+            self._known = known
+            named = [key for key, request in self.requests.items() if self._name(request)]
+            if named:
+                self._save()
+        for key in named:
+            self._changed("named", key)
+
+    def _name(self, request: dict) -> bool:
+        """Gives a request the newest title and workspace of its session. A program that names only the task means the session of that
+        task. True when that changed something."""
+        program, by_id, by_task = self._known
+        sender, old = request["from"], request.get("session")
+        key = (old or sender).get("id") or sender.get("id")
+        if key:
+            new = {**(old or {}), "id": key, **by_id[key]} if key in by_id else old
+        elif sender["name"] != program:
+            return False
+        elif old is not None and request["state"] != WAITING:
+            return False  # it is over: another task can have the same name now
+        elif (new := by_task.get(request.get("task", "").casefold(), old)) is None and "place" in sender:
+            request["from"] = {"name": sender["name"]}  # it asks for itself, so it is in no workspace
+            return True
+        if new is not None and not new.get("place"):
+            new = {part: value for part, value in new.items() if part != "place"}
+        if new == old:
+            return False
+        request["session"] = new
+        return True
+
+    # ---- what the owner does ----
+
+    def _forget_undo(self, request_id: str) -> None:
+        if self._undo is not None and self._undo[0] == request_id:
+            self._undo = None
+
+    def _draft(self, request_id: str, item_id: str, seen: dict | None = None, **parts: str) -> bool:
+        """`seen`: the point as it was drawn while the owner typed. When a program changed it since, the words belong to the old text."""
+        with self._lock:
+            request = self.requests.get(request_id)
+            item = next((item for item in request["items"] if item["id"] == item_id), None) if request is not None else None
+            if item is None or request["state"] != WAITING:
+                return False
+            if seen is not None and not same_point(seen, item):
+                if item.get("was"):
+                    late = {key: value for key, value in parts.items() if key != "by"}
+                    said = _was_said(seen, {"answer": "", "details": "", **late})
+                    if said and said not in item["was"]["answer"]:
+                        item["was"] = {**item["was"], "answer": " · ".join(words for words in (item["was"]["answer"], said) if words)}
+                        self._save()
+                return False
+            draft = {**request["answers"].get(item_id, {}), **parts}
+            draft = {key: value for key, value in draft.items() if value}
+            if not (draft.get("answer") or draft.get("details")):
+                draft = {}
+            if draft == request["answers"].get(item_id, {}):
+                return False
+            others = {key: value for key, value in request["answers"].items() if key != item_id}
+            request["answers"] = {**request["answers"], item_id: draft} if draft else others
+            self._forget_undo(request_id)
+            self._save()
+        self._changed("answers", request_id)
+        return True
+
+    def answer(self, request_id: str, item_id: str, answer: str, seen: dict | None = None) -> bool:
+        """The owner answers a point; an empty answer takes theirs back."""
+        return self._draft(request_id, item_id, seen, answer=answer, by=CLICK)
+
+    def details(self, request_id: str, item_id: str, details: str, seen: dict | None = None) -> bool:
+        return self._draft(request_id, item_id, seen, details=details.replace("\x00", "")[:MOST_WORDS] if details.strip() else "")
+
+    def write(self, request_id: str, item_id: str, words: str, seen: dict | None = None) -> bool:
+        """The answer to a point the owner writes."""
+        return self._draft(request_id, item_id, seen, answer=words.replace("\x00", "")[:MOST_WORDS] if words.strip() else "", by=CLICK)
+
+    def comment(self, request_id: str, words: str) -> bool:
+        """What the owner says about the whole request."""
+        with self._lock:
+            request = self.requests.get(request_id)
+            words = words.replace("\x00", "")[:MOST_WORDS]
+            words = words if words.strip() else ""
+            if request is None or request["state"] != WAITING or request["comment"] == words:
+                return False
+            request["comment"] = words
+            self._save()
+        self._changed("answers", request_id)
+        return True
+
+    # Notes on the text. Like the answers, the list is never changed, only replaced.
+
+    def _notes(self, request_id: str, change: Callable[[dict], list[dict] | None]) -> bool:
+        with self._lock:
+            request = self.requests.get(request_id)
+            notes = change(request) if request is not None and request["state"] == WAITING else None
+            if notes is None or notes == request["notes"]:
+                return False
+            request["notes"] = notes
+            self._save()
+        self._changed("answers", request_id)
+        return True
+
+    def add_note(self, request_id: str, version: int, kind: str, quote: str, start: int, **place: Any) -> str:
+        """The owner leaves a note on a part of the text. Returns its id; nothing when the text is no longer the one they saw.
+        A report they had read waits again with it, else the note could not be sent."""
+        made = ""
+
+        def add(request: dict) -> list[dict] | None:
+            nonlocal made
+            if request["version"] != version or len(request["notes"]) >= MOST_NOTES or not has_text(request):
+                return None
+            made = f"n{max((int(note['id'][1:]) for note in request['notes'] if note['id'][1:].isdigit()), default=0) + 1}"
+            return [*request["notes"], self._note({"id": made, "kind": kind, "quote": quote, "start": start, "version": version, **place})]
+
+        if not self._notes(request_id, add):
+            return ""
+        if self.requests[request_id].get("read"):
+            self.put_back(request_id)
+        return made
+
+    def write_note(self, request_id: str, note_id: str, words: str) -> bool:
+        words = words.replace("\x00", "")[:MOST_WORDS]
+        return self._notes(request_id, lambda request: [{**note, "text": words} if note["id"] == note_id else note for note in request["notes"]])
+
+    def remove_note(self, request_id: str, note_id: str) -> bool:
+        return self._notes(request_id, lambda request: [note for note in request["notes"] if note["id"] != note_id])
+
+    def former(self, request: dict) -> tuple[dict, list[dict]] | None:
+        """The text and the notes that a new text follows: of the request it names, or of its own version before."""
+        with self._lock:
+            before = self.requests.get(request.get("follows", ""))
+            if before is not None and before["notes"] and has_text(before) and before["id"] != request["id"]:
+                return before, before["notes"]
+            if earlier := request.get("earlier"):
+                return earlier, [note for note in request["notes"] if note["version"] <= earlier["version"]]
+        return None
+
+    def rest(self, request_id: str, group: str | None = None, version: int | None = None) -> int:
+        """Yes to every open yes-no point, or to those of one group. Returns how many. Can be undone.
+
+        `version`: what the owner saw. When a program changed the request since, there may be points in it they never saw."""
+        with self._lock:
+            request = self.requests.get(request_id)
+            if request is not None and version not in (None, request["version"]):
+                return 0
+            items = for_rest(request, group) if request is not None and request["state"] == WAITING else []
+            if not items:
+                return 0
+            self._undo = (request_id, request["answers"])
+            request["answers"] = {**request["answers"], **{item["id"]: {**request["answers"].get(item["id"], {}), "answer": "yes", "by": REST} for item in items}}
+            self._save()
+        self._changed("answers", request_id)
+        return len(items)
+
+    def can_undo(self, request_id: str) -> bool:
+        return self._undo is not None and self._undo[0] == request_id
+
+    def undo(self, request_id: str) -> bool:
+        with self._lock:
+            request = self.requests.get(request_id)
+            if request is None or request["state"] != WAITING or not self.can_undo(request_id):
+                return False
+            request["answers"], self._undo = self._undo[1], None
+            self._save()
+        self._changed("answers", request_id)
+        return True
+
+    def send(self, request_id: str, version: int, fills: int, approve: bool = False) -> bool:
+        """The owner sends the answers and the notes to the text they saw. False when a program changed it, filled something in or
+        closed it meanwhile: nothing is sent. `approve`: they pressed the button that approves the plan."""
+        with self._lock:
+            request = self.requests.get(request_id)
+            if request is None or request["state"] != WAITING or (request["version"], request["fills"]) != (version, fills):
+                return False
+            request["sent_at"] = now_ms()
+            if request.get("plan"):
+                request["approved"] = approve
+            for key in ("aside", "read", "later"):
+                request.pop(key, None)
+            self._close(request, SENT)
+        self._publish("review.sent", id=request_id, version=version, title=request["title"], **{"from": request["from"]["name"]})
+        self._changed("sent", request_id)
+        return True
+
+    def _close(self, request: dict, state: str, **more: str) -> None:
+        """Call with the lock held. Programs that wait for the answers go on."""
+        request.update(state=state, closed_at=now_ms(), **{key: value for key, value in more.items() if value})
+        self._forget_undo(request["id"])
+        self._save()
+        self._lock.notify_all()
+
+    def expire(self) -> None:
+        """Closes what waited too long. Called now and then."""
+        with self._lock:
+            late = [request for request in self.open() if request["expires"] <= now_ms()]
+            read = {request["id"] for request in late if request.get("read")}  # it was heard already how these ended
+            if read:
+                self.requests = {key: request for key, request in self.requests.items() if key not in read}
+                self._save()
+            for request in late:
+                if request["id"] not in read:
+                    self._close(request, EXPIRED)
+        for request in late:
+            if request["id"] not in read:
+                self._tell_state(request)
+            self._changed("expired", request["id"])
+
+
+# ---- the addresses, for speak_server.py ----
+
+ADDRESS = re.compile(r"/reviews(?:/(?P<id>[A-Za-z0-9_-]{1,64})(?P<more>/fill|/show)?)?(?:\?(?P<query>.*))?$")
+
+
+def _seconds(query: str | None) -> float:
+    found = re.search(r"(?:^|&)wait=([^&]*)", query or "")
+    try:
+        seconds = float(found[1]) if found else 0
+        if not math.isfinite(seconds):
+            raise ValueError
+        return seconds
+    except ValueError:
+        raise ValueError("wait must be a number of seconds") from None
+
+
+def handle(store: ReviewStore, method: str, path: str, body: Any) -> tuple[int, dict] | None:
+    """Does what a program asked for. Gives the status and the body of the answer; None for an address that is not one of these."""
+    at = ADDRESS.match(path)
+    if at is None:
+        return None
+    request_id, more = at["id"], at["more"] or ""
+    try:
+        if body is not None and not isinstance(body, dict):
+            raise ValueError("send a JSON object")
+        if method == "POST" and request_id is None:
+            return 200, store.add(body)
+        if request_id is None:
+            return (200, store.listed()) if method == "GET" else None
+        if method == "GET" and not more:
+            return 200, store.told(request_id, _seconds(at["query"]))
+        if method == "PUT" and not more:
+            return 200, store.change(request_id, body)
+        if method == "DELETE" and not more:
+            return 200, store.withdraw(request_id, (body or {}).get("reason") or "")
+        if method == "POST" and more:
+            return 200, store.fill(request_id, body) if more == "/fill" else store.show(request_id)
+        return None
+    except ValueError as error:
+        return 400, {"error": f"{error}. The format is in docs/api.md."}
+    except Unknown as error:
+        return 404, {"error": str(error.args[0])}
+    except Closed as error:
+        return 409, {"error": str(error)}
+    except TooMany as error:
+        return 429, {"error": str(error)}

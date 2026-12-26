@@ -15,7 +15,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 from uuid import uuid4
 
 log = logging.getLogger("assistant")
@@ -40,6 +40,18 @@ EMPTY = {"version": 1, "name": "", "mood": "calm", "tasks": [], "questions": [],
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+class Who(NamedTuple):
+    """Who asks the owner something, in the words they know: a session in its workspace, or a program."""
+
+    place: str  # the workspace, or where a program runs; may be empty
+    name: str  # the title of the session, or the name of the program
+    by: str = ""  # the program that asks on behalf of the session
+
+    @property
+    def line(self) -> str:
+        return f"{self.place}  ›  {self.name}" if self.place else self.name
 
 
 # ---- checking what a program sends ----
@@ -88,6 +100,12 @@ class _Reader:
             self.out[key] = int(value)
         return self
 
+    def mark(self, key: str) -> "_Reader":
+        """Something that is only there when it is true. Anything else means no."""
+        if self._value.get(key) is True:
+            self.out[key] = True
+        return self
+
     def items(self, key: str, most: int, read: Callable[[Any, str], Any], newest: bool = False) -> "_Reader":
         value = self._value.get(key)
         value = [] if value is None else value
@@ -124,11 +142,11 @@ def _report(value: Any, where: str) -> dict:
 
 def _task(value: Any, where: str) -> dict:
     read = (_Reader(value, where).text("id", True, MOST_NAME).text("name", True, MOST_NAME).one_of("state", STATES, True)
-            .text("place", most=MOST_NAME).text("session", most=MOST_NAME).text("said").one_of("how", HOW).text("understood")
+            .text("place", most=MOST_NAME).text("session", most=MOST_NAME).text("sessionId", most=MOST_NAME).text("said").one_of("how", HOW).text("understood")
             .items("additions", 500, _addition).when("startedAt").when("changedAt").when("finishedAt"))
     if value.get("report") is not None:
         read.out["report"] = _report(value["report"], f"{where}.report")
-    return read.out
+    return _in_none(value, read.out)
 
 
 def _choice(value: Any, where: str) -> dict:
@@ -138,12 +156,29 @@ def _choice(value: Any, where: str) -> dict:
 def _question(value: Any, where: str) -> dict:
     return {"kind": "question", **(_Reader(value, where).text("id", True, MOST_NAME).one_of("kind", KINDS).text("taskId", most=MOST_NAME)
             .text("task", most=MOST_NAME).text("title", True, MOST_NAME).text("text").text("heard").text("understood")
+            .text("place", most=MOST_NAME).text("session", most=MOST_NAME).text("by", most=60)
             .items("details", 100, _text_item).items("choices", MOST_CHOICES, _choice).when("at").out)}
 
 
 def _message(value: Any, where: str) -> dict:
     return (_Reader(value, where).text("id", True, MOST_NAME).one_of("who", WHO, True).text("text", True).when("at", True)
-            .one_of("how", HOW).text("taskId", most=MOST_NAME).text("task", most=MOST_NAME).out)
+            .one_of("how", HOW).text("taskId", most=MOST_NAME).text("task", most=MOST_NAME).mark("unheard").out)
+
+
+def _session(value: Any, where: str) -> dict:
+    return _in_none(value, _Reader(value, where).text("id", True, MOST_NAME).text("title", True, MOST_NAME).text("place", most=MOST_NAME).out)
+
+
+def _in_none(value: dict, made: dict) -> dict:
+    """An empty `place` is kept: the session is in no workspace. Without one it is only not known."""
+    return {**made, "place": ""} if value.get("place") == "" else made
+
+
+def _asker(question: dict, board: dict) -> Who:
+    """The session a question of the board belongs to: as it says itself, or the one of its task. Else the program asks for itself."""
+    task = next((task for task in board["tasks"] if task["id"] == question.get("taskId")), {})
+    name = question.get("session") or task.get("session") or task.get("name") or question.get("task")
+    return Who(question.get("place") or task.get("place", ""), name, question.get("by", "")) if name else Who("", board["name"] or "Assistant")
 
 
 def clean_board(body: Any) -> dict:
@@ -151,10 +186,13 @@ def clean_board(body: Any) -> dict:
     read = _Reader(body, "board")
     if body.get("version") != 1:
         raise ValueError("board.version must be 1")
-    read.text("name", most=60).one_of("mood", MOODS)
+    read.text("name", most=60).one_of("mood", MOODS).mark("notes")
     read.items("tasks", MOST_TASKS, _task).items("questions", MOST_QUESTIONS, _question)
-    read.items("messages", KEPT, _message, newest=True)
-    return {**EMPTY, "version": 1, **read.out}
+    read.items("messages", KEPT, _message, newest=True).items("sessions", MOST_TASKS, _session)
+    board = {**EMPTY, "version": 1, **read.out}
+    for question in board["questions"]:
+        question["who"] = _asker(question, board)  # made here, never read from outside
+    return board
 
 
 def clean_words(body: Any) -> list[dict]:
@@ -172,6 +210,10 @@ def clean_about(body: dict) -> dict:
     return (_Reader(body, "body").text("task", most=MOST_NAME).one_of("mood", MOODS).text("message_id", most=MOST_NAME)).out
 
 
+def clean_name(body: dict, key: str) -> str:
+    return _Reader(body, "body").text(key, most=MOST_NAME).out.get(key, "")
+
+
 def _once(words: list[dict]) -> list[dict]:
     """Each word once, whatever its capitals. The first one stays."""
     seen: set[str] = set()
@@ -180,6 +222,12 @@ def _once(words: list[dict]) -> list[dict]:
 
 def plain(text: str) -> str:
     return " ".join(text.split()).casefold()
+
+
+def _goes_on(text: str, longer: str) -> bool:
+    """Whether `longer` is the same text with more after it."""
+    text, longer = plain(text), plain(longer)
+    return len(longer) > len(text) and longer.startswith(text)
 
 
 # ---- keeping it ----
@@ -210,7 +258,7 @@ class AssistantStore:
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 board = clean_board(saved["board"])
                 for message, raw in zip(board["messages"], saved["board"]["messages"][-KEPT:]):
-                    message.update({key: True for key in ("local", "unheard") if raw.get(key) is True})
+                    message.update({"local": True} if raw.get("local") is True else {})
                 self.board, self.words = board, clean_words({"words": saved.get("words", [])})
                 pending = saved.get("pending", {})
                 self.pending = {str(word): action for word, action in pending.items() if action in ("add_word", "remove_word")}
@@ -245,6 +293,11 @@ class AssistantStore:
         board = clean_board(body)
         with self._lock:
             known = {message["id"] for message in board["messages"]}
+            # A reply that is being spoken is kept as far as it is, also when the board was sent a moment earlier.
+            here = {message["id"]: message["text"] for message in self.board["messages"] if message.get("local")}
+            for message in board["messages"]:
+                if _goes_on(message["text"], here.get(message["id"], "")) and now_ms() - message["at"] < SAME_MS:
+                    message.update(text=here[message["id"]], local=True)
             # A message said here is on the board under the program's own id. One that was said a moment
             # ago, or that nobody heard, is not there: it stays, so nothing the owner said disappears.
             same = [(message["who"], plain(message["text"]), message["at"]) for message in board["messages"]]
@@ -255,7 +308,7 @@ class AssistantStore:
                              and abs(entry[2] - message["at"]) < SAME_MS), None)
                 if twin is not None:
                     same.remove(twin)  # said twice is shown twice
-                elif message.get("unheard") or now_ms() - message["at"] < JUST_SAID_MS:
+                elif (message.get("unheard") and message["who"] == "you") or now_ms() - message["at"] < JUST_SAID_MS:
                     board["messages"].append(message)
             board["messages"] = sorted(board["messages"], key=lambda message: message["at"])[-KEPT:]
             self.board = board
@@ -263,13 +316,22 @@ class AssistantStore:
         self._changed("board")
 
     def add_message(self, who: str, text: str, how: str = "", task: str = "", message_id: str = "", unheard: bool = False) -> str:
-        """A message said or typed here, or a reply that is spoken now. Returns its id, empty for no text."""
+        """A message said or typed here, or a reply that is spoken now. Returns its id, empty for no text.
+
+        A reply that is spoken while it is written comes again under its id each time it has grown.
+        """
         text = text.replace("\x00", "").strip()[:MOST_TEXT]
         if not text:
             return ""
         with self._lock:
-            if message_id and any(message["id"] == message_id for message in self.board["messages"]):
-                return message_id  # the board brought it already
+            known = next((message for message in self.board["messages"] if message_id and message["id"] == message_id), None)
+            if known is not None:
+                if _goes_on(known["text"], text):  # else the board brought it already
+                    self.board = {**self.board, "messages": [{**message, "text": text, "local": True} if message is known else message
+                                                             for message in self.board["messages"]]}
+                    self._save()
+                    self._changed("messages")
+                return message_id
             if any(message["who"] == who and not message.get("local") and plain(message["text"]) == plain(text)
                    and now_ms() - message["at"] < JUST_SAID_MS for message in self.board["messages"][-6:]):
                 return self.board["messages"][-1]["id"]  # the same, without its id
