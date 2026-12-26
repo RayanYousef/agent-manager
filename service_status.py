@@ -114,7 +114,7 @@ def check(status: ServiceStatus, service: str) -> None:
     """
     status.checking(service)
     if not groq.has_key():
-        status.report(service, groq.GroqError("no Groq key is saved. Add it on the Models page."))
+        status.report(service, groq.GroqError("no Groq key is saved. Add it under Setup."))
         return
     try:
         if service == VOICE:

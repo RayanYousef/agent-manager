@@ -46,7 +46,7 @@ class DefaultsTest(unittest.TestCase):
     def test_finding_speech(self) -> None:
         for model in SPEECH_MODELS.values():
             values = speech_options.defaults(model.options)
-            self.assertEqual((values["speech_threshold"], values["pause_seconds"]), (0.5, 0.45), model.key)
+            self.assertEqual((values["speech_threshold"], values["pause_seconds"]), (0.5, 1.0), model.key)
 
 
 class SafeValuesTest(unittest.TestCase):

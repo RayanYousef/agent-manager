@@ -1,23 +1,30 @@
 """Says text out loud with a voice model that runs on this computer.
 
-Five engines are available:
+Seven engines are available:
 - Kokoro: light, runs on the processor, always ready.
+- Tiny Voca (tinyvoca.py): Egyptian Arabic voices, also with English words in the sentence. Very light.
 - Supertonic: Arabic voices, also with English words in the sentence. Light, runs on the processor.
+- Phonon and Pocket TTS: natural and light, run on the processor, see voice_models.py. A sentence plays
+  while it is still being made.
 - Windows: the voices built into Windows. The lightest and fastest, but the most robotic.
-- OmniVoice: bigger and more natural, runs on the graphics card in a helper
-  process that is started only while one of its voices is selected.
+- OmniVoice: bigger and more natural, runs on the graphics card in a helper process.
 - Groq: runs on Groq's servers; nothing is loaded here.
 
 Text is split into sentences. Each sentence is turned into sound and played while
 the next one is being prepared, so speech starts quickly even for a long text.
+
+How long each engine stays in memory is the owner's choice, see model_memory.py. On "automatic"
+the engine of another voice is unloaded when a voice speaks.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import io
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -28,15 +35,20 @@ import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 from uuid import uuid4
 
 import numpy as np
-import sherpa_onnx
 import sounddevice as sd
 
 import groq
+import model_memory
+import voice_models
 from arabic_numbers import spell_numbers
 from events import EventHub
+from model_memory import CARD, PROCESSOR, Holder, ModelMemory
+from ready_phrases import ReadyPhrases
+from speech_library import provider, sherpa_onnx
 
 log = logging.getLogger("speaker")
 
@@ -103,8 +115,22 @@ GROQ_FIRST_PIECE = 100
 # How long the speaker stays open after a reply, waiting for the next one. Replies that come
 # this close together play on, without closing and reopening the speaker between them.
 LINGER_SECONDS = 1.5
-OMNIVOICE_START_SECONDS = 180
-OMNIVOICE_SENTENCE_SECONDS = 120
+# A reply that comes in pieces is known by its name this long after its last piece.
+REPLY_KEPT_SECONDS = 10 * 60
+MOST_REPLIES = 50
+# OmniVoice needs 15 to 60 seconds to load. A reply waits this long for it; then the next voice speaks
+# and OmniVoice goes on loading for the reply after it.
+OMNIVOICE_WAIT_SECONDS = 30
+OMNIVOICE_START_SECONDS = 180  # still not loaded then: it is stopped
+# A sentence takes 5 to 16 seconds to make (measured with a game open).
+# Much more means it is stuck, most often because another program filled the graphics card.
+OMNIVOICE_SENTENCE_SECONDS = 20
+OMNIVOICE_LETTER_SECONDS = 0.2  # on top, for each letter
+OMNIVOICE_HOLD_SECONDS = 10 * 60  # after it was stuck it is not asked for this long, so not every reply waits for it
+ARABIC_HOLD_SECONDS = 5 * 60  # after the program of an Arabic voice stopped or hung, Supertonic reads for this long
+# The engines that take memory, by their key in model_memory.MODELS.
+ENGINES = {"kokoro": KOKORO, "supertonic": SUPERTONIC, "omnivoice": OMNIVOICE,
+           **{model.key: model.prefix for model in voice_models.VOICE_MODELS}}
 
 
 def kokoro_available() -> bool:
@@ -126,7 +152,12 @@ def is_arabic(text: str) -> bool:
 
 def reads_arabic(voice: str) -> bool:
     """Whether this voice can read Arabic text."""
-    return voice.startswith((SUPERTONIC, "Groq (Arabic): ")) or (voice.startswith(WINDOWS) and "(ar-" in voice)
+    return voice.startswith((SUPERTONIC, "Groq (Arabic): ", *(model.prefix for model in voice_models.VOICE_MODELS if model.arabic))) or (voice.startswith(WINDOWS) and "(ar-" in voice)
+
+
+def arabic_stand_in(voice: str) -> str:
+    """The Supertonic voice that reads Arabic text when another Arabic voice cannot."""
+    return SUPERTONIC + ("Voice 6 (female)" if "(female)" in voice else "Voice 1 (male)")
 
 
 def omnivoice_available() -> bool:
@@ -136,6 +167,7 @@ def omnivoice_available() -> bool:
 def voice_names() -> list[str]:
     """Every voice that can be used on this computer, Kokoro first."""
     names = [KOKORO + name for name in KOKORO_VOICES] if kokoro_available() else []
+    names += [model.prefix + name for model in voice_models.installed_models() for name in model.voices()]
     names += [WINDOWS + name for name in windows_voices()]
     if supertonic_available():
         names += [SUPERTONIC + name for name in SUPERTONIC_VOICES]
@@ -187,41 +219,40 @@ def windows_speech(text: str, voice_name: str, speed: float) -> tuple[np.ndarray
 
 SOURCE_NOTES = {
     "Windows": "The voices built into Windows. The fastest and lightest, but they sound the most like a machine.",
-    "Kokoro": "Light and fast. Runs on the processor and is always ready. Best for everyday use.",
-    SUPERTONIC_SOURCE: "Arabic voices on this PC, for Arabic with or without English words. Light, runs on the processor. "
+    "Kokoro": "Light and fast. Best for everyday use.",
+    **{model.source: model.note for model in voice_models.VOICE_MODELS},
+    SUPERTONIC_SOURCE: "Arabic voices on this PC, for Arabic with or without English words. Light. "
                        "Made for Arabic in general, not for the Egyptian accent.",
-    "OmniVoice": "More natural, but heavy. Takes about half a minute to get ready and is slower.",
+    "OmniVoice": "More natural, but heavy. Takes half a minute or more to load, and each sentence takes 5 to 16 seconds "
+                 "to make. Stay ready, below, keeps it loaded.",
     "Groq (English)": "Runs on Groq's servers, so it uses no memory here. Needs the internet and a Groq key. "
                       "The text is sent to Groq. The speed setting does not change it.",
     "Groq (Arabic)": "Saudi Arabic voices on Groq's servers. Uses no memory here. Needs the internet and a Groq key. "
                      "The text is sent to Groq. Costs about twice as much as English. The speed setting does not change it.",
 }
-# Graphics card memory a source needs while it speaks, in GB. Sources not listed need none.
-SOURCE_GRAPHICS_GB = {"OmniVoice": 3.9}
+# The local model behind each source, see model_memory.MODELS. Windows and Groq have none.
+SOURCE_KEYS = {"Kokoro": "kokoro", SUPERTONIC_SOURCE: "supertonic", "OmniVoice": "omnivoice",
+               **{model.source: model.key for model in voice_models.VOICE_MODELS}}
 
 
 def graphics_card() -> tuple[str, float, float] | None:
     """Name, total memory and free memory (GB) of the NVIDIA graphics card, or None without one."""
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
-            # Without a console the app has no input to hand on, and the tool then hangs.
-            stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW,
-        ).stdout.strip().splitlines()[0]
-        name, total, free = (part.strip() for part in out.split(","))
-        return name.replace("NVIDIA GeForce ", ""), float(total) / 1024, float(free) / 1024
-    except Exception:
-        return None
+    card = model_memory.graphics_card()
+    return None if card is None else (card[0], card[1] / 1024, card[2] / 1024)
 
 
-def source_cost(source: str) -> tuple[str, str]:
-    """What a source costs on this PC, as (message, level). Level is "ok", "warning" or "problem"."""
-    need = SOURCE_GRAPHICS_GB.get(source)
+def source_cost(source: str, place: str = "") -> tuple[str, str]:
+    """What a source costs on this PC, as (message, level). Level is "ok", "warning" or "problem".
+
+    `place` is where its model runs (model_memory.PLACES); without it, its default place.
+    """
+    model = model_memory.MODELS.get(SOURCE_KEYS.get(source, ""))
+    memory, card_mb = model.needs(place or model.place) if model is not None else (0, 0)
+    need = card_mb / 1024
     if source in groq.VOICE_MODELS:
-        return "Cost on this PC: none. Nothing is loaded here; the local voice models are unloaded.", "ok"
-    if need is None:
-        return "Cost on this PC: low. It does not use the graphics card.", "ok"
+        return "Cost on this PC: none. Nothing is loaded here.", "ok"
+    if not need:
+        return "Cost on this PC: low. It runs on the processor" + (f" and takes about {memory} MB of memory." if memory else "."), "ok"
     card = graphics_card()
     if card is None:
         return f"Cost on this PC: it needs a graphics card with {need:.1f} GB of memory, and none was found. It will not work well.", "problem"
@@ -229,17 +260,17 @@ def source_cost(source: str) -> tuple[str, str]:
     have = f"Your {name} has {total:.1f} GB, with {free:.1f} GB free right now."
     if total < need:
         return f"Too heavy for this PC: it needs {need:.1f} GB of graphics memory. {have} It will be very slow.", "problem"
-    if total < need * 1.5 or free < need:
-        tight = "Close other programs that use the graphics card first. " if free < need else ""
-        return (f"Heavy for this PC: it needs {need:.1f} GB of graphics memory. {have} {tight}"
-                "It takes nearly the whole card, so games and video tools will slow down while it is selected."), "warning"
+    if free < need:
+        return (f"It needs {need:.1f} GB of graphics memory. {have} If it is not loaded yet, close other programs that use "
+                "the graphics card first, or "
+                f"{'it runs on the processor' if model_memory.PROCESSOR in model.places else 'another voice speaks'} instead."), "warning"
     return f"Cost on this PC: it uses {need:.1f} GB of graphics memory. {have}", "ok"
 
 
 def voice_sources() -> list[str]:
     """The voice sources that are installed."""
-    installed = (("Kokoro", kokoro_available()), ("Windows", bool(windows_voices())),
-                 (SUPERTONIC_SOURCE, supertonic_available()), ("OmniVoice", omnivoice_available()),
+    installed = (("Kokoro", kokoro_available()), *((model.source, model.available()) for model in voice_models.VOICE_MODELS),
+                 ("Windows", bool(windows_voices())), (SUPERTONIC_SOURCE, supertonic_available()), ("OmniVoice", omnivoice_available()),
                  *((source, True) for source in groq.VOICE_MODELS))
     return [source for source, ok in installed if ok]
 
@@ -247,6 +278,9 @@ def voice_sources() -> list[str]:
 def voices_of(source: str) -> list[str]:
     if source in groq.VOICE_MODELS:
         return list(groq.VOICE_MODELS[source][1])
+    for model in voice_models.VOICE_MODELS:
+        if model.source == source:
+            return list(model.voices())
     return list({"OmniVoice": OMNIVOICE_VOICES, SUPERTONIC_SOURCE: SUPERTONIC_VOICES, "Windows": windows_voices()}.get(source, KOKORO_VOICES))
 
 
@@ -274,6 +308,8 @@ def installed(voice: str) -> bool:
     """Whether `voice` can be made on this computer at all: its engine is here, or for Groq a key is saved."""
     if is_groq_voice(voice):
         return groq.has_key()
+    if voice_models.model_of(voice) is not None:
+        return True
     if voice.startswith(KOKORO):
         return voice[len(KOKORO):] in KOKORO_VOICES and kokoro_available()
     if voice.startswith(SUPERTONIC):
@@ -308,57 +344,98 @@ def join_sentences(sentences: list[str], first: int = GROQ_FIRST_PIECE, most: in
     return pieces
 
 
+class StillLoading(RuntimeError):
+    """The engine is not ready yet, and goes on loading."""
+
+
 class OmniVoiceWorker:
-    """Owns the helper process. All calls come from the speaker's one making thread."""
+    """Owns the helper process. Sentences come from one thread at a time; loading ahead may come from any."""
 
     def __init__(self) -> None:
         self._process: subprocess.Popen | None = None
         self._answers: queue.Queue = queue.Queue()
+        self._ready = threading.Event()  # set when the helper is loaded, and also when it ended while loading
+        self._started = 0.0
+        self._starting = threading.Lock()
         self._next_id = 0
         self._folder = Path(tempfile.mkdtemp(prefix="voice-hub-omnivoice-"))
+        self.make_room: Callable[[], None] = lambda: None  # called before the helper starts; raises when it does not fit
+        self.on_change: Callable[[], None] = lambda: None  # called when it is loaded, or ended
 
     @property
     def running(self) -> bool:
-        return self._process is not None and self._process.poll() is None
+        process = self._process
+        return process is not None and process.poll() is None
 
-    def _start(self) -> None:
-        log.info("starting the OmniVoice helper (this takes a while the first time)")
-        log_file = open(Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "voice-hub" / "omnivoice.log", "a", encoding="utf-8")
-        self._answers = queue.Queue()
-        self._process = subprocess.Popen(
-            [str(OMNIVOICE_PYTHON), str(OMNIVOICE_DIR / "worker.py")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log_file,
-            text=True, encoding="utf-8", bufsize=1, cwd=str(OMNIVOICE_DIR),
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        threading.Thread(target=self._read, args=(self._process, self._answers), daemon=True).start()
-        if not self._wait(OMNIVOICE_START_SECONDS).get("ready"):
-            raise RuntimeError("the OmniVoice helper did not start")
-        log.info("OmniVoice helper ready")
+    @property
+    def loaded(self) -> bool:
+        return self.running and self._ready.is_set()
 
-    @staticmethod
-    def _read(process: subprocess.Popen, answers: queue.Queue) -> None:
+    @property
+    def loading(self) -> bool:
+        return self.running and not self._ready.is_set()
+
+    def begin(self) -> None:
+        """Starts the helper and returns at once. It loads by itself."""
+        with self._starting:
+            if self.running:
+                return
+            self.make_room()
+            log.info("starting the OmniVoice helper (this takes a while the first time)")
+            self._answers, self._ready = queue.Queue(), threading.Event()
+            self._started = time.monotonic()
+            with open(Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "voice-hub" / "omnivoice.log", "a", encoding="utf-8") as log_file:
+                process = self._process = subprocess.Popen(
+                    [str(OMNIVOICE_PYTHON), str(OMNIVOICE_DIR / "worker.py")],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log_file,
+                    text=True, encoding="utf-8", bufsize=1, cwd=str(OMNIVOICE_DIR),
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            threading.Thread(target=self._read, args=(process, self._answers, self._ready), daemon=True).start()
+            timer = threading.Timer(OMNIVOICE_START_SECONDS, self._give_up, (process, self._ready))
+            timer.daemon = True
+            timer.start()
+
+    def _give_up(self, process: subprocess.Popen, ready: threading.Event) -> None:
+        if not ready.is_set() and process.poll() is None:
+            log.warning("the OmniVoice helper did not load in %d s: stopping it", OMNIVOICE_START_SECONDS)
+            process.kill()
+
+    def _read(self, process: subprocess.Popen, answers: queue.Queue, ready: threading.Event) -> None:
         for line in process.stdout:
-            if line.startswith("@@"):
-                answers.put(json.loads(line[2:]))
+            if not line.startswith("@@"):
+                continue
+            answer = json.loads(line[2:])
+            if answer.get("ready"):
+                log.info("OmniVoice helper ready after %.0f s", time.monotonic() - self._started)
+                ready.set()
+                self.on_change()
+            else:
+                answers.put(answer)
+        process.wait()
         answers.put({"closed": True})
-
-    def _wait(self, seconds: float) -> dict:
-        try:
-            return self._answers.get(timeout=seconds)
-        except queue.Empty:
-            self.close()
-            raise TimeoutError("the OmniVoice helper took too long") from None
+        ready.set()
+        self.on_change()
 
     def make(self, text: str, voice: str, instruct: str, speed: float) -> tuple[np.ndarray, int]:
-        if not self.running:
-            self._start()
+        """Turns `text` into sound. Raises `StillLoading` when loading takes too long to wait for."""
+        self.begin()
+        process, answers = self._process, self._answers
+        if not self._ready.wait(max(0.0, self._started + OMNIVOICE_WAIT_SECONDS - time.monotonic())):
+            raise StillLoading("OmniVoice is still loading")
+        if process is None or process.poll() is not None:
+            raise RuntimeError("the OmniVoice helper stopped while loading, see omnivoice.log")
         self._next_id += 1
         out = self._folder / f"{self._next_id}.npy"
         request = {"id": self._next_id, "text": text, "voice": voice, "instruct": instruct, "speed": speed, "out": str(out)}
-        self._process.stdin.write(json.dumps(request) + "\n")
-        self._process.stdin.flush()
-        answer = self._wait(OMNIVOICE_SENTENCE_SECONDS)
+        process.stdin.write(json.dumps(request) + "\n")
+        process.stdin.flush()
+        seconds = OMNIVOICE_SENTENCE_SECONDS + OMNIVOICE_LETTER_SECONDS * len(text)
+        try:
+            answer = answers.get(timeout=seconds)
+        except queue.Empty:
+            self.close()
+            raise TimeoutError(f"OmniVoice did not finish a sentence in {seconds:.0f} seconds") from None
         if answer.get("id") != self._next_id or "error" in answer:
             raise RuntimeError(f"OmniVoice could not make the sentence: {answer}")
         samples = np.load(out)
@@ -373,6 +450,60 @@ class OmniVoiceWorker:
             process.kill()
 
 
+@dataclass
+class Part:
+    """A piece of a sentence that plays while the rest is still being made."""
+
+    samples: np.ndarray
+    rate: int
+    level: np.ndarray  # from `strength`, of the sentence around it
+
+
+class _Sink:
+    """Takes the pieces of the sentence being made for one reply, and hands them to playback at once."""
+
+    def __init__(self, speech: _Speech) -> None:
+        self._speech = speech
+        self.used = False
+
+    @property
+    def open(self) -> bool:
+        return not self._speech.cancelled.is_set()
+
+    def put(self, sound: np.ndarray, start: int, end: int) -> None:
+        self.used = True
+        first = max(0, start - voice_models.AROUND)
+        level = strength(sound[first:end + voice_models.AROUND], voice_models.RATE)[start - first:end - first]
+        self._speech.audio.put(Part(sound[start:end], voice_models.RATE, level))
+
+
+@dataclass(eq=False)
+class _Reply:
+    """A reply that arrives in pieces, because it is spoken while it is being written."""
+
+    text: str = ""  # all pieces so far
+    voice: str = ""  # the voice that reads it, once the first piece is made
+    at: float = 0.0
+    stopped: bool = False  # the owner heard enough: what still comes of it is not spoken
+
+
+@dataclass
+class _Place:
+    """Stands before a sound: its sentences, and where they are in the whole reply."""
+
+    sentences: list[str]
+    start: int
+
+    def parts(self, samples: int) -> list[tuple[int, int, str]]:
+        """When each sentence begins, as (sample, place in the reply, sentence). For a sound of several sentences, as Groq
+        makes them, the time is shared out by their letters."""
+        made, at, whole = [], 0, len(" ".join(self.sentences)) or 1
+        for sentence in self.sentences:
+            made.append((samples * at // whole, self.start + at, sentence))
+            at += len(sentence) + 1
+        return made
+
+
 @dataclass(eq=False)
 class _Speech:
     sentences: list[str]
@@ -380,7 +511,11 @@ class _Speech:
     speed: float
     speech_id: str = ""
     about: dict = field(default_factory=dict)  # which task this is about, for the window
-    audio: queue.Queue[tuple[np.ndarray, int] | None] = field(default_factory=queue.Queue)
+    reply: _Reply | None = None  # the reply this is a piece of
+    offset: int = 0  # letters of that reply before this piece
+    aloud: bool = False  # heard also while the voice is muted, because the owner asked for it
+    # A number stands before the sound of a voice: how many times stronger it plays, see `Evenness`.
+    audio: queue.Queue[tuple[np.ndarray, int] | Part | _Place | float | None] = field(default_factory=queue.Queue)
     cancelled: threading.Event = field(default_factory=threading.Event)
     synthesis_failed: bool = False
 
@@ -417,11 +552,55 @@ def louder(samples: np.ndarray, level: np.ndarray, times: float) -> np.ndarray:
     return np.clip(samples * gain, -1.0, 1.0).astype(np.float32)
 
 
+EVEN = 0.115  # how strong every voice speaks at 100%, on average over its words: about -20 LUFS
+EVEN_LEAST, EVEN_MOST = 0.6, 2.5  # no voice is changed more than this
+LEARN_SECONDS, LEARN_ENOUGH = 0.8, 60.0  # sound shorter than this says too little; more than this adds nothing
+
+
+class Evenness:
+    """Makes all voices about equally loud. By themselves they differ by 7 dB (measured on 25 December 2026), more than
+    twice as strong. How strong a voice speaks is learned from the sentences it makes; the loudness setting comes on top."""
+
+    def __init__(self) -> None:
+        self._known: dict[str, tuple[float, float]] = {}  # voice: the power of its words, and from how many seconds
+
+    def learn(self, voice: str, samples: np.ndarray, rate: int) -> None:
+        block = max(1, int(rate * 0.05))
+        count = len(samples) // block
+        if count == 0:
+            return
+        power = np.mean(np.square(samples[: count * block].reshape(count, block), dtype=np.float64), axis=1)
+        words = power[power > 0.1 * power.mean()]  # the pauses do not count
+        seconds = len(words) * 0.05
+        if seconds < LEARN_SECONDS or not words.mean() > 1e-6:
+            return
+        known, so_far = self._known.get(voice, (0.0, 0.0))
+        self._known[voice] = (known * so_far + float(words.mean()) * seconds) / (so_far + seconds), min(LEARN_ENOUGH, so_far + seconds)
+
+    def times(self, voice: str) -> float:
+        """How many times stronger this voice must play. A new one of voice_models is quiet, and plays before it is known."""
+        if voice not in self._known:
+            return 1.4 if voice_models.model_of(voice) is not None else 1.0
+        return min(EVEN_MOST, max(EVEN_LEAST, EVEN / math.sqrt(self._known[voice][0])))
+
+
 class Speaker:
+    memory: ModelMemory | None = None  # how long each engine stays loaded; without it all are on "automatic"
+    ready: ReadyPhrases | None = None
+    _voice, _speed = DEFAULT_VOICE, 1.0
+    _asked = ""  # the voice the text being made now was meant for, also while a fallback speaks
+    _omnivoice_until = 0.0  # time.monotonic() before which OmniVoice is not asked, because it was stuck
+    _at_work = 0  # texts being made right now
+    _now: _Speech | None = None
+    _small: dict[str, voice_models.Phonon | voice_models.Pocket] = {}  # the loaded ones of voice_models, by key
+    _resting: dict[str, float] = {}  # those that stopped or hung: time.monotonic() before which they are not asked
+    _sink: _Sink | None = None  # where the sentence being made now may be played from already
+
     def __init__(self, hub: EventHub | None = None) -> None:
         self.voice = DEFAULT_VOICE
         self.speed = 1.0
-        self.loudness = 1.0  # 1.0 is the voice model's own level, which is quiet next to music
+        self.loudness = 1.0  # 1.0 is the level all voices are brought to (`Evenness`), which is quiet next to music
+        self.evenness = Evenness()
         # Voice off: speech still plays, at volume 0, so switching it back on is heard at once.
         # Read for every small piece, and `loudness` is left as it is for when it comes back.
         self.muted = False
@@ -429,20 +608,29 @@ class Speaker:
         # "speak": out loud. "show": no sound, the text goes to `on_text` (for meetings). "both".
         self.output = "speak"
         # Called with the whole text when it should be shown, and what it is about: {"task", "mood", "message_id"}.
-        self.on_text = lambda text, about: None
+        self.on_text = lambda text, about, silent: None
         self.about: dict = {}  # the same, of the reply that is spoken now
         self.level = 0.0  # how strong the voice is right now, 0 to 1, also while it plays at volume 0
         self.speaking = False
+        self._now: _Speech | None = None  # what is played now
         self.on_talking = lambda talking: None  # called when sound starts and when it ends
+        # Called when a sentence begins to sound, with what the reply is about and where its words are in the shown text.
+        # Without a listener no places are kept, and no "speaking.sentence" is sent.
+        self.on_place: Callable[[dict, int, int, str], None] | None = None
         self._hub = hub if hub is not None else EventHub()
         # The Arabic voice that reads Arabic texts by itself, whatever voice is chosen. Empty: off.
         self.arabic_voice = ""
         self._kokoro: sherpa_onnx.OfflineTts | None = None
         self._supertonic: sherpa_onnx.OfflineTts | None = None
         self._omnivoice = OmniVoiceWorker()
+        self._small = {}
+        self._resting = {}
+        self._paces: dict[str, float] = {}  # how fast each of them made its last sentence, in seconds of sound a second
         self._texts: queue.Queue[_Speech] = queue.Queue()
         self._sounds: queue.Queue[_Speech] = queue.Queue()
         self._pending: set[_Speech] = set()
+        self._replies: dict[str, _Reply] = {}  # the ones that come in pieces, by the name their program gave them
+        self.ready = ReadyPhrases(self)
         self._lock = threading.Lock()
         self._engine = threading.Lock()  # one sentence is made at a time, whoever asks
         self._stream: sd.OutputStream | None = None  # the speaker that is open now
@@ -457,9 +645,54 @@ class Speaker:
         threading.Thread(target=self._play, name="speaker-play", daemon=True).start()
 
     @property
+    def voice(self) -> str:
+        return self._voice
+
+    @voice.setter
+    def voice(self, name: str) -> None:
+        self._voice = name
+        self._look_at_phrases()
+
+    @property
+    def speed(self) -> float:
+        return self._speed
+
+    @speed.setter
+    def speed(self, times: float) -> None:
+        self._speed = times
+        self._look_at_phrases()
+
+    def _look_at_phrases(self) -> None:
+        if self.ready is not None:
+            self.ready.look()
+
+    @property
     def busy(self) -> bool:
         """Talking, or about to: a reply is being made or played."""
         return bool(self._pending)
+
+    @property
+    def heard(self) -> bool:
+        """Whether what is played now has a sound: the voice is not muted, or the owner asked to hear this reply."""
+        now = self._now
+        return not self.muted or (now is not None and now.aloud)
+
+    @property
+    def coming(self) -> bool:
+        """A reply that is heard is being made or played, or waits in the queue."""
+        with self._lock:
+            return any(speech.aloud or not self.muted for speech in self._pending)
+
+    def hush(self) -> None:
+        """The owner muted the voice: that counts for a reply they had asked to hear too."""
+        with self._lock:
+            for speech in self._pending:
+                speech.aloud = False
+
+    @property
+    def making(self) -> bool:
+        """Some text is being turned into sound, also one that is not played."""
+        return self._at_work > 0
 
     @property
     def available(self) -> bool:
@@ -468,23 +701,33 @@ class Speaker:
     def say(
         self, text: str, interrupt: bool = False, *,
         voice: str | None = None, speed: float | None = None, speech_id: str | None = None, about: dict | None = None,
+        reply: str = "", show_only: bool = False, aloud: bool = False,
     ) -> int:
         """Queues `text` for speaking. With `interrupt`, cuts off what is being said now.
+
+        `reply` is the name of the reply this text is the next piece of: it is shown together with the pieces before
+        it, in the same voice, and is not spoken when that reply was stopped.
+        `show_only`: this text is shown without a sound, whatever the owner chose for replies.
+        `aloud`: this text is heard, also while replies are text only (then it is shown too) or the voice is muted.
 
         Returns the number of sentences queued.
         """
         sentences = split_sentences(text)
-        output = self.output
+        output = "show" if show_only else "both" if aloud and self.output == "show" else self.output
+        with self._lock:
+            if interrupt:
+                self._stop_locked()
+            whole = self._add_piece(reply, text) if reply and sentences else None
+        if whole is not None and whole.stopped:
+            return 0
+        shown = " ".join(split_sentences(whole.text) if whole is not None else sentences)
         if sentences and output in ("show", "both"):
             try:
-                self.on_text(" ".join(sentences), about or {})
+                self.on_text(shown, about or {}, output == "show")
             except Exception:
                 log.exception("could not show the text")
         if output == "show":
             # Nothing is played. Listeners still hear "started" and "finished", marked as shown.
-            with self._lock:
-                if interrupt:
-                    self._stop_locked()
             if sentences:
                 fields = {"speech_id": speech_id if speech_id is not None else uuid4().hex,
                           "voice": self.voice if voice is None else voice, "shown": True}
@@ -492,8 +735,8 @@ class Speaker:
                 self._hub.publish("speaking.finished", status="completed", **fields)
             return len(sentences)
         with self._lock:
-            if interrupt:
-                self._stop_locked()
+            if whole is not None and whole.stopped:
+                return 0  # a moment ago
             if sentences:
                 speech = _Speech(
                     sentences,
@@ -501,11 +744,30 @@ class Speaker:
                     self.speed if speed is None else speed,
                     speech_id if speech_id is not None else uuid4().hex,
                     about or {},
+                    whole,
+                    len(shown) - len(" ".join(sentences)),
+                    aloud,
                 )
                 self._pending.add(speech)
                 self._texts.put(speech)
                 self._sounds.put(speech)
         return len(sentences)
+
+    def _add_piece(self, name: str, text: str) -> _Reply:
+        """The reply called `name` with one more piece. Call with `_lock` held."""
+        now = time.monotonic()
+        self._replies = dict([(known, reply) for known, reply in self._replies.items()
+                              if known == name or now - reply.at < REPLY_KEPT_SECONDS][-MOST_REPLIES:])
+        reply = self._replies.setdefault(name, _Reply())
+        reply.at = now
+        if not reply.stopped:
+            reply.text = f"{reply.text} {text.strip()}".strip()
+        return reply
+
+    def so_far(self, reply: str) -> str:
+        """The text of a reply that comes in pieces, as far as it is here. Empty for a stopped or unknown one."""
+        known = self._replies.get(reply)
+        return "" if known is None or known.stopped else known.text
 
     def stop(self) -> None:
         """Stops speaking at once and forgets everything that was still waiting."""
@@ -513,6 +775,8 @@ class Speaker:
             self._stop_locked()
 
     def _stop_locked(self) -> None:
+        for reply in self._replies.values():
+            reply.stopped = True
         for speech in self._pending:
             speech.cancelled.set()
             speech.audio.put(None)  # wake playback if it is waiting for a sentence
@@ -529,6 +793,17 @@ class Speaker:
             self.on_talking(talking)
         except Exception:
             log.exception("the listener for talking failed")
+
+    def _tell_place(self, speech: _Speech, start: int, sentence: str) -> None:
+        """A sentence begins to sound. Not told while the voice is off: nobody hears it."""
+        if (self.muted and not speech.aloud) or self.on_place is None:
+            return
+        self._hub.publish("speaking.sentence", speech_id=speech.speech_id, message_id=speech.about.get("message_id", ""),
+                          text=sentence, start=start, end=start + len(sentence))
+        try:
+            self.on_place(speech.about, start, start + len(sentence), sentence)
+        except Exception:
+            log.exception("the listener for the place in the text failed")
 
     def swap_output(self, reload) -> None:
         """The speakers changed: close the old one, run `reload`, and go on with the new default.
@@ -582,17 +857,20 @@ class Speaker:
 
     def render(self, text: str, voice: str | None = None, speed: float | None = None) -> tuple[np.ndarray, int]:
         """Turns a whole text into one sound without playing it. Returns (samples, sample rate)."""
-        voice = self._reader(text, voice if voice in voice_names() else self.voice)
+        asked = voice if voice in voice_names() else self.voice
+        voice = self._reader(text, asked)
         speed = self.speed if speed is None else speed
         parts: list[np.ndarray] = []
         rate = 24000
-        for sentence in split_sentences(text):
-            with self._engine:
-                made = self._make_one(sentence, voice, speed)
-            if made is not None and len(made[0]):
-                parts.append(made[0])
-                rate = made[1]
-                parts.append(np.zeros(int(rate * 0.18), dtype=np.float32))  # a short breath between sentences
+        with self._working():
+            for sentence in split_sentences(text):
+                with self._engine:
+                    self._asked = asked
+                    made = self._make_one(sentence, voice, speed)
+                if made is not None and len(made[0]):
+                    parts.append(made[0])
+                    rate = made[1]
+                    parts.append(np.zeros(int(rate * 0.18), dtype=np.float32))  # a short breath between sentences
         if not parts:
             raise ValueError("there is no text to speak")
         return np.concatenate(parts[:-1]), rate
@@ -600,16 +878,113 @@ class Speaker:
     def warm_up(self) -> None:
         """Loads the selected voice's engine ahead of time, so the first reply is not slow."""
         self._texts.put(_Speech([""], self.voice, 1.0))
+        self.warm_up_arabic()
+
+    def warm_up_arabic(self) -> None:
+        """Starts the voice for Arabic text too, when it is one that loads by itself while other voices speak."""
+        model = voice_models.model_of(self.arabic_voice)
+        if model is not None and model.arabic and installed(self.arabic_voice):
+            threading.Thread(target=self._load_ahead, args=(lambda: self._load_small(model),), name="arabic-voice", daemon=True).start()
 
     def close(self) -> None:
         self.stop()
         self._omnivoice.close()
+        for engine in list(self._small.values()):
+            engine.close()
+
+    # ---- what is in memory ----
+
+    def keep_in(self, memory: ModelMemory) -> None:
+        """From now on `memory` decides how long the engines stay loaded."""
+        self.memory = memory
+        self._omnivoice.make_room = lambda: memory.make_room("omnivoice")
+        self._omnivoice.on_change = memory.changed
+        if kokoro_available():
+            memory.register("kokoro", Holder(lambda: self._load_ahead(self._load_kokoro), lambda: self._free(self._drop_kokoro),
+                                             lambda: self._kokoro is not None))
+        if supertonic_available():
+            memory.register("supertonic", Holder(lambda: self._load_ahead(self._load_supertonic),
+                                                 lambda: self._free(self._drop_supertonic), lambda: self._supertonic is not None))
+        for model in voice_models.installed_models():
+            memory.register(model.key, Holder(lambda model=model: self._load_ahead(lambda: self._load_small(model)),
+                                              lambda key=model.key: self._free(lambda: self._drop_small(key)),
+                                              lambda key=model.key: self._small_loaded(key)))
+        if omnivoice_available():
+            memory.register("omnivoice", Holder(self._begin_omnivoice, lambda: self._free(self._omnivoice.close),
+                                                lambda: self._omnivoice.loaded, lambda: self._omnivoice.loading))
+
+    def chosen_engines(self) -> set[str]:
+        """The engine of the chosen voice, and of the voice that was asked for last."""
+        return {key for key, prefix in ENGINES.items() if self.voice.startswith(prefix) or self._asked.startswith(prefix)}
+
+    def _load_ahead(self, load: Callable[[], object]) -> bool:
+        with self._engine:
+            load()
+        return True
+
+    def _begin_omnivoice(self) -> bool:
+        self.try_omnivoice()
+        self._omnivoice.begin()
+        return True
+
+    def try_omnivoice(self) -> None:
+        """The owner chose or loaded OmniVoice: ask it again, also when it was stuck a moment ago."""
+        self._omnivoice_until = 0.0
+
+    def _free(self, drop: Callable[[], None]) -> bool:
+        """Unloads an engine, unless a text is being made."""
+        if self._at_work or not self._texts.empty() or not self._engine.acquire(blocking=False):
+            return False
+        try:
+            drop()
+        finally:
+            self._engine.release()
+        return True
+
+    @contextlib.contextmanager
+    def _working(self):
+        with self._lock:
+            self._at_work += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._at_work -= 1
+
+    def _loading(self, key: str):
+        return self.memory.loading(key) if self.memory is not None else contextlib.nullcontext()
+
+    def _was_used(self, key: str) -> None:
+        if self.memory is not None:
+            self.memory.used(key)
+
+    def _automatic(self, key: str) -> bool:
+        """Whether an engine makes room for the next voice by itself, as opposed to a time the owner chose."""
+        return self.memory is None or self.memory.keep(key) == model_memory.AUTO
 
     # ---- making thread ----
 
+    def _load_on(self, key: str, load: Callable[[str], object]) -> object:
+        """Loads a model with `load(place)`, on the processor or the graphics card as the owner chose."""
+        return load(PROCESSOR) if self.memory is None else self.memory.load_on(key, load)
+
+    def _generate(self, key: str, load: Callable[[], sherpa_onnx.OfflineTts], drop: Callable[[], None],
+                  make: Callable[[sherpa_onnx.OfflineTts], sherpa_onnx.GeneratedAudio]) -> tuple[np.ndarray, int]:
+        """One sentence from a model of the speech library. When the graphics card fails, the processor makes it."""
+        try:
+            audio = make(load())
+        except Exception:
+            if self.memory is None or not self.memory.card_failed(key):
+                raise
+            log.exception("%s failed on the graphics card: going on with the processor", key)
+            drop()
+            audio = make(load())
+        self._was_used(key)
+        return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
+
     def _load_kokoro(self) -> sherpa_onnx.OfflineTts:
         if self._kokoro is None:
-            config = sherpa_onnx.OfflineTtsConfig(
+            config = lambda place: sherpa_onnx.OfflineTtsConfig(
                 model=sherpa_onnx.OfflineTtsModelConfig(
                     kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
                         model=str(KOKORO_DIR / "model.onnx"),
@@ -620,63 +995,148 @@ class Speaker:
                         lexicon=f"{KOKORO_DIR / 'lexicon-us-en.txt'},{KOKORO_DIR / 'lexicon-zh.txt'}",
                     ),
                     num_threads=4,
+                    provider=provider(place),
                 )
             )
-            self._kokoro = sherpa_onnx.OfflineTts(config)
-            self._kokoro.generate("Ready.", sid=3, speed=1.0)  # the first run is slow; do it now
+
+            def load(place: str) -> sherpa_onnx.OfflineTts:
+                kokoro = sherpa_onnx.OfflineTts(config(place))
+                kokoro.generate("Ready.", sid=3, speed=1.0)  # the first run is slow; do it now
+                return kokoro
+
+            with self._loading("kokoro"):
+                self._kokoro = self._load_on("kokoro", load)
             log.info("Kokoro voice model loaded")
         return self._kokoro
 
     def _unload_kokoro(self) -> None:
         """Frees Kokoro's memory while another source speaks. It loads again when it is picked."""
+        if self._automatic("kokoro"):
+            self._drop_kokoro()
+
+    def _drop_kokoro(self) -> None:
         if self._kokoro is not None:
             self._kokoro = None
             log.info("Kokoro voice model unloaded")
+            if self.memory is not None:
+                self.memory.changed()
 
     def _load_supertonic(self) -> sherpa_onnx.OfflineTts:
         if self._supertonic is None:
             files = dict(zip(("duration_predictor", "text_encoder", "vector_estimator", "vocoder", "tts_json",
                               "unicode_indexer", "voice_style"), (str(SUPERTONIC_DIR / file) for file in SUPERTONIC_FILES)))
-            self._supertonic = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
-                supertonic=sherpa_onnx.OfflineTtsSupertonicModelConfig(**files), num_threads=4)))
+            with self._loading("supertonic"):
+                self._supertonic = self._load_on("supertonic", lambda place: sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(
+                    model=sherpa_onnx.OfflineTtsModelConfig(supertonic=sherpa_onnx.OfflineTtsSupertonicModelConfig(**files),
+                                                            num_threads=4, provider=provider(place)))))
             log.info("Supertonic voice model loaded")
         return self._supertonic
 
     def _unload_supertonic(self) -> None:
+        if self._automatic("supertonic"):
+            self._drop_supertonic()
+
+    def _drop_supertonic(self) -> None:
         if self._supertonic is not None:
             self._supertonic = None
             log.info("Supertonic voice model unloaded")
+            if self.memory is not None:
+                self.memory.changed()
+
+    def _small_loaded(self, key: str) -> bool:
+        engine = self._small.get(key)
+        return engine is not None and engine.running
+
+    def _load_small(self, model: voice_models.VoiceModel) -> voice_models.Phonon | voice_models.Pocket | voice_models.tinyvoca.TinyVoca:
+        """Phonon, a size of Pocket TTS, or Tiny Voca."""
+        if not self._small_loaded(model.key):
+            with self._loading(model.key):
+                self._small[model.key] = model.start()
+            log.info("%s voice model loaded", model.source)
+        return self._small[model.key]
+
+    def _unload_small(self, but: str = "") -> None:
+        """Frees the ones on "automatic" when another voice speaks. Not the one of the chosen voice, nor of the voice for
+        Arabic text: they speak again soon."""
+        for model in voice_models.VOICE_MODELS:
+            if (model.key != but and self._automatic(model.key) and not self.voice.startswith(model.prefix)
+                    and not self.arabic_voice.startswith(model.prefix)):
+                self._drop_small(model.key)
+
+    def _drop_small(self, key: str) -> None:
+        if key in self._small:
+            self._small.pop(key).close()
+            log.info("%s was unloaded", key)
+            if self.memory is not None:
+                self.memory.changed()
+
+    def _make_small(self, sentence: str, model: voice_models.VoiceModel, name: str, speed: float) -> tuple[np.ndarray, int]:
+        """One sentence with a voice of voice_models. With a `_sink`, it plays from there while it is being made."""
+        sink = self._sink
+        pieces = voice_models.Pieces(len(sentence), self._paces.get(model.key, 3.0))
+        making = self._load_small(model).stream(sentence, model.voices()[name], speed)
+        try:
+            with contextlib.closing(making):
+                for part in making:
+                    ready = pieces.add(part)
+                    if sink is not None:
+                        if not sink.open:
+                            break
+                        if ready is not None:
+                            sink.put(*ready)
+        except voice_models.tinyvoca.CannotSay:
+            raise  # only this text
+        except Exception:
+            self._drop_small(model.key)  # it starts afresh the next time
+            if model.arabic:
+                self._resting[model.key] = time.monotonic() + ARABIC_HOLD_SECONDS
+            raise
+        self._paces[model.key] = pieces.pace
+        ready = pieces.end()
+        if sink is not None and sink.open and ready is not None:
+            sink.put(*ready)
+        self._was_used(model.key)
+        return pieces.sound, voice_models.RATE
 
     def _reader(self, text: str, voice: str) -> str:
         """The voice that reads `text`: `voice`, or the Arabic voice for Arabic text when that is switched on."""
-        if self.arabic_voice and is_arabic(text) and not reads_arabic(voice) and self._usable(self.arabic_voice):
-            return self.arabic_voice
+        if self.arabic_voice and is_arabic(text) and not reads_arabic(voice):
+            return next(filter(self._usable, (self.arabic_voice, arabic_stand_in(self.arabic_voice))), voice)
         return voice
 
     def _make_with(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
         """Turns one sentence into sound with exactly `voice`. Raises when it cannot. An empty sentence only loads the engine."""
         if voice.startswith(OMNIVOICE) and voice[len(OMNIVOICE):] in OMNIVOICE_VOICES and omnivoice_available():
-            self._unload_kokoro()
-            self._unload_supertonic()
             name, instruct = OMNIVOICE_VOICES[voice[len(OMNIVOICE):]]
-            made = self._omnivoice.make(sentence or "Ready.", name, instruct, speed)
-            return made if sentence else None
-        # OmniVoice is not needed for the other sources, so free the graphics card.
-        self._omnivoice.close()
+            if not sentence:
+                self._omnivoice.begin()  # it loads by itself, and other voices can speak meanwhile
+                return None
+            made = self._omnivoice.make(sentence, name, instruct, speed)
+            self._was_used("omnivoice")
+            self._unload_kokoro()  # only once OmniVoice works, so a fallback is ready while it does not
+            self._unload_supertonic()
+            self._unload_small()
+            return made
+        # OmniVoice is not needed for the other sources, so free the graphics card. Not when this voice only
+        # stands in for it: the next text asks for it again, and loading takes half a minute.
+        if self._automatic("omnivoice") and not self._asked.startswith(OMNIVOICE):
+            self._omnivoice.close()
+        small = voice_models.model_of(voice)
+        if small is not None:
+            # Kokoro stays: it is the usual voice, and the fallback.
+            self._unload_small(but=small.key)
+            if not self.arabic_voice.startswith(SUPERTONIC):
+                self._unload_supertonic()
+            if not sentence:
+                self._load_small(small)
+                return None
+            return self._make_small(sentence, small, voice[len(small.prefix):], speed)
         if voice.startswith(SUPERTONIC) and voice[len(SUPERTONIC):] in SUPERTONIC_VOICES and supertonic_available():
-            tts = self._load_supertonic()
+            self._load_supertonic()
+            self._unload_small()
             if not self.voice.startswith(KOKORO):
                 self._unload_kokoro()  # with a Kokoro voice chosen, only this Arabic text is read here
-            if not sentence:
-                return None
-            wanted = sherpa_onnx.GenerationConfig()
-            wanted.sid = SUPERTONIC_VOICES[voice[len(SUPERTONIC):]]
-            wanted.speed = speed
-            wanted.num_steps = SUPERTONIC_STEPS
-            arabic = bool(ARABIC_LETTER.search(sentence))
-            wanted.extra = {"lang": "ar" if arabic else "en"}  # `extra["lang"] = ...` would change only a copy
-            audio = tts.generate(spell_numbers(sentence) if arabic else sentence, wanted)
-            return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
+            return self._make_supertonic(sentence, voice, speed) if sentence else None
         if not self.arabic_voice.startswith(SUPERTONIC):
             self._unload_supertonic()  # otherwise it stays ready for the next Arabic text
         if is_groq_voice(voice):
@@ -685,16 +1145,29 @@ class Speaker:
             source, name = split_voice(voice)
             made = groq.speak(sentence, source, name)
             self._unload_kokoro()  # only once Groq works; while it fails, Kokoro stays ready for a fallback
+            self._unload_small()
             return made
         if voice.startswith(WINDOWS) and voice[len(WINDOWS):] in windows_voices():
             self._unload_kokoro()
+            self._unload_small()
             return windows_speech(sentence, windows_voices()[voice[len(WINDOWS):]], speed) if sentence else None
-        tts = self._load_kokoro()
-        if not sentence:
-            return None
+        self._load_kokoro()
+        self._unload_small()
+        return self._make_kokoro(sentence, voice, speed) if sentence else None
+
+    def _make_supertonic(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int]:
+        wanted = sherpa_onnx.GenerationConfig()
+        wanted.sid = SUPERTONIC_VOICES[voice[len(SUPERTONIC):]]
+        wanted.speed = speed
+        wanted.num_steps = SUPERTONIC_STEPS
+        arabic = bool(ARABIC_LETTER.search(sentence))
+        wanted.extra = {"lang": "ar" if arabic else "en"}  # `extra["lang"] = ...` would change only a copy
+        text = spell_numbers(sentence) if arabic else sentence
+        return self._generate("supertonic", self._load_supertonic, self._drop_supertonic, lambda tts: tts.generate(text, wanted))
+
+    def _make_kokoro(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int]:
         voice_id = KOKORO_VOICES.get(voice[len(KOKORO):], KOKORO_VOICES["Bella (American, female)"])
-        audio = tts.generate(sentence, sid=voice_id, speed=speed)
-        return np.asarray(audio.samples, dtype=np.float32), audio.sample_rate
+        return self._generate("kokoro", self._load_kokoro, self._drop_kokoro, lambda tts: tts.generate(sentence, sid=voice_id, speed=speed))
 
     def _make_one(self, sentence: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
         """Turns one sentence into sound: with `voice`, or the next usable voice of the chain when it fails.
@@ -702,7 +1175,7 @@ class Speaker:
         `last_voice` tells which voice made it.
         """
         error: Exception | None = None
-        for candidate in self._candidates(voice):
+        for candidate in self._candidates(voice, sentence):
             if not self._usable(candidate):
                 continue
             try:
@@ -716,6 +1189,12 @@ class Speaker:
                     log.warning("Groq failed (%s): Groq is not asked for %d minutes", failure, round(hold / 60))
                 else:
                     log.warning("%s failed (%s): trying the next voice", candidate, failure)
+                    if candidate.startswith(OMNIVOICE) and not isinstance(failure, StillLoading):
+                        if isinstance(failure, TimeoutError):
+                            self._omnivoice_until = time.monotonic() + OMNIVOICE_HOLD_SECONDS
+                            log.warning("OmniVoice is not asked for %d minutes", OMNIVOICE_HOLD_SECONDS // 60)
+                        if self.memory is not None:
+                            self.memory.failed("omnivoice", str(failure))
                 continue
             if sentence:  # warming up an engine says nothing about the voice in use
                 self._used(candidate)
@@ -724,17 +1203,52 @@ class Speaker:
             raise error
         raise RuntimeError(f"no voice can be used: {voice} and the fallbacks are all unavailable")
 
-    def _candidates(self, voice: str) -> list[str]:
-        """The asked-for voice, then the fallback chain in order. Only the voice itself with fallbacks off."""
-        if not self.fallback:
-            return [voice]
-        return [voice] + [other for other in self.chain if other != voice]
+    def _candidates(self, voice: str, sentence: str = "") -> list[str]:
+        """The asked-for voice, then the fallback chain in order. Only the voice itself with fallbacks off.
+
+        For Arabic text Supertonic comes right after another Arabic voice, whatever is chosen: the voices of the chain
+        usually cannot read it, and the owner must hear the answer.
+        """
+        first = [voice]
+        if is_arabic(sentence) and reads_arabic(voice) and not voice.startswith(SUPERTONIC):
+            first.append(arabic_stand_in(voice))
+        return first + [other for other in self.chain if other not in first] if self.fallback else first
 
     def _usable(self, voice: str) -> bool:
-        """Can be tried now: installed here, and for Groq not on hold after a failure."""
+        """Can be tried now: installed here, and not on hold after a failure."""
         if is_groq_voice(voice) and time.monotonic() < self._groq_until:
             return False
+        if voice.startswith(OMNIVOICE) and time.monotonic() < self._omnivoice_until and self.fallback:
+            return False
+        small = voice_models.model_of(voice)
+        if small is not None and time.monotonic() < self._resting.get(small.key, 0) and supertonic_available():
+            return False
         return installed(voice)
+
+    def make_ahead(self, text: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
+        """One short text with exactly `voice`, when its model is in memory and no reply waits. Loads nothing and
+        unloads nothing.
+
+        Not for Groq, which would get the text and cost money, and not for OmniVoice, which needs the graphics card for
+        5 to 16 seconds.
+        """
+        with self._working(), self._engine:
+            made = None if self._pending else self._make_if_loaded(text, voice, speed)
+        if made is not None:
+            self.evenness.learn(voice, *made)
+        return made
+
+    def _make_if_loaded(self, text: str, voice: str, speed: float) -> tuple[np.ndarray, int] | None:
+        small = voice_models.model_of(voice)
+        if small is not None:
+            return self._make_small(text, small, voice[len(small.prefix):], speed) if self._small_loaded(small.key) else None
+        if voice.startswith(SUPERTONIC):
+            return self._make_supertonic(text, voice, speed) if self._supertonic is not None else None
+        if voice.startswith(KOKORO):
+            return self._make_kokoro(text, voice, speed) if self._kokoro is not None else None
+        if voice.startswith(WINDOWS) and voice[len(WINDOWS):] in windows_voices():
+            return windows_speech(text, windows_voices()[voice[len(WINDOWS):]], speed)
+        return None
 
     def _used(self, voice: str) -> None:
         self.last_voice = voice
@@ -763,6 +1277,19 @@ class Speaker:
                 return candidate
         return voice
 
+    def reads(self, text: str, voice: str) -> str:
+        """The voice that really reads `text` when `voice` is asked for."""
+        return self._voice_for(self._reader(text, voice))
+
+    def _first_voice(self, speech: _Speech) -> str:
+        """The voice a speech starts with. The pieces of one reply keep the voice of the first, as long as it can read them.
+        The voice that only reads the Arabic text of another voice gives the next English piece back to it."""
+        text, reply = " ".join(speech.sentences), speech.reply
+        lent = reply is not None and reads_arabic(reply.voice) and not reads_arabic(speech.voice) and not is_arabic(text)
+        if reply is not None and not lent and reply.voice and self._usable(reply.voice) and self._reader(text, reply.voice) == reply.voice:
+            return reply.voice
+        return self.reads(text, speech.voice)
+
     @staticmethod
     def _pieces(speech: _Speech, voice: str) -> list[str]:
         """What is made at a time: whole sentences, or for a Groq voice several joined together."""
@@ -775,24 +1302,60 @@ class Speaker:
         # Runs ahead of playback: while one piece plays, the next ones are being made.
         while True:
             speech = self._texts.get()
-            voice = self._voice_for(self._reader(" ".join(speech.sentences), speech.voice))
-            for sentence in self._pieces(speech, voice):
-                try:
-                    with self._engine:
-                        if speech.cancelled.is_set():
-                            break
-                        made = self._make_one(sentence, voice, speech.speed)
-                        if sentence:
-                            voice = self.last_voice  # a fallback took over: the rest of the reply keeps it
-                except Exception:
-                    log.exception("could not make speech")
-                    made = None
-                if sentence:
-                    if made is not None and len(made[0]):
-                        speech.audio.put(made)
-                    else:
-                        speech.synthesis_failed = True
+            with self._working():
+                self._make_speech(speech)
             speech.audio.put(None)
+            self._look_at_phrases()  # the model of the voice is in memory now
+
+    def _mark(self, speech: _Speech, start: int, sentences: list[str]) -> None:
+        if self.on_place is not None:
+            speech.audio.put(_Place(sentences, start))
+
+    def _make_speech(self, speech: _Speech) -> None:
+        voice = self._first_voice(speech)
+        ready = self.ready.find(" ".join(speech.sentences), voice, speech.speed)
+        if ready is not None:
+            self._mark(speech, speech.offset, speech.sentences)
+            speech.audio.put(self.evenness.times(voice))
+            speech.audio.put(ready)
+            speech.audio.put(None)
+            self._used(voice)
+            if speech.reply is not None:
+                speech.reply.voice = voice
+            speech = _Speech([""], speech.voice, speech.speed, cancelled=speech.cancelled)  # load the voice for what comes next
+        at = speech.offset
+        for sentence in self._pieces(speech, voice):
+            sink = _Sink(speech)
+            if sentence:
+                self._mark(speech, at, split_sentences(sentence))
+                at += len(sentence) + 1
+            try:
+                with self._engine:
+                    if speech.cancelled.is_set():
+                        break
+                    self._asked = speech.voice
+                    self._sink = sink
+                    if sentence:
+                        speech.audio.put(self.evenness.times(voice))  # for a voice that plays while it is made
+                    try:
+                        made = self._make_one(sentence, voice, speech.speed)
+                    finally:
+                        self._sink = None
+                    if sentence:
+                        voice = self.last_voice  # a fallback took over: the rest of the reply keeps it
+                        if speech.reply is not None:
+                            speech.reply.voice = voice
+            except Exception:
+                log.exception("could not make speech")
+                made = None
+            if sentence:
+                if made is not None and len(made[0]):
+                    self.evenness.learn(voice, *made)
+                    if not (sink.used and voice_models.model_of(voice) is not None):  # else it is there already
+                        speech.audio.put(self.evenness.times(voice))
+                        speech.audio.put(made)
+                else:
+                    speech.synthesis_failed = True
 
     # ---- playing thread ----
 
@@ -829,30 +1392,48 @@ class Speaker:
         started = False
         status = "completed"
         fields = {"speech_id": speech.speech_id, "voice": speech.voice}
+        top = 0.0
+        even = 1.0
+        place: _Place | None = None
+        parts: list[tuple[int, int, str]] = []  # the sentences of this sound that did not begin yet
         try:
             while not speech.cancelled.is_set():
                 made = speech.audio.get()
                 if made is None:
                     break
-                samples, rate = made
+                if isinstance(made, _Place):
+                    place = made  # told when its sound begins
+                    continue
+                if isinstance(made, float):
+                    even = made
+                    continue
+                samples, rate = (made.samples, made.rate) if isinstance(made, Part) else made
                 if not started:
                     with self._lock:
                         if speech.cancelled.is_set():
                             break
                         started = self.speaking = True
                         self._hub.publish("speaking.started", **fields)
-                    self.about = speech.about
+                    self.about, self._now = speech.about, speech
                     self._tell(True)
-                level = strength(samples, rate)
-                top = 0.45 * float(level.max(initial=0.0))
+                if place is not None:
+                    parts, place = place.parts(len(samples)), None
+                if isinstance(made, Part):
+                    level = made.level
+                    top = max(top, 0.45 * float(level.max(initial=0.0)))
+                else:
+                    level = strength(samples, rate)
+                    top = 0.45 * float(level.max(initial=0.0))
                 for offset in range(0, len(samples), CHUNK):
                     if speech.cancelled.is_set():
                         break
+                    while parts and parts[0][0] < offset + CHUNK:
+                        self._tell_place(speech, *parts.pop(0)[1:])
                     piece = slice(offset, offset + CHUNK)
-                    sound = louder(samples[piece], level[piece], self.loudness)
+                    sound = louder(samples[piece], level[piece], self.loudness * even)
                     # Against the voice's own strongest part, so a quiet voice moves the window as much as a loud one.
                     self.level = min(1.0, float(np.sqrt(np.mean(samples[piece] ** 2))) / top) if top else 0.0
-                    self._write(np.zeros_like(sound) if self.muted else sound, rate)
+                    self._write(sound if speech.aloud or not self.muted else np.zeros_like(sound), rate)
             if speech.synthesis_failed:
                 status = "failed"
         except Exception:
@@ -874,5 +1455,6 @@ class Speaker:
                     self._hub.publish("speaking.finished", status=status, **fields)
                 if status == "failed":
                     speech.cancelled.set()  # stop making any remaining sentences for this output
+            self._now = None
             if started:
                 self._tell(False)

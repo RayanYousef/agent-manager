@@ -29,6 +29,15 @@ def call(job: Callable[[], Any], timeout: float = 5.0) -> Any:
     return box.get("result")
 
 
+def later(job: Callable[[], Any]) -> None:
+    """Runs `job` on the sound thread without waiting for it: for the window's thread, which must never stand still.
+
+    Jobs run in the order they were given, also with those of `call`. The job must catch its own errors.
+    """
+    _ensure_thread()
+    _jobs.put((job, {}, threading.Event()))
+
+
 def _ensure_thread() -> None:
     global _thread
     with _started:

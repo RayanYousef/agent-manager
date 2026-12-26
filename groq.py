@@ -147,7 +147,7 @@ def has_key() -> bool:
 def _send(path: str, body: bytes, content_type: str, timeout: float) -> bytes:
     key = read_key()
     if not key:
-        raise GroqError("no Groq key is saved. Add it on the Models page.")
+        raise GroqError("no Groq key is saved. Add it under Setup.")
     request = urllib.request.Request(
         ADDRESS + path, data=body,
         headers={"Authorization": f"Bearer {key}", "Content-Type": content_type, "User-Agent": AGENT},
@@ -162,7 +162,7 @@ def _send(path: str, body: bytes, content_type: str, timeout: float) -> bytes:
         except Exception:
             detail = detail[:200]
         if error.code == 401:
-            raise GroqError("Groq did not accept the key. Check it on the Models page.") from None
+            raise GroqError("Groq did not accept the key. Check it under Setup.") from None
         if error.code == 429:
             wait = retry_seconds(str(detail), error.headers.get("retry-after") if error.headers else None)
             raise GroqLimit(f"Groq answered 429: {detail}", wait) from None

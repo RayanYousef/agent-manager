@@ -123,6 +123,8 @@ WHISPER_LANGUAGES = (
 )
 SENSE_LANGUAGES = (("en", "English"), (AUTO, "Automatic"), ("zh", "Chinese (Mandarin)"), ("yue", "Cantonese"),
                    ("ja", "Japanese"), ("ko", "Korean"))
+COHERE_LANGUAGES = tuple(pair for pair in WHISPER_LANGUAGES if pair[0] in
+                         ("en", "ar", AUTO, "zh", "nl", "fr", "de", "it", "ja", "ko", "pl", "pt", "es"))
 WORDS_HINT = "AcmeLabs, Kubernetes, Hubstaff"
 
 # Finding the speech in the sound is done by Voice Hub itself (Silero), the same way for every model.
@@ -132,7 +134,7 @@ LISTENING_OPTIONS = (
            0.5, low=0.2, high=0.9, step=0.05, group=LISTENING),
     Option("pause_seconds", "Pause that ends a sentence",
            "Longer keeps more words together, which helps the model, but text comes later. No cost.",
-           0.45, low=0.2, high=2.0, step=0.05, unit=" s", group=LISTENING),
+           1.0, low=0.2, high=2.0, step=0.05, unit=" s", group=LISTENING),
 )
 
 
@@ -145,7 +147,7 @@ WHISPER_OPTIONS = (
     Option("language", "Language you speak",
            "Pick Arabic for Arabic with some English words. Automatic listens first, which adds about 2 seconds a sentence.",
            "en", choices=WHISPER_LANGUAGES),
-    Option("words", "Words to expect",
+    Option("words", "Extra words for this model",
            "Names and terms it should spell your way. A short list is best: a long one can put in words you did not say.",
            "", hint=WORDS_HINT),
     Option("beam_size", "Search width",
@@ -181,7 +183,7 @@ SENSE_OPTIONS = (
     threads_option(),
 )
 PARAKEET_OPTIONS = (
-    Option("words", "Words to expect",
+    Option("words", "Extra words for this model",
            "Names and terms it should spell your way, in English letters. Uses a wider search, so it is slightly slower.",
            "", hint=WORDS_HINT, reloads=True),
     Option("beam_size", "Search width",
@@ -196,11 +198,21 @@ PARAKEET_OPTIONS = (
            0.0, low=0.0, high=4.0, step=0.5, zero="Off", group=ADVANCED, reloads=True),
     threads_option(),
 )
+COHERE_OPTIONS = (
+    Option("language", "Language you speak",
+           "English is the best choice for English with an accent. Automatic also takes Arabic, and both in one sentence.",
+           "en", choices=COHERE_LANGUAGES),
+    Option("no_fillers", "Leave out “uh” and “um”", "Off writes every one you say. No cost.", True),
+    *LISTENING_OPTIONS,
+)
+# The same options, but this model is there for Arabic and for both languages in one sentence.
+COHERE_LARGE_OPTIONS = (replace(COHERE_OPTIONS[0], default=AUTO, note="Automatic takes Arabic, English, and both in one sentence."),
+                        *COHERE_OPTIONS[1:])
 GROQ_OPTIONS = (
     Option("language", "Language you speak",
            "Pick Arabic for Arabic with some English words. Automatic lets Groq find out by itself.",
            "en", choices=WHISPER_LANGUAGES),
-    Option("words", "Words to expect",
+    Option("words", "Extra words for this model",
            "Names and terms it should spell your way. They are sent to Groq with each recording.",
            "", hint=WORDS_HINT),
     *LISTENING_OPTIONS,

@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -25,12 +26,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-import sherpa_onnx
 
+import cohere
 import groq
 import speech_options
 from assistant_board import expected
-from speech_options import EGYPTIAN_OPTIONS, GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS, WHISPER_OPTIONS, Option
+from model_memory import AUTO, BUILT_IN, CARD, MODELS, ModelMemory
+from speech_library import provider, sherpa_onnx
+from speech_options import COHERE_LARGE_OPTIONS, COHERE_OPTIONS, EGYPTIAN_OPTIONS, GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS, WHISPER_OPTIONS, Option
 
 SAMPLE_RATE = 16000
 MAX_SENTENCE_SECONDS = 120
@@ -53,6 +56,8 @@ def model_root() -> Path:
 
 WHISPER = "Whisper large v3 turbo (slow, uses the graphics card)"
 WHISPER_EGYPTIAN = "Whisper Egyptian (Arabic with English, graphics card)"
+COHERE_NANO = "Cohere Transcribe Nano (accented English)"
+COHERE_LARGE = "Cohere Transcribe large (Arabic or mixed with English)"
 
 
 @dataclass(frozen=True)
@@ -60,11 +65,12 @@ class SpeechModel:
     """Everything the app knows about one speech model. The window shows `note` and `options`."""
 
     key: str  # its name in settings.json; it never changes, also when the name shown does
-    engine: str  # what runs it: "sense-voice", "parakeet", "whisper" (the helper program) or "groq"
+    engine: str  # what runs it: "sense-voice", "parakeet", "whisper" or "cohere" (each with a helper program), or "groq"
     folder: str = ""
     files: tuple[str, ...] = ()
     options: tuple[Option, ...] = ()
     note: str = ""
+    cost: str = ""  # what choosing it costs, shown in the list of models
 
 
 # The speech models the app can use, by the name shown in the window. A new model needs only an entry here.
@@ -76,9 +82,17 @@ SPEECH_MODELS = {
         "parakeet-tdt-v2", "parakeet", "parakeet-tdt-v2",
         ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"), PARAKEET_OPTIONS,
         "Understands English only, so there is no language to choose."),
+    COHERE_NANO: SpeechModel(
+        "cohere-nano", "cohere", "cohere-transcribe-2-nano", ("cohere-transcribe-2.0-nano-Q5_K_M.gguf",), COHERE_OPTIONS,
+        "The best one here for English with an accent. It cannot be given words to expect.",
+        "Takes about 0.4 GB of the graphics card, and 0.2 seconds for 10 seconds of speech."),
+    COHERE_LARGE: SpeechModel(
+        "cohere-large", "cohere", "cohere-transcribe-2", ("cohere-transcribe-2.0-Q5_K_M.gguf",), COHERE_LARGE_OPTIONS,
+        "The best one here for Arabic, and for Arabic and English in one sentence. It cannot be given words to expect.",
+        "Takes about 1.7 GB of the graphics card while it is chosen, and about a second for 10 seconds of speech."),
     WHISPER: SpeechModel(
         "whisper-large-v3-turbo", "whisper", "whisper-large-v3-turbo", ("ggml-large-v3-turbo.bin",), WHISPER_OPTIONS,
-        "Runs on the graphics card and has the most settings. All of them work without loading it again."),
+        "It has the most settings. All of them work without loading it again."),
     WHISPER_EGYPTIAN: SpeechModel(
         "whisper-turbo-egyptian", "whisper", "whisper-turbo-egyptian", ("ggml-large-v3-turbo-egyptian.bin",),
         EGYPTIAN_OPTIONS,
@@ -102,6 +116,7 @@ def speech_models() -> list[str]:
         for name, model in SPEECH_MODELS.items()
         if all((root / model.folder / file).is_file() for file in model.files)
         and (model.engine != "whisper" or WHISPER_PROGRAM.is_file())
+        and (model.engine != "cohere" or cohere.installed())
     ]
 
 
@@ -115,14 +130,15 @@ def chain_speech_models() -> list[str]:
 
 
 def default_speech_chain() -> list[str]:
-    """Without a chain in the settings: the first local model, as before there was a chain (Whisper last)."""
-    local = [name for name in local_speech_models() if SPEECH_MODELS[name].engine != "whisper"] or local_speech_models()
+    """Without a chain in the settings: the first local model that needs no graphics, so it always works."""
+    local = [name for name in local_speech_models() if SPEECH_MODELS[name].engine not in ("whisper", "cohere")] or local_speech_models()
     return local[:1]
 
 
 # After Groq refuses for its limit it is not asked again for this long at least; 2 minutes after other failures.
 GROQ_LIMIT_HOLD_SECONDS = 30 * 60
 GROQ_FAILURE_HOLD_SECONDS = 2 * 60
+REST_SECONDS = 60  # a model that could not be loaded is tried again at the first recording after this long
 
 
 def app_folder() -> Path:
@@ -209,7 +225,7 @@ class WhisperHelper:
     format of that program, so the app talks to it over a local address.
     """
 
-    def __init__(self, model: Path, threads: int) -> None:
+    def __init__(self, model: Path, threads: int, on_card: bool = True) -> None:
         if not WHISPER_PROGRAM.is_file():
             raise FileNotFoundError(f"The Whisper program is missing: {WHISPER_PROGRAM}")
         with socket.socket() as probe:
@@ -218,7 +234,8 @@ class WhisperHelper:
         self._address = f"http://127.0.0.1:{port}"
         self._log = open(app_folder() / "whisper.log", "w", encoding="utf-8", errors="replace")
         self._process = subprocess.Popen(
-            [str(WHISPER_PROGRAM), "-m", str(model), "-l", "en", "--host", "127.0.0.1", "--port", str(port), "-t", str(threads)],
+            [str(WHISPER_PROGRAM), "-m", str(model), "-l", "en", "--host", "127.0.0.1", "--port", str(port), "-t", str(threads),
+             *([] if on_card else ["--no-gpu"])],
             cwd=str(WHISPER_PROGRAM.parent),
             stdin=subprocess.DEVNULL,
             stdout=self._log,
@@ -336,8 +353,14 @@ class Transcriber:
     options: dict = {}  # what the owner changed, for every model: {model key: {option: value}}
     expected_words: list = []  # the list from the assistant: [{"word": ...}], the most important first
     _refused: dict | None = None  # values this model could not work with; it runs on its defaults instead
+    memory: ModelMemory | None = None  # how long each model stays loaded; without it the chosen one always is
+    in_memory = True  # False: the model is loaded again when it is needed
+    resting = ""  # why this model could not be loaded: until it can be, the fallbacks hear every sentence
+    _try_again = 0.0  # time.monotonic() from which a resting model is loaded again, while the owner speaks
 
-    def __init__(self, model: str = DEFAULT_SPEECH_MODEL, options: dict | None = None, words: list | None = None) -> None:
+    def __init__(self, model: str = DEFAULT_SPEECH_MODEL, options: dict | None = None, words: list | None = None,
+                 memory: ModelMemory | None = None, load: bool = True) -> None:
+        """With `load` False the model is loaded when it is first needed."""
         root = model_root()
         model = OLD_NAMES.get(model, model)
         if model not in SPEECH_MODELS:
@@ -351,8 +374,12 @@ class Transcriber:
         self.model = model
         self.options = options or {}
         self.expected_words = words or []
+        self.memory = memory
+        self.in_memory = False
+        self._use = threading.RLock()  # held while the model is loaded or used, so it is not unloaded under it
+        self._adding = threading.Lock()  # held while another model is loaded beside this one
 
-        self._whisper: WhisperHelper | None = None
+        self._helper: WhisperHelper | cohere.CohereHelper | None = None
         self._recognizer = None
         self._loaded: dict = {}  # the load arguments in use
         self._backups: dict[str, Transcriber] = {}  # fallback models, loaded only when one is needed
@@ -360,6 +387,7 @@ class Transcriber:
         self.chain: list[str] = []  # fallbacks in order (settings: speech_chain); empty: default_speech_chain()
         self.on_model = lambda name: None  # called when the model in use changes
         self.on_trouble: Callable[[str], None] = lambda name: None  # called when a model could not use its settings
+        self.on_rest: Callable[[], None] = lambda: None  # called when `resting` changes
         self.last_model = ""
         self._groq_until = 0.0  # time.monotonic() before which Groq is not asked
         self.online = self._about.engine == "groq"
@@ -370,15 +398,8 @@ class Transcriber:
         # Whisper needs seconds per sentence here, and Groq would be asked again and again,
         # so guessing while the user speaks is off for both.
         self.live_preview = self._about.engine not in ("whisper", "groq")
-        try:
-            self._load(self.values())
-        except Exception:
-            engine = self._about.engine
-            if load_arguments(engine, self.values()) == load_arguments(engine, self._defaults()):
-                raise  # the settings did not play a part in loading
-            log.exception("%s did not load with its changed settings: loading it with the defaults", model)
-            self._refused = self.values()
-            self._load(self._defaults())
+        if load or self.online:
+            self.ready()
 
         self._vad_values: tuple[float, float] | None = None
         self._pending = np.zeros(0, dtype=np.float32)
@@ -386,6 +407,122 @@ class Transcriber:
         self._current = np.zeros(0, dtype=np.float32)
         self._lead_in = int(0.5 * SAMPLE_RATE)  # audio kept from before speech starts
         self.reset()
+
+    # ---- what is in memory ----
+
+    def ready(self) -> None:
+        """Loads the model when it is not in memory."""
+        with self._use:
+            if self.in_memory and (self._helper is None or self._helper.running):
+                return
+            self._drop()  # a helper program that ended by itself
+            self.in_memory = False
+            if self.online or self.memory is None:
+                self._load_safely()
+            else:
+                with self.memory.loading(self._about.key):
+                    self._load_safely()
+            self.in_memory = True
+            self._rest("")
+
+    def load_early(self) -> None:
+        """Loads the model while the owner speaks, or right after the start. A failure leaves the work to the fallbacks."""
+        if self.in_memory or (self.resting and time.monotonic() < self._try_again):
+            return
+        try:
+            self.ready()
+        except Exception as error:
+            log.warning("%s could not be loaded: %s", self.model, error)
+            self._rest(str(error) or type(error).__name__)
+            backup = next((name for name in self._candidates()[1:] if self._usable(name)), None)
+            if backup is not None and backup not in groq.SPEECH_TO_TEXT_MODELS:
+                try:
+                    self.hold(backup).ready()  # so its first sentence does not wait either
+                except Exception as trouble:
+                    log.warning("%s could not be loaded either: %s", backup, trouble)
+
+    def try_now(self) -> None:
+        self._try_again = 0.0
+
+    def _rest(self, why: str) -> None:
+        self._try_again = time.monotonic() + REST_SECONDS
+        if why == self.resting:
+            return
+        self.resting = why
+        try:
+            self.on_rest()
+        except Exception:
+            log.exception("the listener for a model that cannot be loaded failed")
+
+    def _load_safely(self) -> None:
+        """Loads the model with its settings, or with its defaults when those are what is wrong."""
+        try:
+            self._load(self.values())
+        except Exception:
+            engine = self._about.engine
+            if load_arguments(engine, self.values()) == load_arguments(engine, self._defaults()):
+                raise  # the settings did not play a part in loading
+            log.exception("%s did not load with its changed settings: loading it with the defaults", self.model)
+            self._refused = self.values()
+            self._load(self._defaults())
+
+    def unload(self) -> bool:
+        """Frees the memory of this model; it loads again when it is needed. False while it is used."""
+        if self.online or not self._use.acquire(blocking=False):
+            return False
+        try:
+            if self.in_memory:
+                self._drop()
+                self.in_memory = False
+                log.info("%s unloaded", self.model)
+        finally:
+            self._use.release()
+        return True
+
+    def _drop(self) -> None:
+        if self._helper is not None:
+            self._helper.close()
+            self._helper = None
+        self._recognizer = None
+
+    def find(self, name: str) -> Transcriber | None:
+        """This model or another one held beside it, if there is one called `name`."""
+        return self if name == self.model else self._backups.get(name)
+
+    def hold(self, name: str) -> Transcriber:
+        """Another model, loaded beside this one: for a fallback, or because the owner keeps it loaded."""
+        with self._adding:  # never the same model twice
+            held = self._backups.get(name)
+            if held is not None and held.needs_reload(self.options, self.expected_words):
+                self._backups.pop(name).close()
+                held = None
+            if held is None:
+                log.info("loading %s beside the chosen model", name)
+                held = self._backups[name] = Transcriber(name, self.options, self.expected_words, self.memory)
+            return held
+
+    def take(self, name: str, options: dict | None = None, words: list | None = None) -> Transcriber | None:
+        """Gives away a model that is held loaded beside this one, so choosing it needs no loading."""
+        with self._adding:
+            held = self._backups.get(name)
+            if held is None or not held.in_memory or held.needs_reload(options, words):
+                return None
+            return self._backups.pop(name)
+
+    def adopt(self, old: Transcriber) -> None:
+        """Takes the place of `old`: keeps the models the owner chose a time for, and closes the others."""
+        with old._adding:
+            others, old._backups = old._backups, {}
+        if old.model != self.model and not old.online:
+            others[old.model] = old
+        for name, other in others.items():
+            if name != self.model and name not in self._backups and other.in_memory and self.memory is not None \
+                    and self.memory.keep(other._about.key) != AUTO:
+                self._backups[name] = other
+            else:
+                other.close()
+        if old.online or old.model == self.model:
+            old.close()
 
     # ---- the settings of this model ----
 
@@ -418,16 +555,26 @@ class Transcriber:
             self.options = options
         if words is not None:
             self.expected_words = words
-        return load_arguments(self._about.engine, self.values()) != self._loaded
+        return self.in_memory and load_arguments(self._about.engine, self.values()) != self._loaded
 
     def _load(self, values: dict[str, Any]) -> None:
+        """Loads the model where the owner chose: on the processor or the graphics card."""
+        if self.memory is None or self.online:
+            self._load_in(MODELS[self._about.key].place if self._about.key in MODELS else CARD, values)
+        else:
+            self.memory.load_on(self._about.key, lambda place: self._load_in(place, values), must=True)
+
+    def _load_in(self, place: str, values: dict[str, Any]) -> None:
         engine, folder = self._about.engine, self._folder
         arguments = load_arguments(engine, values)
         if engine == "whisper":
-            self._whisper = WhisperHelper(folder / self._about.files[0], threads=4)
+            self._helper = WhisperHelper(folder / self._about.files[0], threads=4 if place == CARD else 6, on_card=place == CARD)
+        elif engine == "cohere":
+            self._helper = cohere.CohereHelper(folder / self._about.files[0], cohere.BUILT_IN if place == BUILT_IN else cohere.CUDA)
         elif engine == "sense-voice":
             self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-                model=str(folder / "model.int8.onnx"), tokens=str(folder / "tokens.txt"), **arguments)
+                model=str(folder / "model.int8.onnx"), tokens=str(folder / "tokens.txt"),
+                provider=provider(place), **arguments)
         elif engine == "parakeet":
             extra = {"bpe_vocab": str(word_pieces(folder / "tokens.txt"))} if "modeling_unit" in arguments else {}
             self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
@@ -436,6 +583,7 @@ class Transcriber:
                 joiner=str(folder / "joiner.int8.onnx"),
                 tokens=str(folder / "tokens.txt"),
                 model_type="nemo_transducer",
+                provider=provider(place),
                 **arguments, **extra,
             )
         self._loaded = arguments
@@ -487,7 +635,7 @@ class Transcriber:
 
         This is a guess: it can change until the sentence is finished.
         """
-        if not self.live_preview or not self._vad.is_speech_detected() or len(self._current) < self._lead_in:
+        if not self.live_preview or not self.in_memory or not self._vad.is_speech_detected() or len(self._current) < self._lead_in:
             return None
         return self._recognize(self._current) or None
 
@@ -539,10 +687,9 @@ class Transcriber:
         return np.concatenate([before, segment]) if len(before) else segment
 
     def close(self) -> None:
-        """Stops the helper program, if this model uses one."""
-        if self._whisper is not None:
-            self._whisper.close()
-            self._whisper = None
+        """Stops the helper program, if this model uses one, and lets go of the models held beside it."""
+        self._drop()
+        self.in_memory = False
         for backup in self._backups.values():
             backup.close()
         self._backups = {}
@@ -556,6 +703,8 @@ class Transcriber:
     def _usable(self, name: str) -> bool:
         if name in groq.SPEECH_TO_TEXT_MODELS:
             return time.monotonic() >= self._groq_until and groq.has_key()
+        if name == self.model and self.resting:  # loading it again would keep every sentence waiting
+            return not any(self._usable(other) for other in self._candidates()[1:])
         return name == self.model or name in speech_models()
 
     def _recognize(self, samples: np.ndarray) -> str:
@@ -575,6 +724,8 @@ class Transcriber:
                     log.warning("Groq failed (%s): Groq is not asked for %d minutes", failure, round(hold / 60))
                 else:
                     log.warning("%s failed (%s): trying the next model", name, failure)
+                    if name == self.model and not (self.in_memory and (self._helper is None or self._helper.running)):
+                        self._rest(str(failure) or type(failure).__name__)
                 continue
             if name != self.last_model:
                 self.last_model = name
@@ -597,27 +748,41 @@ class Transcriber:
         if name == self.model:
             return self._recognize_own(samples)
         # Each fallback runs with its own settings. A change that needs loading is picked up here.
-        backup = self._backups.get(name)
-        if backup is not None and backup.needs_reload(self.options, self.expected_words):
-            self._backups.pop(name).close()
-            backup = None
-        if backup is None:
-            log.info("loading %s as a fallback", name)
-            backup = self._backups[name] = Transcriber(name, self.options, self.expected_words)
-        return backup._recognize_own(samples, self.on_trouble)
+        return self.hold(name)._recognize_own(samples, self.on_trouble)
 
     def _recognize_own(self, samples: np.ndarray, on_trouble: Callable[[str], None] | None = None) -> str:
         """This model with its settings. When those are what is wrong, once more with the defaults."""
+        with self._use:
+            self.ready()
+            try:
+                text = self._recognize_loaded(samples, on_trouble)
+            except cohere.Refused:
+                raise  # it works, but not for this sound
+            except Exception:
+                if self.online or self.memory is None or not self.memory.card_failed(self._about.key):
+                    raise
+                log.exception("%s failed on the graphics card: going on in its other place", self.model)
+                self._drop()
+                self.in_memory = False
+                self.ready()
+                text = self._recognize_loaded(samples, on_trouble)
+        if self.memory is not None and not self.online:
+            self.memory.used(self._about.key)
+        return text
+
+    def _recognize_loaded(self, samples: np.ndarray, on_trouble: Callable[[str], None] | None) -> str:
         values = self.values()
         try:
             return self._run(samples, values)
         except Exception as failure:
+            if self._about.engine == "cohere":
+                raise  # its settings never stop it from working
             # Groq says when it refuses a request; a limit or no internet is not about the settings.
             if values == self._defaults() or (self.online and getattr(failure, "code", None) not in (400, 413, 422)):
                 raise
             log.warning("%s failed with its changed settings (%s): trying its defaults", self.model, failure)
-            if self._whisper is not None and not self._whisper.running:
-                self._whisper.close()
+            if self._helper is not None and not self._helper.running:
+                self._helper.close()
                 self._load(self._defaults())
             elif self._recognizer is not None:
                 self._load(self._defaults())
@@ -632,8 +797,8 @@ class Transcriber:
     def _run(self, samples: np.ndarray, values: dict[str, Any]) -> str:
         if self.online:
             return groq.transcribe(samples, SAMPLE_RATE, self.model, **groq_arguments(values))
-        if self._whisper is not None:
-            return self._whisper.recognize(samples, values)
+        if self._helper is not None:
+            return self._helper.recognize(samples, values)
         words = expected_words(values["words"]) if self._loaded.get("modeling_unit") else ""
         stream = self._recognizer.create_stream(hotwords=words) if words else self._recognizer.create_stream()
         stream.accept_waveform(SAMPLE_RATE, samples)

@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QSlider  # noqa: E402
 
 import model_settings  # noqa: E402
-from model_settings import ModelList, ModelSettings  # noqa: E402
+from model_settings import ModelList, ModelSettings, name_and_note, shown_name  # noqa: E402
 from speech_options import Option  # noqa: E402
 from transcriber import SPEECH_MODELS, WHISPER, SpeechModel  # noqa: E402
 from ui_widgets import Switch  # noqa: E402
@@ -77,6 +77,15 @@ class ModelSettingsTest(unittest.TestCase):
             self.assertEqual(page.controls, {})
             self.assertIn("no settings", page._note.text())
 
+    def test_a_closed_group_names_what_was_changed_in_it(self) -> None:
+        values = lambda: [made.note.text() for made, _options, _usual in self.page._groups]
+        self.assertEqual(values(), ["Normal", "Rarely needed. Nothing changed"])
+        self.page.controls["symbols"].click()
+        self.page.controls["pause_seconds"].setValue(20)
+        self.assertEqual(values(), ["Changed: Pause that ends a sentence", "Changed: Allow symbols"])
+        self.page.reset_button.click()
+        self.assertEqual(values(), ["Normal", "Rarely needed. Nothing changed"])
+
     def test_no_model_installed(self) -> None:
         self.assertEqual(self.make("").controls, {})
 
@@ -122,6 +131,16 @@ class ModelListTest(unittest.TestCase):
         self.list.set_choosing(False)
         self.list.settings_buttons[SENSE].click()
         self.assertEqual((self.wanted, self.picked), ([SENSE], []))
+
+    def test_a_name_does_not_say_where_a_model_runs(self) -> None:
+        self.assertEqual(name_and_note(WHISPER), ("Whisper large v3 turbo", "Slow"))
+        self.assertEqual(shown_name("Whisper Egyptian (Arabic with English, graphics card)"), "Whisper Egyptian (Arabic with English)")
+        self.assertEqual([shown_name(name) for name in (SENSE, "Plain")], [SENSE, "Plain"])
+
+    def test_the_state_of_a_model_is_a_second_line(self) -> None:
+        self.assertTrue(self.list.states[SENSE].isHidden())
+        self.list.show_states({SENSE: ("Loaded", False), "Nobody": ("Loaded", True)})
+        self.assertEqual((self.list.states[SENSE].text(), self.list.states[SENSE].isHidden()), ("Loaded", False))
 
     def test_badges_and_the_number_of_changed_settings(self) -> None:
         self.list.paint({WHISPER: ("In use", "ok")}, {"sensevoice": {"threads": 2, "use_itn": False}, "whisper-large-v3-turbo": {"beam_size": 1}})

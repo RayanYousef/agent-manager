@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+import ready_phrases
 import speak_server
 import speaker
 from events import EventHub
@@ -124,6 +126,17 @@ class SpeakingTest(unittest.TestCase):
         events = [self.events.get(timeout=2)["event"] for _ in range(2)]
         self.assertEqual(events, ["speaking.started", "speaking.finished"])  # playback still ran as usual
 
+    def test_one_reply_the_owner_wants_to_hear_is_heard_while_the_voice_is_off(self):
+        written = []
+        self.output.write = lambda samples: (written.append(float(np.abs(samples).max())), AudioOutput.write(self.output, samples))
+        self.voice.muted = True
+        self.assertEqual(self.post("/speak", {"text": "Hello.", "aloud": True, "show_only": True})[0], 400)
+        self.assertEqual(self.post("/speak", {"text": "Hello.", "aloud": "yes"})[0], 400)
+        self.assertEqual(self.post("/speak", {"text": "Hello.", "aloud": True})[0], 200)
+        self.assertTrue(self.output.draining.wait(speaker.LINGER_SECONDS + 2))
+        self.assertGreater(max(written), 0.0)
+        self.assertTrue(self.voice.muted)
+
     def test_voice_off_keeps_the_chosen_loudness_for_later(self):
         self.voice.loudness = 2.0
         self.voice.muted = True
@@ -234,6 +247,228 @@ class SpeakingTest(unittest.TestCase):
             self.voice.say("One.")
             self.assertTrue(working.draining.wait(2))
         self.assertTrue(broken.aborted)
+
+
+    # ---- a reply that comes in pieces, because it is spoken while it is written ----
+
+    def test_the_pieces_of_a_reply_are_spoken_in_order_and_shown_as_one_text(self):
+        shown, kept = [], []
+        self.voice.output = "both"
+        self.voice.on_text = lambda text, about, silent: shown.append((text, about))
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = speak_server.start(self.voice, 0, "test-key", self.hub, on_spoken=lambda text, about: kept.append((text, about)))
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        about = {"message_id": "m1", "task": "Timer"}
+        self.assertEqual(self.post("/speak", {"text": "It runs.", "speech": "m1", **about})[1]["sentences"], 1)
+        self.assertEqual(self.post("/speak", {"text": "It began at nine. All is well.", "speech": "m1", **about})[1]["sentences"], 2)
+        whole = "It runs. It began at nine. All is well."
+        self.assertEqual(shown, [("It runs.", about), (whole, about)])
+        self.assertEqual(kept, shown)
+        self.assertEqual([self.synthesized.get(timeout=2)[0] for _ in range(3)], ["It runs.", "It began at nine.", "All is well."])
+
+    def test_a_stopped_reply_stays_silent_and_the_next_one_speaks(self):
+        self.output.allow_write.clear()
+        self.post("/speak", {"text": "One.", "speech": "m1"})
+        self.assertTrue(self.output.writing.wait(2))
+        self.post("/stop", {})
+        self.output.allow_write.set()
+        shown = []
+        self.voice.output, self.voice.on_text = "both", lambda text, about, silent: shown.append(text)
+        status, answer = self.post("/speak", {"text": "Two.", "speech": "m1"})
+        self.assertEqual((status, answer), (200, {"ok": True, "sentences": 0, "dropped": True}))
+        self.assertEqual(self.post("/speak", {"text": "Three.", "speech": "m2"})[1]["sentences"], 1)
+        self.assertEqual([self.synthesized.get(timeout=2)[0] for _ in range(2)], ["One.", "Three."])
+        self.assertEqual(shown, ["Three."])
+        self.assertFalse(self.voice.so_far("m1"))
+
+    def test_an_open_reply_does_not_hold_up_another_text(self):
+        self.post("/speak", {"text": "The first half.", "speech": "m1"})
+        self.post("/speak", {"text": "News in between."})
+        self.post("/speak", {"text": "The second half.", "speech": "m1"})
+        self.assertEqual([self.synthesized.get(timeout=2)[0] for _ in range(3)], ["The first half.", "News in between.", "The second half."])
+
+    def test_a_reply_keeps_the_voice_of_its_first_piece(self):
+        self.voice.last_voice = OTHER  # as if a fallback made the first piece
+        self.voice.say("One.", reply="m1")
+        self.assertEqual(self.synthesized.get(timeout=2)[1], DEFAULT)
+        for _ in range(100):
+            if self.voice._replies["m1"].voice:
+                break
+            speaker.time.sleep(0.01)
+        self.voice.say("Two.", reply="m1")
+        self.assertEqual(self.synthesized.get(timeout=2)[1], OTHER)
+
+    def test_old_replies_are_forgotten(self):
+        for number in range(speaker.MOST_REPLIES + 20):
+            self.voice._add_piece(f"m{number}", "Hello.")
+        self.assertLessEqual(len(self.voice._replies), speaker.MOST_REPLIES + 1)
+        with patch.object(speaker, "REPLY_KEPT_SECONDS", -1):
+            self.voice._add_piece("last", "Hello.")
+        self.assertEqual(list(self.voice._replies), ["last"])
+
+    def test_the_voice_tells_where_it_is_in_the_whole_reply(self):
+        places = queue.Queue()
+        self.voice.on_place = lambda about, start, end, _sentence: places.put((about["message_id"], start, end))
+        whole = "It runs. It began at nine. All is well."
+        self.voice.say("It runs.", reply="m1", about={"message_id": "m1"})
+        self.voice.say("It began at nine.  All is well.", reply="m1", about={"message_id": "m1"})
+        told = [places.get(timeout=2) for _ in range(3)]
+        self.assertEqual([whole[start:end] for _name, start, end in told], ["It runs.", "It began at nine.", "All is well."])
+
+    def told(self, text, **more):
+        self.voice.on_place = lambda *_place: None
+        self.voice.say(text, about={"message_id": "m1"}, **more)
+        told = []
+        while not told or told[-1]["event"] != "speaking.finished":
+            told.append(self.events.get(timeout=3))
+        return told
+
+    def test_programs_hear_which_sentence_begins_to_sound(self):
+        told = self.told("It runs. All is well.")
+        self.assertEqual([event["event"] for event in told], ["speaking.started", "speaking.sentence", "speaking.sentence", "speaking.finished"])
+        self.assertEqual([(event["text"], event["start"], event["end"], event["message_id"]) for event in told[1:3]],
+                         [("It runs.", 0, 8, "m1"), ("All is well.", 9, 21, "m1")])
+
+    def test_sentences_made_together_are_told_one_after_the_other(self):
+        told = self.told("It runs. All is well. Good.", voice="Groq (English): Autumn (female)")
+        self.assertEqual(self.synthesized.qsize(), 1)
+        self.assertEqual([event["text"] for event in told[1:-1]], ["It runs.", "All is well.", "Good."])
+        self.assertEqual(speaker._Place(["ab cd", "ef"], 10).parts(800), [(0, 10, "ab cd"), (600, 16, "ef")])
+
+    def test_a_sentence_is_told_when_it_sounds_and_not_after_a_stop(self):
+        told = []
+        self.voice.on_place = lambda _about, _start, _end, sentence: told.append(sentence)
+        self.output.allow_write.clear()
+        self.voice.say("One. Two. Three.")
+        self.assertTrue(self.output.writing.wait(2))
+        for _ in range(3):
+            self.synthesized.get(timeout=2)  # all are made while the first still sounds
+        self.assertEqual(told, ["One."])
+        self.voice.stop()
+        self.output.allow_write.set()
+        speaker.time.sleep(0.1)
+        self.assertEqual(told, ["One."])
+
+    def test_no_sentence_is_told_when_nobody_hears_it(self):
+        self.voice.muted = True
+        self.assertEqual([event["event"] for event in self.told("It runs.")], ["speaking.started", "speaking.finished"])
+        self.voice.output = "show"
+        self.assertEqual([event["event"] for event in self.told("It runs.")], ["speaking.started", "speaking.finished"])
+
+    # ---- phrases whose sound is ready ----
+
+    def keep_ready(self, *phrases, voice=None):
+        self.enterContext(patch.object(ready_phrases, "QUIET_SECONDS", 0))
+        self.enterContext(patch.object(ready_phrases, "PAUSE_SECONDS", 0))
+        self.enterContext(patch.object(ready_phrases.ReadyPhrases, "_work", lambda _self: None))
+        self.ahead = []
+
+        def make(_speaker, text, voice, speed):
+            self.ahead.append((text, voice, speed))
+            return np.full(300, 0.5, dtype=np.float32), 24000
+        self.enterContext(patch.object(speaker.Speaker, "_make_if_loaded", autospec=True, side_effect=make))
+        self.voice.ready.want(list(phrases), voice)
+        self.voice.ready.make_some()
+
+    def test_a_ready_phrase_is_not_made_again_and_the_voice_is_loaded_for_what_follows(self):
+        self.keep_ready("On it.", "One moment.")
+        self.assertEqual(self.ahead, [("On it.", DEFAULT, 0.85), ("One moment.", DEFAULT, 0.85)])
+        self.assertEqual(self.post("/speak", {"text": "On it."})[0], 200)
+        self.assertEqual(self.events.get(timeout=2)["event"], "speaking.started")
+        self.assertEqual(self.synthesized.get(timeout=2), ("", DEFAULT, 0.85))  # only loads
+        self.assertEqual(self.events.get(timeout=2)["status"], "completed")
+        self.assertEqual(self.voice.last_voice, DEFAULT)
+
+    def test_another_voice_or_speed_makes_them_again_once(self):
+        self.keep_ready("On it.")
+        self.voice.voice = OTHER
+        self.assertIsNone(self.voice.ready.find("On it.", OTHER, 0.85))
+        self.voice.ready.make_some()
+        self.voice.speed = 1.1
+        self.voice.ready.make_some()
+        self.voice.ready.make_some()
+        self.assertEqual(self.ahead, [("On it.", DEFAULT, 0.85), ("On it.", OTHER, 0.85), ("On it.", OTHER, 1.1)])
+        self.assertEqual(len(self.voice.ready._sounds), 1)  # only those of now are kept
+
+    def test_a_program_may_name_the_voice_it_speaks_with(self):
+        self.keep_ready("On it.", voice=OTHER)
+        self.assertEqual(self.ahead, [("On it.", OTHER, 0.85)])
+        self.assertIsNone(self.voice.ready.find("On it.", DEFAULT, 0.85))
+
+    def test_the_phrases_of_voice_hub_itself_come_first_and_are_counted_for_no_program(self):
+        self.keep_ready("On it.")
+        self.voice.ready.want_own(["Yes?"])
+        self.assertIsNone(self.voice.ready.own("Yes?"))
+        self.assertEqual(self.voice.ready.want(["One moment."]), 0)
+        self.voice.ready.make_some()
+        self.assertEqual([text for text, _voice, _speed in self.ahead], ["On it.", "Yes?", "One moment."])
+        self.assertEqual(self.voice.ready.want(["One moment."]), 1)
+        voice, sound, rate = self.voice.ready.own("Yes?")
+        self.assertEqual((voice, len(sound), rate), (DEFAULT, 300, 24000))
+
+    def test_it_sleeps_until_it_is_told_to_look(self):
+        """The owner's rule: no constant checking."""
+        looks = []
+        self.enterContext(patch.object(ready_phrases, "LOOK_SECONDS", 0.01))
+        self.enterContext(patch.object(ready_phrases.ReadyPhrases, "make_some", lambda _self: bool(looks.append(time.monotonic()))))
+        self.voice.ready.want_own(["Yes?"])
+        time.sleep(0.2)
+        before = len(looks)
+        time.sleep(0.2)
+        self.assertEqual((before > 0, len(looks)), (True, before))
+        self.voice.voice = OTHER
+        until = time.monotonic() + 3  # the PC may be busy
+        while len(looks) == before and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertEqual(len(looks), before + 1)
+
+    def test_nothing_is_made_while_somebody_speaks(self):
+        self.enterContext(patch.object(speaker.Speaker, "busy", True))
+        self.keep_ready("On it.")
+        self.assertEqual(self.ahead, [])
+
+    def test_nothing_is_made_while_the_owner_speaks(self):
+        self.voice.ready.recording = lambda: True
+        self.keep_ready("On it.")
+        self.assertEqual(self.ahead, [])
+
+    def test_a_groq_voice_is_not_asked_for_phrases(self):
+        self.voice.voice = "Groq (English): Autumn (female)"
+        self.keep_ready("On it.")
+        self.assertEqual(self.ahead, [])
+
+    def test_a_phrase_that_cannot_be_made_is_tried_once(self):
+        self.enterContext(patch.object(speaker.Speaker, "make_ahead", autospec=True, side_effect=RuntimeError("broken")))
+        self.keep_ready("On it.")
+        self.voice.ready.make_some()
+        self.assertEqual(speaker.Speaker.make_ahead.call_count, 1)
+        self.assertIsNone(self.voice.ready.find("On it.", DEFAULT, 0.85))
+
+    def test_a_voice_whose_model_is_not_loaded_does_not_hold_up_the_others(self):
+        self.enterContext(patch.object(speaker.Speaker, "reads", lambda _self, text, voice: OTHER if text == "Yes?" else voice))
+        self.keep_ready("On it.")
+        self.voice.ready.want_own(["Yes?"])
+        self.ahead.clear()
+        with patch.object(speaker.Speaker, "make_ahead", autospec=True,
+                          side_effect=lambda _self, text, voice, speed: self.ahead.append(text) if voice == OTHER else (np.ones(9), 24000)):
+            self.voice.ready.want(["One moment."])
+            self.assertFalse(self.voice.ready.make_some())
+        self.assertEqual(self.ahead, ["Yes?"])  # asked once
+        self.assertIsNotNone(self.voice.ready.own("One moment."))
+
+    def test_no_model_is_loaded_for_a_phrase(self):
+        self.voice.voice = speaker.KOKORO + "Bella (American, female)"
+        self.assertIsNone(self.voice.make_ahead("On it.", self.voice.voice, 1.0))
+        self.assertIsNone(self.voice._kokoro)
+
+    def test_phrases_over_the_api(self):
+        self.enterContext(patch.object(ready_phrases.ReadyPhrases, "_work", lambda _self: None))
+        self.assertEqual(self.post("/phrases", {"phrases": ["On it.", " On  it. ", ""]}), (200, {"ok": True, "phrases": 1, "ready": 0}))
+        for wrong in ({}, {"phrases": "On it."}, {"phrases": [1]}, {"phrases": ["x" * 300]}, {"phrases": ["a"], "voice": "Missing"}):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(self.post("/phrases", wrong)[0], 400)
 
 
 AUSTIN = "Groq (English): Austin (male)"

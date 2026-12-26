@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import tempfile
 import time
 import unittest
@@ -305,9 +306,13 @@ class RealSpeakerTest(unittest.TestCase):
 class AppTest(unittest.TestCase):
     def test_which_voice_the_window_waits_for(self) -> None:
         made = voice_hub.App.__new__(voice_hub.App)
-        for busy, muted, output, waits in ((True, False, "both", True), (False, False, "both", False), (True, True, "both", False),
-                                           (True, False, "show", False)):
-            made._speaker = SimpleNamespace(busy=busy, muted=muted, output=output)
+        for says, muted, output, aloud, waits in ((True, False, "both", False, True), (False, False, "both", False, False), (True, True, "both", False, False),
+                                                  (True, False, "show", False, False), (True, False, "show", True, True), (True, True, "both", True, True)):
+            made._speaker = speaker.Speaker(MagicMock())
+            made._speaker._texts, made._speaker._sounds = queue.Queue(), queue.Queue()  # nothing is made or played
+            made._speaker.muted, made._speaker.output = muted, output
+            if says:
+                made._speaker.say("Done.", aloud=aloud)
             self.assertEqual(made._voice_coming(), waits)
 
     def test_a_saved_time_until_closed_is_the_switch_turned_off(self) -> None:
