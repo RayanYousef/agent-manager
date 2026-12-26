@@ -135,7 +135,8 @@ Run from the project folder.
 .\start-voice-hub.cmd --tray     # start hidden in the tray
 .\start-voice-hub.cmd --tab=Replies # start on one page, tab or group
 uv run python tests/check_transcriber.py <file.wav>   # test hearing with a 16 kHz mono 16-bit WAV
-uv run python -m unittest discover -s tests           # check recording and the speaking API
+uv run python tests/run.py                            # all tests, each file in a process of its own; or name files
+                                                      # (all in one process make too many windows, and Qt ends it)
 ```
 
 - It also starts with Windows, from a shortcut in the Startup folder.

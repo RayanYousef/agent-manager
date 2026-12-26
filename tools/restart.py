@@ -82,6 +82,15 @@ def busy() -> bool:
             or word_heard(lines, time.time()) or reply_owed(lines, time.time()))
 
 
+def elsewhere() -> str:
+    """Another copy of the app holds the address. A new one would end at once, and the other would answer in its place."""
+    try:
+        ask("/status")
+    except (OSError, ValueError, KeyError):
+        return ""
+    return "Agent Manager is running already, from another folder. Quit that one first: right-click its icon in the tray."
+
+
 def wait_for_quiet() -> bool:
     quiet, end = 0.0, time.time() + WAIT_SECONDS
     while quiet < QUIET_SECONDS and time.time() < end:
@@ -137,6 +146,8 @@ def main() -> None:
     if problem := watcher.through_explorer():
         raise SystemExit(f"Explorer cannot be reached, nothing was changed: {problem}")
     old = running()
+    if not old and (other := elsewhere()):
+        raise SystemExit(f"Nothing was started: {other}")
     if len(old) > 2:
         raise SystemExit(f"More than one copy is running, nothing was changed: {[p.pid for p in old]}")
     if old and not wait_for_quiet():

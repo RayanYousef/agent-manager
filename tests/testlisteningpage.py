@@ -298,7 +298,8 @@ class ListeningWindowTest(unittest.TestCase):
         self.app._teaching_over()
         self.assertFalse(listening.on)
 
-    def test_the_buttons_of_the_teaching(self):
+    @patch("name_sound.installed", return_value=True)  # it may not be downloaded here
+    def test_the_buttons_of_the_teaching(self, _installed):
         self.listen()
         coach = self.app._listening_card.coach
         coach.teach.click()

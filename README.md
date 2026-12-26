@@ -62,29 +62,36 @@ Repository: https://github.com/RayanYousef/agent-manager
 RULES
 - Ask me before you install a program, before each download over 100 MB (say what it is and how big),
   and before you change anything outside the project folder.
-- If http://127.0.0.1:47800 answers or the folder %LOCALAPPDATA%\voice-hub exists, it is or was installed
-  here already. Then stop and ask me. Do not overwrite settings and do not start a second copy.
 - Never show or save the key "speak_key" from settings.json. Use it only inside your commands.
-- When something fails, tell me in plain words what happened, what it means and what you suggest. Look in
-  %LOCALAPPDATA%\voice-hub\app.log first. No administrator rights and no switched-off virus protection.
+- When something fails, tell me in plain words what happened, what it means and what you suggest. After the first
+  start, look in %LOCALAPPDATA%\voice-hub\app.log first. Do not run the app as administrator, and do not switch
+  off virus protection. When an installer asks for administrator rights, I decide.
 
 STEPS
-1. Check: Windows 10 or 11, "git --version", "uv --version", 2 GB of free disk. Offer to install what is missing.
-2. Ask me for a folder. Clone the repository there and read its README.md. Run "uv sync".
-3. Run "uv run python tools\get_starter_models.py --list". Tell me what it wants to download and ask me.
-   After my yes, run it without --list.
-4. Test hearing without my microphone:
-   uv run python tests/check_transcriber.py models\speech-to-text\sensevoice-onnx\test_wavs\en.wav
-   It must print an English sentence.
-5. Before the first start, tell me what the app changes on my PC (section "What it changes on your PC"),
-   and ask whether I have the two side buttons on my mouse. If not, help me to pick keys after the start.
-6. Start it with ".venv\Scripts\python.exe tools\restart.py", so that it keeps running after your session ends.
-7. Check it as in the section "Check that it works": the status, then a sound file made from a sentence.
-   Ask me before you play a sound.
-8. Let me try it: I open a text editor, press the dictation button, speak and press it again.
-9. Ask me whether you should connect yourself: add the block from the section "Connect your AI agent" to your
-   own instructions file, with the real folder in it.
-At the end, tell me in a few sentences what works, what does not, and how I quit the app.
+1. Look whether it is here already: does http://127.0.0.1:47800 answer, or does the folder
+   %LOCALAPPDATA%\voice-hub exist? Then stop and ask me what to do. Go on only when I have quit the other copy,
+   and keep its settings.
+2. Check: Windows 10 or 11, "git --version", "uv --version", 2 GB of free disk. Offer to install what is missing
+   with winget. A new program is often found only in a new shell.
+3. Ask me for a folder. Clone the repository there and read its README.md. "uv sync" downloads about 150 MB into
+   the project folder: ask me, then run it.
+4. Run "uv run python tools/get_starter_models.py --list". Tell me what it wants to download and ask me.
+   After my yes, run it without --list. It takes some minutes and goes on where it stopped.
+5. Test hearing without my microphone:
+   uv run python tests/check_transcriber.py models/speech-to-text/sensevoice-onnx/test_wavs/en.wav
+   It must print an English sentence. One wrong word is normal.
+6. Before the first start, tell me what the app changes on my PC (README, "What it changes on your PC"). Ask whether
+   my mouse has two side buttons and whether they may stop going Back and Forward. If not, I pick keys in the
+   window right after the start, under Talking.
+7. Start it with ".venv/Scripts/python.exe tools/restart.py", so that it keeps running after your session ends.
+8. Check it as in the README, "Check that it works", in PowerShell: the status, then a sound file made from a
+   sentence. Delete that file again. Ask me before you play a sound.
+9. Let me try it: I open a text editor, press the dictation button, speak and press it again.
+10. Ask me whether you should be able to reach me through it. If yes, add the block from the README, "Connect your AI
+    agent", to your instructions file: ask me whether to the one for all projects or for one, and put the real folder
+    in place of <folder>.
+At the end, tell me in a few sentences what works, what does not, and how I quit the app. Say too that my own spoken
+requests reach an agent only with a separate listener (README, "Talking to an agent").
 ```
 
 The agent asks before large downloads and explains errors. Read what it wants to do before you agree, as always.
@@ -96,7 +103,7 @@ Open PowerShell in the folder where you want it:
 ```powershell
 git clone https://github.com/RayanYousef/agent-manager.git
 cd agent-manager
-uv sync                                            # the program's parts, into .venv
+uv sync                                            # the program's parts, about 150 MB, into .venv
 uv run python tools\get_starter_models.py          # three models, 514 MB: hearing and one voice
 .\start-voice-hub.cmd                              # start it, with the window
 ```
@@ -112,10 +119,10 @@ The repository has no models in it, because they are large. The starter models a
 Hearing, without a microphone:
 
 ```powershell
-uv run python tests/check_transcriber.py models\speech-to-text\sensevoice-onnx\test_wavs\en.wav
+uv run python tests/check_transcriber.py models/speech-to-text/sensevoice-onnx/test_wavs/en.wav
 ```
 
-It prints an English sentence. Then the running app. This makes a sound file and plays nothing:
+It prints an English sentence; one wrong word is normal. Then the running app. This makes a sound file and plays nothing:
 
 ```powershell
 $key = (Get-Content "$env:LOCALAPPDATA\voice-hub\settings.json" | ConvertFrom-Json).speak_key
@@ -137,11 +144,12 @@ Use `/speak` instead of `/synthesize`, with only `text`, and you hear it.
 While it runs. Each of these is a switch in the window.
 
 - **The two side buttons of the mouse** (Mouse 5 for dictation, Mouse 4 for a request) no longer go Back and Forward. Pick a key or another button under **Talking** when you have none or need them.
-- **The microphone's volume** is held at 100% when another program changes it.
+- **The microphone's volume** in Windows is set to 100% and held there.
 - **While you record**, music and videos pause and other sound is muted. **While the voice talks**, other programs get quieter.
 - **The clipboard** gets the whole text after a dictation. A request never touches it.
+- **It starts again by itself** when it ended without **Quit**, for example after a crash.
 
-It does not need administrator rights. Settings and logs are in `%LOCALAPPDATA%\voice-hub`. To remove it, quit it and delete that folder and the project folder.
+It does not need administrator rights. Settings and logs are in `%LOCALAPPDATA%\voice-hub`. To remove it, choose Quit and delete that folder and the project folder. If you made them: also the shortcut in the Startup folder, the block in your agent's instructions, and the Groq key (`voice-hub/groq`) in the Windows Credential Manager.
 
 ## How to use it
 
@@ -236,7 +244,7 @@ Agent Manager was called **Voice Hub**. That name still stands in technical plac
 ## For developers
 
 - [AGENTS.md](AGENTS.md): how the code is built, for people and coding agents that change it.
-- Tests: `uv run python -m unittest discover -s tests`. They need no microphone and make no sound.
+- Tests: `uv run python tests/run.py`. It gives every file a process of its own. They need no microphone and make no sound.
 - [design/design-spec.md](design/design-spec.md): colours, sizes and behaviour of the windows.
 
 ## Licence

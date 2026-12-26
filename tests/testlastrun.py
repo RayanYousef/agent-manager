@@ -176,6 +176,14 @@ class RestartTest(unittest.TestCase):
         old.terminate.assert_called_once()
         asked.assert_called_once_with(restart.DATA, always=True)
 
+    def test_a_copy_from_another_folder_is_named_and_nothing_is_started(self) -> None:
+        with patch.object(restart, "alone", return_value=True), patch.object(restart, "broken", return_value=""), patch.object(restart, "running", return_value=[]), \
+                patch.object(restart.watcher, "through_explorer", return_value="") as explorer, patch.object(restart, "ask", return_value={}):
+            with self.assertRaises(SystemExit) as ended:
+                restart.main()
+        self.assertIn("from another folder", str(ended.exception))
+        self.assertEqual([call.args for call in explorer.call_args_list], [()], "only looked whether Explorer is there")
+
     def test_the_app_ended_while_it_waited(self) -> None:
         with patch.object(restart, "busy", side_effect=OSError), patch.object(restart, "running", return_value=[]):
             self.assertTrue(restart.wait_for_quiet())
