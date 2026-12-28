@@ -80,6 +80,8 @@ DEFAULTS = {
     "listen_only_me": True,  # a taught word counts only in the owner's voice, see voice_print.py
     "listen_pause": 1.5,  # seconds of silence that end a request started with the word
     "listen_cue": "yes",  # what is heard the moment the word was recognised, one of listening_cue.CHOICES
+    "listen_check": True,  # a request whose text has nothing like the word is not sent when the sound was only half sure, see calling.py
+    "listen_clips": True,  # keep the two seconds of the word for the owner's list, see wake_log.py
     "talk_memory": False,  # keep the last moments of talk in memory, sent only when the owner asks, see talk_memory.py
     "talk_paused": False,  # the pause button in its card and the tray; it stays paused after a restart too
     "talk_seconds": 30,  # how much is kept, one of talk_memory.LENGTHS

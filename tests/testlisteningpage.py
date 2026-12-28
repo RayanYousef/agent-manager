@@ -6,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 import testwindow
 from testwindow import WindowTest, voice_hub
 
@@ -15,6 +17,7 @@ from listening_page import try_word, verdict
 from listening_sign import listening_part
 from settings import DEFAULTS
 from teaching import View
+import wake_log
 
 
 class ListeningWindowTest(unittest.TestCase):
@@ -356,6 +359,79 @@ class ListeningWindowTest(unittest.TestCase):
             self.app._on_finished("يا فانتوم، بطل تسمع.", False)
         self.assertEqual((self.app._settings.get("always_listening"), listening.on), (False, False))
         self.assertEqual(self.app._hub.publish.call_args.kwargs["text"], "")
+
+    def by_word(self, sure, over=False):
+        """A request began with the word. Returns its record in the owner's list."""
+        self.listen().name = object()
+        self.app._dictation = self.recorder()
+        self.app._dictation.model = voice_hub.COHERE_LARGE
+        self.app._hub.listeners = self.app._hub.publish.reset_mock() or 1
+        self.enterContext(patch.object(voice_hub.App, "_others_on_microphone", return_value=["Zoom"]))
+        self.enterContext(patch.object(voice_hub, "_front_program", return_value="notes.exe"))
+        self.enterContext(patch.object(voice_hub.App, "_post", side_effect=lambda work: work()))
+        self.enterContext(patch.object(voice_hub.QTimer, "singleShot"))
+        self.app._wakes._about_now = self.app._about_now
+        self.app._note_word({"starts": True, "sure": sure, "alike": 0.5, "over": over, "sound": np.zeros(8000, np.float32)})
+        self.app._by_name, self.app._wake_ends = True, wake_log.CANCELLED
+        self.addCleanup(self.app._wakes.written)
+        return lambda: self.app._wakes.get(self.app._wake)
+
+    def events(self):
+        return [call.args[0] for call in self.app._hub.publish.call_args_list]
+
+    def test_ordinary_talk_is_not_sent_but_can_be(self):
+        record = self.by_word(1.9)
+        self.app._on_finished("We put nineteen point two one, and then the lid goes on", False)
+        self.assertEqual(self.events(), ["speech.cancelled"])
+        self.assertEqual((record()["became"], record()["written"], "text" in record()), (wake_log.STOPPED, False, False))
+        self.assertEqual(record()["around"], "We put nineteen point two one, and …")  # no more of it is on the disk
+        self.assertEqual(self.signs(), ["Not sent: no “Phantom” in it"])
+        self.assertEqual(self.app._store.board["messages"], [])
+        self.app._send_kept_back(self.app._wake)
+        self.assertEqual(self.events()[-1], "speech.finished")
+        self.assertEqual((record()["became"], record()["mark"], self.app._kept_back), (wake_log.SENT, wake_log.RIGHT, {}))
+
+    def test_what_may_be_a_request_is_sent(self):
+        for sure, over, model, text in ((3.4, False, None, "What time is it?"), (1.6, True, None, "What time is it?"), (1.6, False, None, "Phantom, what time is it?"),
+                                        (1.6, False, "Parakeet (more accurate, English)", "What time is it?")):
+            record = self.by_word(sure, over)
+            self.app._dictation.model = model or self.app._dictation.model
+            self.app._on_finished(text, False)
+            self.assertEqual((self.events(), record()["became"], record()["text"]), (["speech.finished"], wake_log.SENT, "What time is it?"), (sure, over, model))
+        self.app._settings.set("listen_check", False)
+        record = self.by_word(1.6)
+        self.app._on_finished("What time is it?", False)
+        self.assertEqual(record()["became"], wake_log.SENT)
+
+    def test_what_became_of_the_others(self):
+        record = self.by_word(5)
+        self.app._cancelled(False)
+        self.assertEqual(record()["became"], wake_log.CANCELLED)
+        record = self.by_word(5)
+        self.app._dictation.recording = True
+        self.app._end_by_name(False)
+        self.app._cancelled(False)
+        self.assertEqual(record()["became"], wake_log.NOTHING)
+        record = self.by_word(5)
+        self.app._on_finished("Phantom.", False)
+        self.assertEqual(record()["became"], wake_log.EMPTY)
+        self.app._wakes.written()
+        self.assertEqual((record()["mic"], record()["front"]), (["Zoom"], "notes.exe"))
+        self.app._note_word({"starts": False, "sure": 2.0, "alike": 0.1, "over": False, "sound": np.zeros(0, np.float32)})
+        self.assertEqual([each["became"] for each in self.app._wakes.day()][0], wake_log.IGNORED)
+        self.assertEqual(record()["became"], wake_log.EMPTY)  # the one that runs is still the one before
+
+    def test_a_request_with_the_button_is_in_the_list_and_a_dictation_is_not(self):
+        self.listen()
+        self.app._dictation = self.recorder()
+        with patch.object(voice_hub.App, "_follow_devices"):
+            self.app._toggle(True)
+            self.assertEqual(self.app._wakes.day(), [])
+            self.app._toggle(False)
+        self.app._on_finished("What time is it?", False)
+        record, = self.app._wakes.day()
+        self.assertEqual((record["how"], record["became"], record["text"]), (wake_log.BUTTON, wake_log.SENT, "What time is it?"))
+        self.app._wakes.written()
 
     def test_the_sign_is_drawn_in_every_state(self):
         sign = voice_hub.ListeningSign()

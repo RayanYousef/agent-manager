@@ -48,6 +48,8 @@ import always_listening
 import name_sound
 import own_voice
 import voice_print
+import wake_log
+import wake_page
 import audio_thread
 import calling
 import mic_bridge
@@ -77,7 +79,7 @@ from words_page import WordsList
 from listening_page import ListeningCard, try_word, verdict
 from names import APP_NAME
 from review_page import MOST_MINUTES, look_picker as review_look_picker, minutes_in_words
-from listening_sign import AMBER, LISTEN, TALK, VIOLET, ListeningSign, Part, in_short, listening_part, problem_part, talk_part
+from listening_sign import AMBER, LISTEN, TALK, VIOLET, ListeningSign, Part, in_short, listening_part, not_sent_part, problem_part, talk_part
 import talk_asking
 import talk_memory
 from pc_sound import PcSound
@@ -128,6 +130,10 @@ from ui_widgets import (
     write_chevron,
 )
 
+WAKES = "What started a request"  # the closed group with the owner's list, see wake_page.py
+MOST_KEPT_BACK = 20  # requests that were not sent, whose text is still in memory
+NOT_SENT_LASTS_MS = 6000
+
 LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "voice-hub"
 
 WM_XBUTTONDOWN = 0x020B
@@ -167,7 +173,7 @@ PLACES_IN_WINDOW = {
     **{page: (page, 0) for page in TABS},
     "Microphone": ("Talking", 0, "Microphone"), "Words": ("Talking", 0, "Words to expect"),
     "Words to expect": ("Talking", 0, "Words to expect"), "Sign on screen": ("Talking", 0, "Sign on screen"),
-    "Talk memory": ("Talking", 0), "Starting and stopping": ("Talking", 0, "Starting and stopping"), "Reply window": ("Replies", 0, "Reply window"),
+    WAKES: ("Talking", 0, WAKES), "Talk memory": ("Talking", 0), "Starting and stopping": ("Talking", 0, "Starting and stopping"), "Reply window": ("Replies", 0, "Reply window"),
     "Arabic text": ("Models", 1, "Arabic text"), "If it fails": ("Models", 0, SPEECH_BACKUPS),
     "Groq": ("Setup", 0), "Other programs": ("Setup", 0, "Other programs"), "Finding problems": ("Setup", 0, "Finding problems"),
     # the older names
@@ -261,6 +267,9 @@ class App:
         self._bridge = MicMemory()  # the last moments of the microphone, for the sound before a recording
         self._bridge.start()
         self._hub = EventHub()
+        self._kept_back: dict[str, str] = {}  # the text of requests that were not sent, by their record
+        self._wakes = wake_log.WakeLog(LOG_DIR / "wakes", on_change=lambda: self._post(self._wakes_changed), about_now=self._about_now)
+        self._wakes.keep_clips = bool(self._settings.get("listen_clips"))
         self._speaker = Speaker(self._hub)
         # Which local models stay loaded, how long, and where they run.
         self._memory = ModelMemory(self._settings.get("keep_loaded"), places=self._settings.get("runs_on"))
@@ -1043,6 +1052,7 @@ class App:
         listen.cue_picked.connect(self._pick_cue)
         listen.word_wanted.connect(self._save_word)
         column.addWidget(listen)
+        self._fill_wakes(self._group(WAKES, page, column))
         kept = self._talk_card = TalkCard(bool(self._settings.get("talk_memory")), self._settings.get("talk_seconds"), talk_row)
         kept.switched.connect(self._switch_talk)
         kept.pause_switched.connect(lambda paused: self._settings.set("talk_paused", paused))
@@ -1080,6 +1090,25 @@ class App:
         rare.inside.addWidget(short)
         column.addStretch(1)
         return page
+
+    def _fill_wakes(self, into: Folded) -> None:
+        panel = self._wake_panel = wake_page.WakePanel(
+            self._wakes, lambda: self._settings.get("listen_word"), lambda record: record in self._kept_back,
+            bool(self._settings.get("listen_check")), bool(self._settings.get("listen_clips")))
+        panel.marked.connect(lambda record, mark: self._wakes.set(record, mark=mark))
+        panel.send_wanted.connect(self._send_kept_back)
+        panel.hear_wanted.connect(self._hear_clip)
+        panel.check_switched.connect(lambda on: self._settings.set("listen_check", on))
+        panel.clips_switched.connect(self._switch_clips)
+        panel.forget_wanted.connect(self._forget_wakes)
+        into.inside.addWidget(panel)
+        into.set_value(wake_page.in_short(self._wakes.day()))
+
+    def _switch_clips(self, on: bool) -> None:
+        self._settings.set("listen_clips", on)
+        self._wakes.keep_clips = on
+        if not on:
+            self._wakes.forget_clips()
 
     def _shortcut_row(self, key: str, title: str, note: str) -> QWidget:
         """What a button or key does, which one it is, and the button that changes it."""
@@ -2622,6 +2651,11 @@ class App:
                 self._asking.request_dropped()
             else:  # the talk before this request, in case it asks for that
                 self._asking.request_begins(time.monotonic() - self._spoken_before)
+        if by_name:
+            self._wake_ends = wake_log.CANCELLED
+        elif not typing:
+            self._wake, self._heard = self._wakes.add(wake_log.BUTTON), {}
+            self._wake_ends = wake_log.CANCELLED
         self._dictation.toggle(typing)
 
     # ---- always listening: the owner's word starts a request, see always_listening.py ----
@@ -2635,6 +2669,10 @@ class App:
     _teaching: Teaching | None = None  # the owner teaches or tries the word
     _testing = False  # it listens for a test, also when it is switched off
     _learned: tuple = ()  # what the listener knows of the owner's voice: the word, and when it was learned
+    _wake = ""  # the record of the request that runs, or ran last, in the owner's list (wake_log.py)
+    _wake_ends = wake_log.CANCELLED  # what became of it, when it ends without a text
+    _heard: dict = {}  # what was known of its word: how sure, and over the own voice
+    _wake_told = False  # the small sign says that a request was not sent
     _word_tried = 0  # counts the words that were tried, so an old result is not shown
 
     def _begin_listening(self) -> None:
@@ -2649,6 +2687,7 @@ class App:
             on_nothing=lambda: self._post(lambda: self._end_by_name(False)),
             on_state=lambda _state, _why: self._post(self._paint_listening),
             recording=self._recording, speaking=self._sounds, others=self._others_on_microphone, memory=self._bridge.memory)
+        self._listening.on_heard = self._note_word
         self._listening.pc = PcSound(lambda: (self._cue.prepare(), self._post(self._paint_talk)))
         self._cue = self._listening.cue = listening_cue.ListeningCue(lambda: next(iter(self._listening.pc.outputs), ""))
         self._cue.on_over = lambda: self._post(self._start_by_name)  # what is wanted and waited for it begins now
@@ -2660,11 +2699,82 @@ class App:
         self._assistant.small.keep_clear_of(self._overlay, self._listening_sign)
         self._listening_sign.clicked.connect(self._word_sign_clicked)
         self._listening_sign.talk_clicked.connect(self._talk_sign_clicked)
+        self._listening_sign.wake_clicked.connect(self._wake_sign_clicked)
+        self._wakes.tidy()
         self._apply_listening()
 
     def _sounds(self) -> bool:
         """Voice Hub can be heard now. A reply that is only being prepared, or that is muted, disturbs nobody."""
         return self._speaker.speaking and self._speaker.heard
+
+    # ---- the owner's list of what started a request, see wake_log.py ----
+
+    def _note_word(self, heard: dict) -> None:
+        """Something was taken for the word. Called from the listener's thread."""
+        starts = heard["starts"]
+        facts = {key: None if heard[key] is None else round(float(heard[key]), 2) for key in ("sure", "alike")}
+        record = self._wakes.add(wake_log.WORD, heard["sound"], over=heard["over"] or None, became=None if starts else wake_log.IGNORED, **facts)
+        if starts:
+            self._wake, self._heard = record, heard
+
+    def _about_now(self) -> dict:
+        """What is written beside a record. Called from the thread of the list."""
+        found = {"mic": self._others_on_microphone(), "front": _front_program()}
+        return {key: value for key, value in found.items() if value}
+
+    def _ordinary_talk(self, text: str) -> bool:
+        """The word was recognised by its sound, but only half, and it is not in the text. Cohere writes the word down reliably;
+        of other models that is not known. Over the own voice the word itself may be cut, so there the sound alone counts."""
+        sure, over = self._heard.get("sure"), self._heard.get("over")
+        return (bool(self._settings.get("listen_check")) and sure is not None and not over and self._dictation.model.startswith("Cohere")
+                and self._listening.call.doubted(text, sure))
+
+    def _keep_back(self, text: str) -> None:
+        """Not sent. On the disk are only a few words of it; the whole text is in memory, in case the owner wants it sent."""
+        self._kept_back[self._wake] = text
+        while len(self._kept_back) > MOST_KEPT_BACK:
+            self._kept_back.pop(next(iter(self._kept_back)))
+        self._wakes.set(self._wake, became=wake_log.STOPPED)
+        log.info("a request was not sent: it was only half sure, and the word is not in the text (how sure: %.1f)", self._heard["sure"])
+        self._on_cancelled(False)
+
+        def tell() -> None:
+            self._wake_told = True
+            self._paint_small_sign()
+            QTimer.singleShot(NOT_SENT_LASTS_MS, self._courier, forget)
+
+        def forget() -> None:
+            self._wake_told = False
+            self._paint_small_sign()
+
+        self._post(tell)
+
+    def _send_kept_back(self, record: str) -> None:
+        text = self._kept_back.pop(record, "")
+        if text:
+            text = self._listening.call.without(text, said=True)
+            self._wakes.set(record, became=wake_log.SENT, mark=wake_log.RIGHT, text=text[:wake_log.MOST_TEXT])
+            self._deliver(text, "assistant", "spoken")
+
+    def _wake_sign_clicked(self) -> None:
+        self._open_place("Talking", group=WAKES)
+
+    def _hear_clip(self, record: str) -> None:
+        """Plays the word. The listener is deaf meanwhile, or it would start a request."""
+        clip, listening = self._wakes.clip(record), self._listening
+        if clip is None or listening.held or self._recording():
+            return
+        listening.held = True
+        winsound.PlaySound(str(clip), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        QTimer.singleShot(int(clip.stat().st_size / 32) + 700, self._courier, lambda: setattr(listening, "held", False))
+
+    def _forget_wakes(self) -> None:
+        self._kept_back.clear()
+        self._wakes.forget_all()
+
+    def _wakes_changed(self) -> None:
+        self._groups[WAKES][0].set_value(wake_page.in_short(self._wakes.day()))
+        self._wake_panel.refresh()
 
     def _word_was_said(self) -> None:
         """Called from the listener's thread. The voice stops at once, also in the middle of a word."""
@@ -2823,6 +2933,8 @@ class App:
                 parts.append(listening_part(listening.state, listening.call.word, self._listening_tip))
             if (part := self._talk_part()) is not None:
                 parts.append(part)
+            if self._wake_told:
+                parts.append(not_sent_part(self._settings.get("listen_word")))
         self._listening_sign.show_parts(parts, self._overlay)
 
     def _word_sign_clicked(self) -> None:
@@ -3036,7 +3148,11 @@ class App:
 
     def _end_by_name(self, send: bool) -> None:
         if self._recording() and self._by_name:
-            self._dictation.stop() if send else self._dictation.cancel()
+            if send:
+                self._dictation.stop()
+            else:
+                self._wake_ends = wake_log.NOTHING
+                self._dictation.cancel()
 
     def _save_word(self, word: str) -> None:
         if problem := calling.problem(word):
@@ -3137,6 +3253,12 @@ class App:
     def _shortcut(self) -> str:
         return "dictate" if self._dictation is None or self._dictation.typing else "assistant"
 
+    def _cancelled(self, typed: bool) -> None:
+        """The recording was thrown away: by the owner, or because nothing was said after the word."""
+        if not typed:
+            self._wakes.set(self._wake, became=self._wake_ends)
+        self._on_cancelled(typed)
+
     def _on_cancelled(self, typed: bool) -> None:
         if self._asking is not None:
             self._asking.request_dropped()
@@ -3151,14 +3273,31 @@ class App:
         shortcut = "dictate" if typed else "assistant"
         how = "typed" if from_chat else "spoken"
         if self._by_name and not typed and not from_chat:
-            text = self._listening.call.without(text, said=self._listening.name is not None)  # "Phantom, stop talking" must arrive as "Stop talking"
+            whole, call = text, self._listening.call
+            place = call.written(whole)
+            self._wakes.set(self._wake, written=place is not None, around=wake_log.few_words(whole, place))
+            if self._ordinary_talk(whole):
+                self._keep_back(whole)
+                return
+            text = call.without(text, said=self._listening.name is not None)  # "Phantom, stop talking" must arrive as "Stop talking"
             if calling.stops_listening(text):
                 text = ""
+                self._wake_ends = wake_log.SWITCHED_OFF
                 self._post(lambda: self._settings.set("always_listening", False))
+            elif not text:
+                self._wake_ends = wake_log.EMPTY
+        elif not typed and not from_chat:
+            self._wake_ends = wake_log.EMPTY
+        if not typed and not from_chat:
+            self._wakes.set(self._wake, **({"became": wake_log.SENT, "text": text[:wake_log.MOST_TEXT]} if text else {"became": self._wake_ends}))
+        self._deliver(text, shortcut, how, typed)
+
+    def _deliver(self, text: str, shortcut: str, how: str, typed: bool = False) -> None:
+        """Tells the listeners, and sends a request to its address."""
         url = self._settings.get("send_to").strip()
         if not typed and text:  # kept first: the program's board may come back with it at once
             self._store.add_message("you", text, how, unheard=not (self._hub.listeners or url))
-        asked = self._asking.in_request(text, typed=from_chat) if self._asking is not None and not typed else None
+        asked = self._asking.in_request(text, typed=how == "typed") if self._asking is not None and not typed else None
         body = self._hub.publish("speech.finished", shortcut=shortcut, text=text, input=how, **({"talk": asked.id} if asked else {}))
         if asked is not None:  # it follows as an event of its own, to those who listen to the live stream
             self._asking.send(asked)
@@ -3253,7 +3392,7 @@ class App:
             on_finished=self._on_finished,
             on_processing=lambda busy: self._post(lambda: self._set_processing(busy)),
             on_words=lambda text: self._post(lambda: self._show_words(text)),
-            on_cancelled=self._on_cancelled,
+            on_cancelled=self._cancelled,
             on_error=lambda message: self._post(lambda: self._show_error(message)),
             on_listen_start=self._listen_start,
             on_listen_stop=self._listen_stop,
@@ -3389,6 +3528,18 @@ def _front_window() -> str:
         return f"{psutil.Process(process_id.value).name()} ({title.value})"
     except Exception:
         return "unknown"
+
+
+def _front_program() -> str:
+    """Only the program the owner is working in. A title of a window can say too much for a list that is kept."""
+    try:
+        import psutil
+
+        process_id = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.windll.user32.GetForegroundWindow(), ctypes.byref(process_id))
+        return psutil.Process(process_id.value).name() if process_id.value else ""
+    except Exception:
+        return ""
 
 
 def already_running() -> bool:

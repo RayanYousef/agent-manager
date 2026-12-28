@@ -48,6 +48,23 @@ class CallTest(unittest.TestCase):
         self.assertEqual(call.without("فنضم، شغل التايمر", said=True), "شغل التايمر")  # its sound was recognised: the spelling does not matter
         self.assertEqual(call.without("شغل التايمر", said=True), "شغل التايمر")
 
+    def test_where_the_word_is_written(self):
+        call = Call("Phantom")
+        for text, word in (("Phantom, go", "Phantom"), ("شغل التايمر يا فانتوم", "فانتوم"), ("طيب يا فندم، ابعتها", "فندم"), ("فنضم شغل التايمر", "فنضم"),
+                           ("ايه ده يا فندم؟ لا، وريني", "فندم")):
+            place = call.written(text)
+            self.assertEqual(text[slice(*place)] if place else None, word, text)
+        for text in ("هنا يعني هو ده ممكن يبقى اللي هيفرق", "We put nineteen point two one", "ده تمام يا سيدي", ""):
+            self.assertIsNone(call.written(text), text)
+
+    def test_ordinary_talk_is_doubted_only_when_the_sound_was_half_sure(self):
+        call = Call("Phantom")
+        self.assertTrue(call.doubted("We put nineteen point two one", 1.9))
+        self.assertFalse(call.doubted("We put nineteen point two one", 3.4))  # the speech model can miss the word
+        self.assertFalse(call.doubted("Phantom, open the timer", 1.6))
+        self.assertFalse(call.doubted("افتح التايمر يا فانتوم", 1.6))
+        self.assertFalse(call.doubted("", 1.6))
+
 
 class WordTest(unittest.TestCase):
     def test_a_word_that_cannot_work_is_refused_with_a_reason(self):

@@ -33,13 +33,13 @@ LOOKS = {  # state: fill, border, dot, text
     PAUSED: GREY,
     PROBLEM: AMBER,
 }
-LISTEN, TALK = "listen", "talk"
+LISTEN, TALK, WAKE = "listen", "talk", "wake"  # WAKE: a request was not sent, see wake_log.py
 PAUSE, PLAY = "pause", "play"
 
 
 @dataclass(frozen=True)
 class Part:
-    name: str  # LISTEN or TALK
+    name: str  # LISTEN, TALK or WAKE
     words: str
     look: tuple[str, str, str, str]
     symbol: str = ""  # what a click does: PAUSE, PLAY or ""
@@ -68,9 +68,14 @@ def problem_part(name: str, problem: str) -> Part:
     return Part(name, problem.partition(":")[0].rstrip("."), AMBER, tip=problem)
 
 
+def not_sent_part(word: str) -> Part:
+    return Part(WAKE, f"Not sent: no “{word}” in it", GREY, tip="It sounded a little like your word, but the word is not in the text.\nClick to see it, or to send it.")
+
+
 class ListeningSign(QWidget):
     clicked = Signal()  # on the green part
     talk_clicked = Signal()
+    wake_clicked = Signal()
 
     def __init__(self) -> None:
         super().__init__(None, FLAGS)
@@ -136,7 +141,7 @@ class ListeningSign(QWidget):
     def mouseReleaseEvent(self, event) -> None:
         part = self._part_at(event.position())
         if event.button() == Qt.LeftButton and part is not None:
-            (self.talk_clicked if part.name == TALK else self.clicked).emit()
+            {TALK: self.talk_clicked, WAKE: self.wake_clicked}.get(part.name, self.clicked).emit()
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)

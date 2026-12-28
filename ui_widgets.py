@@ -789,6 +789,10 @@ class Segments(QFrame):
     def choose(self, index: int) -> None:
         self._group.button(index).setChecked(True)
 
+    @property
+    def current(self) -> int:
+        return self._group.checkedId()
+
     def button(self, index: int) -> QPushButton:
         return self._group.button(index)
 

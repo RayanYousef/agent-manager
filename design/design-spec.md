@@ -212,7 +212,7 @@ This part replaces the five tabs described further below wherever they differ. T
 | Entry | What it answers | Open cards | Closed groups |
 | --- | --- | --- | --- |
 | Home | Is it working? The daily settings | Status, warnings (only while true), Quick settings, What you said | |
-| Talking | What happens when I speak | Talk buttons and Escape, Always listening, While I talk | Microphone, Words to expect, Sign on screen, Starting and stopping |
+| Talking | What happens when I speak | Talk buttons and Escape, Always listening, While I talk | What started a request (right below Always listening), Microphone, Words to expect, Sign on screen, Starting and stopping |
 | Replies | What happens when it answers | How a reply reaches me, Avatar, While the voice talks | Reply window |
 | Models | Which model, which voice | Two tabs, *Speech to text* and *Text to speech*; the graphics card's memory in one line above both | If it fails (both), Arabic text |
 | Setup, at the bottom under a line | What I set up once | Groq | Other programs, Finding problems |
@@ -228,6 +228,8 @@ This part replaces the five tabs described further below wherever they differ. T
 - A control that depends on a switch is greyed out while the switch is off.
 
 **Closed group** (`Folded`): closed at first. Its title in `strong`, and below it one quiet line that **says the present value** ("On, with words · Top centre · Locked"), amber when something is wrong. A `Show` / `Hide` button; a click on the heading works too.
+
+**A list in a closed group** (`WakePanel`, "What started a request"): tabs as a filter with a list of days beside them, then rows with a thin line between: time in `strong`, a badge for what became of it (sent green, not sent amber, the rest grey), small buttons (`26 px`) on the right of the same line; below it the words over the full width, and one quiet line that says why. Ten rows at first, then *Show more*.
 
 **Warning** (`Warnings`): amber, on Home, only while it is true, always with a button that fixes it.
 
@@ -485,7 +487,7 @@ A single lightweight borderless, click-through, always-on-top Qt `QWidget` posit
 
 **Teaching and testing the word** ([teach_page.py](../teach_page.py)) happen inside the card *Always listening*, not in a window of their own: a quiet counter, what to say in `24 px` semibold in the middle, a quiet line on how to say it, a banner with what came of the last one, and *Stop* on the right. The list of tries stays until it is closed.
 
-**Nothing steady by default** (26 December 2026). The sign shows only short messages, one pill in the place described here: *Writing it down...*, *Sent to Phantom* (2.5 seconds), why nothing was sent (4 seconds), and a problem of Always listening or Talk memory that lasts, in amber, once, for 6 seconds. Whether they listen or keep is said in their cards, on Home and in the tray menu (*Always listening: say "Phantom"*, *Talk memory: keeping 30 s*, *Pause talk memory*). The two steady pills below are only there with *Keep the small signs on the screen* (`steady_signs`), the last switch of the group *Sign on screen*.
+**Nothing steady by default** (26 December 2026). The sign shows only short messages, one pill in the place described here: *Writing it down...*, *Sent to Phantom* (2.5 seconds), why nothing was sent (4 seconds), *Not sent: no “Phantom” in it* in grey (6 seconds, a click opens the list), and a problem of Always listening or Talk memory that lasts, in amber, once, for 6 seconds. Whether they listen or keep is said in their cards, on Home and in the tray menu (*Always listening: say "Phantom"*, *Talk memory: keeping 30 s*, *Pause talk memory*). The two steady pills below are only there with *Keep the small signs on the screen* (`steady_signs`), the last switch of the group *Sign on screen*.
 
 As long as *Always listening* is on: a pill of `26 px`, as wide as its words, `12 px` semibold, in the middle of the place of the big sign, which replaces it while recording. Green (`TONES["ok"]`) with *Say "Phantom"*, grey while it pauses, amber when it cannot listen. It stands still, and a click switches the listening off.
 

@@ -51,6 +51,8 @@ def window(folder: str) -> App:
     made._tray_silent = MagicMock()
     made._tray, made._tray_toggle = MagicMock(), MagicMock()
     made._reload_timer, made._duck_timer = QTimer(), QTimer()
+    made._kept_back = {}
+    made._wakes = voice_hub.wake_log.WakeLog(Path(folder) / "wakes")
     made._window = voice_hub.Window()
     made._wheel_guard = WheelGuard(made._window)
     made._build_window()
@@ -72,6 +74,7 @@ class WindowTest(unittest.TestCase):
         self.enterContext(patch.object(voice_hub.App, "_set_mic"))
         self.enterContext(patch.object(voice_hub.App, "_apply_microphone"))
         self.app = window(folder)
+        self.addCleanup(self.app._wakes.written)  # before the folder is deleted
 
     def test_the_menu_is_short_and_every_page_name_still_opens_one(self) -> None:
         self.assertEqual(TABS, ("Home", "Talking", "Replies", "Models", "Setup"))

@@ -7,7 +7,9 @@
       -> not taught yet: what are the words (Cohere Nano, on the graphics inside the processor), and is it among them (calling.py)?
       -> only then a request is recorded, exactly as with the talk button, and it ends by itself after a silence
 
-What was not meant for the assistant is thrown away at once: no text and no sound of it is stored, logged or sent.
+What was not meant for the assistant is thrown away at once: no text and no sound of it is stored, logged or sent. The one
+exception is `on_heard`: each time it took something for the word, the list of the owner (wake_log.py) gets the numbers, and the two
+seconds of the word itself when it was the owner's voice.
 It hears nothing while a talk button records, and while another program uses the microphone. While Voice Hub speaks, a taught
 word is heard all the same: the own voice is taken out of the microphone's sound (own_voice.py). An untaught word is not.
 """
@@ -60,6 +62,7 @@ SENTENCE_SECONDS = 6  # what was said before the word in the same breath belongs
 OVER_VOICE = "strictly"  # so sure it must be at least while Voice Hub speaks; that costs hardly a call
 NAME_SECONDS = 0.9  # a request in the middle of a reply begins so long before the end of the word
 REQUEST_VOICE_SECONDS = 0.45  # so much voice after the word is the request, not the end of the word or the start tone
+CLIP_SECONDS = 2.0  # what `on_heard` gets of the word: what the networks looked at, and a little before it
 NO_SOUND = "no sound from the microphone"  # why, with PAUSED: nothing is wrong with the program
 ONLY_NAME = "only the name was said"  # why, with REQUEST: it waits for the request
 OFF, LOADING, LISTENING, PAUSED, REQUEST, PROBLEM = "off", "loading", "listening", "paused", "request", "problem"
@@ -162,6 +165,7 @@ class AlwaysListening:
         self.voice: VoicePrint | None = None  # knows the owner's voice, once it was taught
         self.only_owner = True  # the word counts only in that voice
         self.sense = "normal"  # how sure it must be, one of SENSES
+        self.on_heard: Callable[[dict], None] = lambda heard: None  # each time something was taken for the word, see `_tell_heard`
         self.trial: Callable[[dict], None] | None = None  # while the owner tries the word: told about each try, and nothing is started
         self.held = False  # deaf, while the owner teaches the word
         self.cue: ListeningCue | None = None  # the "Yes?" after the word, which is no part of the request
@@ -236,6 +240,7 @@ class AlwaysListening:
         self._own_loudness = 0.0  # of the owner in this request
         self._most_sure = -99.0  # of the taught way, since somebody began to speak
         self._alike: float | None = None  # how much the word was like the owner's voice, when it was not enough
+        self._was_alike: float | None = None  # the same for the newest word, enough or not
         self._read_as = ""  # only in a trial: the words of this try
         self._reported = False  # this try is told already
         self._voice_after = 0  # samples with a voice in them, after the word
@@ -401,6 +406,7 @@ class AlwaysListening:
                     late = (now - self._voice_at) / RATE + (PAUSE_SECONDS if not heard else 0) + time.monotonic() - begun
                     log.info("the word was heard: starting a request (%s, %.2f s to read it)",
                              "while the owner still spoke" if heard else f"{late:.2f} s after the last sound", time.monotonic() - begun)
+                    self._tell_heard(True, None, None)
                     self._on_call()
                     return
             if ended:
@@ -446,6 +452,7 @@ class AlwaysListening:
             log.info("the word was recognised by its sound%s (how sure: %.1f, %.2f s after it): starting a request",
                      " while Voice Hub spoke" if self._over_voice else "", value,
                      (now - ended) / RATE + time.monotonic() - begun)
+            self._tell_heard(True, value, ended)
             self.name.forget()
             self._on_call()
             return True
@@ -463,6 +470,7 @@ class AlwaysListening:
 
     def _owner_said_it(self, ended: int, sure: float) -> bool:
         """Whether the word up to this sample was said in the owner's voice."""
+        self._was_alike = None
         if self.voice is None or not self.only_owner:
             return True
         sound, end = self._sound_from(max(0, ended - int(max(SECONDS) * RATE)))
@@ -472,13 +480,27 @@ class AlwaysListening:
             log.exception("the voice could not be compared: the word counts")
             self.voice = None
             return True
+        self._was_alike = alike
         if alike >= LIKE:
             log.info("it is the owner's voice (%.2f)", alike)
             return True
         if self._alike is None:
             log.info("ignored: it sounded like the word (how sure: %.1f), but not like the owner's voice (%.2f)", sure, alike)
+            if self.trial is None:
+                self._tell_heard(False, sure, ended)
         self._alike = max(alike, self._alike if self._alike is not None else -1.0)
         return False
+
+    def _tell_heard(self, starts: bool, sure: float | None, ended: int | None) -> None:
+        """For the owner's list. The sound is only the word, and only in the owner's voice: of other people nothing is kept."""
+        sound = np.zeros(0, dtype=np.float32)
+        if starts and ended is not None and self._was_alike is not None:
+            sound, end = self._sound_from(max(0, ended - int(CLIP_SECONDS * RATE)))
+            sound = sound[:len(sound) - (end - ended)].copy()
+        try:
+            self.on_heard({"starts": starts, "sure": sure, "alike": self._was_alike, "over": self._over_voice, "sound": sound})
+        except Exception:  # a list that cannot be written must not cost a request
+            log.exception("the word could not be noted")
 
     def _report(self, what: str, now: int, seconds: float = 0.0) -> None:
         """Tells the owner's trial how a try went. The words are only kept for that, and only then."""

@@ -36,6 +36,25 @@ A good word has two or three syllables and is not said every day.
 
 Your recordings are in `%LOCALAPPDATA%\voice-hub\my-voice` and never leave your PC. **Delete my recordings** deletes them and what was learned.
 
+## When it started by mistake
+
+Open **What started a request**, right below the card. It lists each time something sounded like your word: the time, how sure it was, whether it was your voice, which program used the microphone, and what became of it.
+
+1. **Not for Phantom** (with your own word) marks a request you did not mean. One click, and *Undo* takes it back. These marks show which rule would help.
+2. **Hear it** plays the word itself, two seconds at most.
+3. The buttons above the list show only what was sent, not sent, or ignored. The list on the right opens an earlier day.
+
+**Some mistakes are not sent at all.** The sound of the word can be only *half sure* (below 3.0). Then the written text decides: when nothing like your word is in it, it was ordinary talk. A small sign says "Not sent" for six seconds, and **Send it** in the list still sends it, until Agent Manager is closed. *Do not send what has no word in it* switches this off.
+
+This works for a taught word and the Cohere speech models. Other models may write the word down less reliably, so with them everything is sent.
+
+| Three days of one owner, 89 requests | Sent before | Sent now |
+| --- | --- | --- |
+| Meant for the assistant | 73 | 72. The one that is missing was 0.6 sure, which *Strictly* does not let start |
+| Ordinary talk | 16 | 7 |
+
+This is a small sample, and the limit of 3.0 was chosen on the same requests. It comes after the recording, so the "Yes?" still sounds. Talk *about* the assistant still starts a request, because the word is in it.
+
 ## How it works
 
 Taught:
@@ -83,7 +102,8 @@ Measured on one laptop (Ryzen 5 5600H), mostly with computer voices, so take the
 
 ## Privacy
 
-- Before the word: at most 14 seconds of sound, in memory only. No text and no sound goes to a file, the log or the internet. This also holds when you use an online model for your requests.
+- **What started a request** stays in `%LOCALAPPDATA%\voice-hub\wakes` on your PC. Each day is deleted after 14 days with its texts and sounds; of marked ones only the numbers stay. Of a request that was not sent only a few words are written there. The sound of the word is kept only in your own voice, never of a voice that was ignored, and *Keep the sound of the word* switches it off and deletes it. **Delete the list** deletes everything.
+- Before the word: at most 14 seconds of sound, in memory only. Of these, only the two seconds of the word itself are kept, in the list above. Nothing else goes to a file, the log or the internet. This also holds when you use an online model for your requests.
 - After the word it is a normal request: the text goes to the program that listens, and its model provider. When it hears the word by mistake, that sentence is sent too.
 
 ## Sources

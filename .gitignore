@@ -40,6 +40,7 @@ tests/voice-samples/
 *.tar.bz2
 
 # Logs, caches, local settings
+wakes/
 *.log
 logs/
 .cache/

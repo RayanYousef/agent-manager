@@ -254,6 +254,35 @@ class SoundOfTheWordTest(ListenerTest):
         self.hear((2, 0.3), (1, 0))
         self.assertEqual(self.done, [])
 
+    def noted(self, alike):
+        """What the owner's list is told. The word begins 0.5 s after the talk."""
+        self.taught()
+        notes = []
+        self.listener.on_heard = notes.append
+        self.listener.voice = None if alike is None else SimpleNamespace(ready=lambda: None, like=lambda _sound: alike)
+        self.hear((3, 0), (0.5, 0.1), (0.2, 0.3), (1, 0))
+        return notes
+
+    def test_each_start_is_noted_with_the_word_itself(self):
+        note, = self.noted(0.5)
+        self.assertEqual((note["starts"], note["sure"], note["alike"], note["over"]), (True, 5.0, 0.5, False))
+        self.assertLessEqual(len(note["sound"]) / RATE, always_listening.CLIP_SECONDS)
+        self.assertGreater(note["sound"].max(), 0.29)  # the word is in it
+        self.assertEqual(self.done, ["call"])
+
+    def test_of_other_people_no_sound_is_noted(self):
+        note, = self.noted(0.1)
+        self.assertEqual((note["starts"], note["alike"], len(note["sound"]), self.done), (False, 0.1, 0, []))
+        note, = self.noted(None)  # it is not known whose voice it is
+        self.assertEqual((note["starts"], note["alike"], len(note["sound"])), (True, None, 0))
+
+    def test_a_list_that_fails_costs_no_request(self):
+        self.taught()
+        self.listener.on_heard = lambda _heard: 1 / 0
+        with self.assertLogs("always-listening", "ERROR"):
+            self.hear((1, 0), (0.5, 0.1), (0.2, 0.3), (1, 0))
+        self.assertEqual(self.done, ["call"])
+
     def answered(self, somebody):
         """"Yes?" sounds after the word, and comes back to the microphone. `somebody`: the owner spoke at the same time."""
         self.taught()

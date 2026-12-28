@@ -5,6 +5,9 @@ The owner chooses the word. The speech model may write it in Arabic or in Englis
 
 The name anywhere is a call. It is taken off the request where one speaks *to* somebody: at the beginning, after
 "يا" or "hey", or as the very last word after a comma. In "Tell Phantom I am late" it stays.
+
+When the word was only recognised by its sound, the finished text has the last word (`Call.doubted`): half sure, and nothing like
+the word written down, was ordinary talk.
 """
 from __future__ import annotations
 
@@ -15,6 +18,8 @@ LEAST_LETTERS = 4  # a shorter word sounds like too many others
 MOST_LETTERS = 30
 LONG_ENOUGH = 4  # so many consonants in the same order are the word, however the vowels are written
 HARDLY_ALIKE = 0.6  # enough where the word was certainly said
+SURE_ENOUGH = 3.0  # from here on the sound alone counts, whatever was written down. Of 73 real requests 5 were written without the
+# word, 4 of them with 3.4 or more. Ordinary talk without the word had 2.5 at most, but for one case (26 to 28 December 2026)
 ALIKE = 0.8  # how equal the sounds must be otherwise, 0 to 1
 
 # Words that may stand before the name, in the way `sound` writes them. They are also taken off the request.
@@ -146,6 +151,29 @@ class Call:
         """Whether the name is in it. Anywhere counts: the owner hardly ever talks about the assistant (26 December 2026)."""
         return bool(self._find(list(_WORD.finditer(text))))
 
+    def written(self, text: str) -> tuple[int, int] | None:
+        """Where the word stands in a text, as (start, end), also when it is only a little like it at a place where one calls
+        somebody: at the beginning, or after "يا" and "hey"."""
+        words = list(_WORD.finditer(text))
+        if found := self._find(words):
+            first, after = found[0]
+            return words[first].start(), words[after - 1].end()
+        if len(self._parts) != 1:
+            return None
+        sounds = [sound(match[0]) for match in words]
+        for at, match in enumerate(words):
+            called = at < 3 and self._only_before(sounds[:at]) or at and sounds[at - 1] in _TO
+            if called and self._hardly_alike(sounds[at]):
+                return match.start(), match.end()
+        return None
+
+    def _hardly_alike(self, heard: str) -> bool:
+        return SequenceMatcher(None, _bones(heard), _bones(self._parts[0])).ratio() >= HARDLY_ALIKE
+
+    def doubted(self, text: str, sure: float) -> bool:
+        """Whether this was ordinary talk: the sound was only half sure (`sure`), and nobody wrote down anything like the word."""
+        return bool(_WORD.search(text)) and sure < SURE_ENOUGH and self.written(text) is None
+
     def without(self, text: str, said: bool = False) -> str:
         """The request without the call: "Hey Phantom, start my timer." -> "Start my timer."
 
@@ -157,7 +185,7 @@ class Call:
             for at, match in enumerate(words[:3]):
                 if not self._only_before([sound(word[0]) for word in words[:at]]):
                     break
-                if SequenceMatcher(None, _bones(sound(match[0])), _bones(self._parts[0])).ratio() >= HARDLY_ALIKE:
+                if self._hardly_alike(sound(match[0])):
                     places = [(0, match.end())]
         for begin, end in reversed(places):
             left, right = text[:begin].rstrip(" ,،-–"), text[end:].lstrip(" ,،.!?؟:-–…")
