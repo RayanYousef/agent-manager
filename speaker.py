@@ -126,6 +126,7 @@ OMNIVOICE_START_SECONDS = 180  # still not loaded then: it is stopped
 # Much more means it is stuck, most often because another program filled the graphics card.
 OMNIVOICE_SENTENCE_SECONDS = 20
 OMNIVOICE_LETTER_SECONDS = 0.2  # on top, for each letter
+OMNIVOICE_KEEP_SECONDS = 120  # it stays loaded this long after its last sentence: loading it takes 20 to 30 seconds of hard work
 OMNIVOICE_HOLD_SECONDS = 10 * 60  # after it was stuck it is not asked for this long, so not every reply waits for it
 ARABIC_HOLD_SECONDS = 5 * 60  # after the program of an Arabic voice stopped or hung, Supertonic reads for this long
 # The engines that take memory, by their key in model_memory.MODELS.
@@ -589,6 +590,8 @@ class Speaker:
     ready: ReadyPhrases | None = None
     _voice, _speed = DEFAULT_VOICE, 1.0
     _asked = ""  # the voice the text being made now was meant for, also while a fallback speaks
+    _closed = False
+    _omnivoice_rest: threading.Timer | None = None  # runs out when nobody asked for OmniVoice for a while
     _omnivoice_until = 0.0  # time.monotonic() before which OmniVoice is not asked, because it was stuck
     _at_work = 0  # texts being made right now
     _now: _Speech | None = None
@@ -617,6 +620,9 @@ class Speaker:
         # Called when a sentence begins to sound, with what the reply is about and where its words are in the shown text.
         # Without a listener no places are kept, and no "speaking.sentence" is sent.
         self.on_place: Callable[[dict, int, int, str], None] | None = None
+        # Called when a text is through, with what it was about and "completed", "failed" or "interrupted"; and when everything was stopped.
+        self.on_done: Callable[[dict, str], None] | None = None
+        self.on_stopped: Callable[[], None] | None = None
         self._hub = hub if hub is not None else EventHub()
         # The Arabic voice that reads Arabic texts by itself, whatever voice is chosen. Empty: off.
         self.arabic_voice = ""
@@ -681,7 +687,13 @@ class Speaker:
     def coming(self) -> bool:
         """A reply that is heard is being made or played, or waits in the queue."""
         with self._lock:
-            return any(speech.aloud or not self.muted for speech in self._pending)
+            return any((speech.aloud or not self.muted) and not speech.about.get("reading") for speech in self._pending)
+
+    @property
+    def replying(self) -> bool:
+        """The same also for one that nobody hears. The sentences of a document that is read aloud (read_aloud.py) are no reply."""
+        with self._lock:
+            return any(not speech.about.get("reading") for speech in self._pending)
 
     def hush(self) -> None:
         """The owner muted the voice: that counts for a reply they had asked to hear too."""
@@ -714,9 +726,9 @@ class Speaker:
         """
         sentences = split_sentences(text)
         output = "show" if show_only else "both" if aloud and self.output == "show" else self.output
+        if interrupt:
+            self.stop()
         with self._lock:
-            if interrupt:
-                self._stop_locked()
             whole = self._add_piece(reply, text) if reply and sentences else None
         if whole is not None and whole.stopped:
             return 0
@@ -769,10 +781,15 @@ class Speaker:
         known = self._replies.get(reply)
         return "" if known is None or known.stopped else known.text
 
-    def stop(self) -> None:
-        """Stops speaking at once and forgets everything that was still waiting."""
+    def stop(self, tell: bool = True) -> None:
+        """Stops speaking at once and forgets everything that was still waiting. `tell`: also `on_stopped`."""
         with self._lock:
             self._stop_locked()
+        if tell and self.on_stopped is not None:
+            try:
+                self.on_stopped()
+            except Exception:
+                log.exception("the listener for a stopped voice failed")
 
     def _stop_locked(self) -> None:
         for reply in self._replies.values():
@@ -888,6 +905,10 @@ class Speaker:
 
     def close(self) -> None:
         self.stop()
+        with self._lock:
+            self._closed = True
+            if self._omnivoice_rest is not None:
+                self._omnivoice_rest.cancel()
         self._omnivoice.close()
         for engine in list(self._small.values()):
             engine.close()
@@ -926,6 +947,35 @@ class Speaker:
         self.try_omnivoice()
         self._omnivoice.begin()
         return True
+
+    def _rest_omnivoice(self) -> None:
+        """Lets OmniVoice go, and with it the memory of the graphics card, when nobody asks for it for a while from now on. Not the
+        voice the owner chose, and not one they keep loaded."""
+        with self._lock:
+            if self._omnivoice_rest is not None:
+                self._omnivoice_rest.cancel()
+            if self._closed:
+                return
+            timer = self._omnivoice_rest = threading.Timer(OMNIVOICE_KEEP_SECONDS, self._omnivoice_unused)
+            timer.daemon = True
+            timer.start()
+
+    def _omnivoice_unused(self) -> None:
+        with self._lock:
+            if self._closed or self._omnivoice_rest not in (None, threading.current_thread()):
+                return  # it was asked for in this very moment, and has a new timer
+            self._omnivoice_rest = None
+        if not self._omnivoice.running or not self._automatic("omnivoice") or self.voice.startswith(OMNIVOICE):
+            return
+
+        def drop() -> None:
+            with self._lock:
+                if self._omnivoice_rest is not None:
+                    return  # used once more meanwhile
+            self._omnivoice.close()
+
+        if not self._free(drop):
+            self._rest_omnivoice()  # a text is being made
 
     def try_omnivoice(self) -> None:
         """The owner chose or loaded OmniVoice: ask it again, also when it was stuck a moment ago."""
@@ -1111,16 +1161,19 @@ class Speaker:
             if not sentence:
                 self._omnivoice.begin()  # it loads by itself, and other voices can speak meanwhile
                 return None
-            made = self._omnivoice.make(sentence, name, instruct, speed)
+            try:
+                made = self._omnivoice.make(sentence, name, instruct, speed)
+            finally:
+                self._rest_omnivoice()
             self._was_used("omnivoice")
             self._unload_kokoro()  # only once OmniVoice works, so a fallback is ready while it does not
             self._unload_supertonic()
             self._unload_small()
             return made
-        # OmniVoice is not needed for the other sources, so free the graphics card. Not when this voice only
-        # stands in for it: the next text asks for it again, and loading takes half a minute.
-        if self._automatic("omnivoice") and not self._asked.startswith(OMNIVOICE):
-            self._omnivoice.close()
+        # OmniVoice is not needed for the other sources. A program that makes a narration with it asks sentence by sentence, and
+        # the owner's replies come in between, so it goes only when nobody asked for it for a while.
+        if self._omnivoice_rest is None and self._omnivoice.running:
+            self._rest_omnivoice()
         small = voice_models.model_of(voice)
         if small is not None:
             # Kokoro stays: it is the usual voice, and the fallback.
@@ -1446,6 +1499,7 @@ class Speaker:
                     self._close_output()
             else:
                 self._settle()  # "finished" still means the sound has been heard; the speaker stays open
+            ended = "failed" if status == "failed" else "interrupted" if speech.cancelled.is_set() else "completed"
             with self._lock:
                 self._pending.discard(speech)
                 if started:
@@ -1458,3 +1512,8 @@ class Speaker:
             self._now = None
             if started:
                 self._tell(False)
+            if self.on_done is not None:
+                try:
+                    self.on_done(speech.about, ended)
+                except Exception:
+                    log.exception("the listener for a text that is through failed")

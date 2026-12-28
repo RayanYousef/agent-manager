@@ -53,7 +53,11 @@ A comment line (`: still here`) arrives every 15 seconds to keep the connection 
 | `speaking.finished` | Playback for that request ends. | `speech_id`, `voice`, `status` |
 | `assistant.action` | The owner pressed a button in the assistant window. | `action` and more, see [the assistant window](#the-assistant-window) |
 | `review.sent` | The owner sent the answers of a request. | `id`, `version`, `title`, `from`, see [the review window](#the-review-window) |
+| `review.reading` | A request is read aloud, or no longer. | `id`, `state` (`reading`, `paused`, `ended`, `failed` or `off`), `heading` |
 | `review.state` | The owner did something else with a request. | `id`, `state` (`set-aside`, `read`, `removed`, `expired`, or `waiting` when it waits again), `title`, `from` |
+| `review.asked` | The owner asked something in the review window and waits for the answer there. | `id`, `question` (its id), see [questions](#questions-while-reading) |
+| `review.left` | The window or the request was closed after such a question. A helper that still runs can end. | `id` |
+| `review.passed` | The owner gave a question to somebody else. | `id`, `question`, `choice` (`session` or `manager`) |
 
 `shortcut` says which button was used:
 
@@ -316,12 +320,13 @@ A voice name is `<source>: <voice>`. The sources:
 ### GET /status
 
 ```json
-{"speaking": false, "available": true, "voice": "Kokoro: Fable (British, male)", "event_listeners": 0}
+{"speaking": false, "available": true, "voice": "Kokoro: Fable (British, male)", "event_listeners": 0, "reading": null}
 ```
 
 - `speaking`: a speech request has started playing and is still in progress.
 - `available`: at least one voice is installed.
 - `event_listeners`: how many programs are connected to `/events`.
+- `reading`: the plan or report that is read aloud now: `{"id": "r-1a2b3c4d", "state": "reading", "heading": "Costs", "sentence": "It costs five euros."}`. See [reading aloud](#reading-aloud).
 
 ## The assistant window
 
@@ -341,7 +346,9 @@ Send it after every change, and again each time you connect to `GET /events`. It
     "place": "deepseek-plugins", "session": "Sidebar fixes", "sessionId": "s1",
     "said": "the owner's words", "how": "spoken", "understood": "what they were taken to mean",
     "additions": [{"text": "make it blue", "at": 0, "delivered": false}],
+    "steps": [{"text": "a part that is finished", "at": 0}],
     "report": {"status": "done", "summary": "...", "next": "...", "at": 0},
+    "was": "its name before a rename", "renamedAt": 0,
     "startedAt": 0, "changedAt": 0, "finishedAt": 0
   }],
   "questions": [{
@@ -362,17 +369,20 @@ Send it after every change, and again each time you connect to `GET /events`. It
 | Needed | `version` (1); a task's `id`, `name`, `state`; a question's `id`, `title`; a choice's `id`, `label`; a message's `id`, `who`, `text`, `at`. Everything else may be missing. Unknown fields are ignored. |
 | Times | Milliseconds since 1970. |
 | `state` | `working`, `needs-you`, `problem`, `done`, `stopped` |
+| `steps`, `was` | Both may be missing. `steps` are the finished parts of a task that still works, the newest last: the card shows the last one, and the `next` of the report as what is in work now. `was` is shown for a day after `renamedAt`. |
+| Groups | The window puts a `problem` under "Problem" for three hours after its report, then under "Left open" while it has no `finishedAt`. Only `needs-you` stands under "Needs you". |
 | `mood` | `calm`, `thinking`, `happy`, `needs-you`, `problem`, `tired`. While the owner records a request the window shows "Listening", and while a reply is spoken "Talking" (or the `mood` of that reply). |
 | `kind` | `question`, `delete`, `permission` |
 | `style` | `primary`, `plain`, `danger` |
 | `who`, `how` | `you` or `manager`; `spoken` or `typed` |
 | `unheard` | Only `true` counts, on a message. On one of the `manager`: the owner did not hear it, for example because Agent Manager was closed. The window then shows "you did not hear this". On one of `you` it shows "nobody was listening". Leave it out as soon as it is no longer so. |
 | `questions` | Only open ones, the newest last. A new one opens the small view. Leave it out of the next board when it is answered. |
-| Who asks | Every question shows its workspace and its session: its own `place` and `session`, else those of its task. Without them it shows the `name` of the board. `by` is who asks on behalf of that session. |
+| `quiet` | Only `true` counts, on a question. It waits behind the round sign, in the card of its session, and does not come to the side by itself; a reply about its `task` or session brings it there. For what a session asks in a chat of its own, where the owner can answer it too. |
+| Who asks | Every question shows its workspace and its session: its own `place` and `session`, else those of its task. Without them it shows the `name` of the board. `by` is who asks on behalf of that session. With `sessionId` (its own, or that of its task) the question stands in one card with the requests of that session. |
 | `sessions` | Optional: sessions that have a request in [the review window](#the-review-window), as they are called now. A request with the same `id` in its `session` gets the new title and workspace; an empty `place` means that it is in no workspace, and without `place` the one from before stays. The tasks with a `sessionId` count too. So send the board after a session was renamed or moved. |
 | Limits | 500 tasks, 50 questions, 8 choices, the newest 100 messages, 20,000 letters per text, 8 MB in all. |
 
-Optional: `"notes": true` on the board says that your program reads `details` of an answer, see below. Then "While you were away" lets the owner write something with the button of a question (`kind` `question`). Without it there is no such box, so nothing they write is lost.
+Optional: `"notes": true` on the board says that your program reads `details` of an answer, see below. Then "While you were away" lets the owner write something with the button of a question (`kind` `question`). Without it there is no such box, so nothing they write is lost. `"helper": true` says that it answers [questions in the review window](#questions-while-reading) right away. Without it *Explain* and a question note go along with Send, as always.
 
 ### POST /assistant/words
 
@@ -383,12 +393,13 @@ Optional: `"notes": true` on the board says that your program reads `details` of
 | `action` | More fields | Meaning |
 | --- | --- | --- |
 | `answer` | `question`, `choice`, sometimes `details` | A button of a question was pressed. `details` is what the owner wrote with it, only for a board with `notes`. Read it before you act: "Yes, but only the first one" is no plain yes. The question stays until your next board leaves it out; after 10 seconds without a change the owner can press again. |
-| `dismiss` | `question` | The owner dismissed the question: neither a yes nor a no. Take it off the board and do not ask it again. Here it is gone at once, and the event comes a few seconds later, when they can no longer undo it. As long as your boards still have it, it is told again, at most once a minute. |
+| `dismissed` | `question` | The owner dismissed the question: neither a yes nor a no. Take it off the board, and that is all: **send no message to anybody and start no turn for it**. The owner only hides it, and every message costs. Whoever looks it up later may see that it was dismissed. Here it is gone at once, and the event comes a few seconds later, when they can no longer undo it. As long as your boards still have it, it is told again, at most once a minute. Its name was `dismiss` before 27 December 2026. |
 | `open` | `task` | Open the session of this task. |
 | `add_word`, `remove_word` | `word` | The owner changed the words to expect. |
 
+- **The choice id `open`** is for a button that only opens the session. The event is sent, and the question waits on: it is no answer, and the sign still counts it.
 - **Two choice ids never send an event**, because Agent Manager does them itself: `edit` puts the question's `understood` text (or `heard`) in the text box, and `again` asks the owner to press the request button and say it again. The result arrives as an ordinary `speech.finished`.
-- Closing the window answers nothing. An open question then waits behind the round sign, and its window does not come a second time, also not after a restart.
+- Every open question stands at the side with its session and its own buttons until it is answered, also after a restart or a break of the connection. Closing the window answers nothing: what stood there then waits behind the round sign. A new question comes to the side again, and so does a closed one when a spoken or shown reply is about its `task`.
 - An older Agent Manager answers 404 to the two addresses.
 
 ## The review window
@@ -396,6 +407,8 @@ Optional: `"notes": true` on the board says that your program reads `details` of
 For more than one small question: several questions at once, a list to approve, a report or a plan. The owner answers with clicks, can add details to every point, and presses Send. Any program with the key can use it. A request does nothing by itself: no text in it is run, opened or loaded, and an answer changes nothing here. What a yes means is up to your program.
 
 A new request does not open a window. A small round sign is always there and counts what waits; a click on it opens it. The window opens by itself only with `asked` or `now`, or after `/show`, and it never takes the keyboard.
+
+**One session has one card.** Everything that waits from one session (`session.id`, or `from.id`) stands in one card: its requests and its small questions. The sign counts cards. *Later*, *Set aside* and *Dismiss* are for the whole card. A newer version of a request takes the place of the older one, so send corrections freely, but never two requests for the same thing.
 
 ### POST /reviews
 
@@ -424,7 +437,7 @@ A new request does not open a window. A small round sign is always there and cou
 | `items` | Up to 500 points. `kind` is `yes-no`, `choice` (2 to 9 `options` with `id`, `label`, `note`), `text`, or `step` for one step of a plan, which can be commented on and needs no answer. Optional: `group` (a heading), `source`, `why`, `hint`, `suggested`. |
 | `document` | A plan or a report as one text in Markdown, up to 300,000 letters: headings, lists, tables, code, quotes. HTML in it stays letters, pictures are only named, links do nothing. The owner can select any part and leave a note. |
 | `plan` | `true`: the text needs approval. It gets a button for that. |
-| `follows` | A new version: the id of the request before it. The owner sees what became of each of their notes. |
+| `follows` | A new version: the id of the request before it. When that one still waits, the new one takes its place under the same id. The owner sees what became of each of their notes. |
 | `replies` | With `follows`, or when you change a request: `[{"note": "n1", "text": ""}]`, your answer to a note. |
 | `blocks` | Instead of `document`: up to 200 parts of a report, shown above the points: `{"type": "text", "text": ""}`, also `heading` and `warning`; `{"type": "list", "items": []}`; `{"type": "table", "head": [], "rows": [[]]}` (2,000 cells in all). All plain text. |
 | `now` | You cannot go on without an answer: the window opens by itself, after a game or a call has ended. The owner can turn this off. |
@@ -432,6 +445,8 @@ A new request does not open a window. A small round sign is always there and cou
 | `expires_minutes` | How long it waits. Without it, and at most, 30 days. |
 
 Answer: `{"id": "r-1a2b3c4d", "version": 1, "state": "waiting", "on_screen": false}`. Sending the same request again, for example after a lost answer, gives the one that waits already, also when the owner set it aside (`state` says so). A report they have read is shown again.
+
+**A newer version replaces the older one.** That is a request of the same sender for the same session that `follows` one that still waits, or has the same title and shares a point with it (or both are a text). It keeps the `id`, `version` goes up, the owner sees that it was updated, and the answer has `"updated": true`. What the owner marked stays on every point that did not change. Anything else is a request of its own in the same card.
 
 ### GET /reviews/{id}
 
@@ -442,7 +457,8 @@ Answer: `{"id": "r-1a2b3c4d", "version": 1, "state": "waiting", "on_screen": fal
 | `read` | A report without points was read. It needs no Send. A changed report waits again, and so does one the owner opens once more to leave a note, so `sent` can still follow. |
 | `sent` | The owner sent the answers. |
 | `expired`, `withdrawn` | It waited too long, or a program took it back. |
-| `removed` | The owner dismissed it: neither a yes nor a no (`reason` says that too). Only the id is left. Do not send it again. It is told a few seconds after the click, when they can no longer undo it. |
+| `replaced` | An older version that was once a request of its own. `replaced_by` is the id of the newest one; the answer is there. While that one is open, `state` is `waiting`. |
+| `removed` | The owner dismissed it: neither a yes nor a no (`reason` says that too). Only the id is left. Do not send it again, and tell nobody. You see it a few seconds after the click, when they can no longer undo it. The event for it is `review.dismissed` with `id`, `title` and `from`; it is only for your own notes. |
 
 With `?wait=50` the answer comes when the state changes or the request is closed, or after that many seconds (at most 50). The event `review.sent` tells it too. What the owner has marked but not sent is never told. After `sent`:
 
@@ -492,6 +508,19 @@ After `sent`, a request with a `document` or `blocks` also has `notes`, and a `p
 - Send the new version as a new request with `follows`. When you change a request that still waits, the notes stay, also those whose part is gone.
 - A report that got no note is `read` and needs no Send.
 
+### The note on the whole
+
+The owner can also write one note on the whole document, or on the whole request when it has no text. After `sent` it is there with or without other notes:
+
+```json
+{"comment": "Shorter, please.", "general_note": {"id": "whole", "about": "the whole document", "text": "Shorter, please."}}
+```
+
+- `about` is `the whole document` or `the whole request`. Without such a note there is no `general_note`, and `comment` is empty.
+- It is never an approval, and belongs to no part of the text.
+- Answer it like the others: `"replies": [{"note": "whole", "text": ""}]`. The new version shows it with your answer.
+- `comment` has the same words, for programs from before 27 December 2026.
+
 ### GET /reviews
 
 How things stand with the requests of every program, in short: the open ones first, then the last closed ones, at most 30, and `more` for the rest.
@@ -501,7 +530,7 @@ How things stand with the requests of every program, in short: the open ones fir
  "more": 0, "questions": [{"id": "q1", "state": "set-aside"}]}
 ```
 
-`points` is how many need an answer; `answered`, `notes` (how many) and `approved` are only there after `sent`. `"later": true` stands beside `waiting` when the owner left it for later. `questions` are the ones of [the board](#post-assistantboard) the owner set aside, dismissed or left for later; the question itself stays yours, and an answer still comes as `assistant.action`. Ask for this when you need it; there is no reason to ask again and again.
+`points` is how many need an answer; `answered`, `notes` (how many, with the one on the whole) and `approved` are only there after `sent`. `"later": true` stands beside `waiting` when the owner left it for later. `questions` are the ones of [the board](#post-assistantboard) the owner set aside, dismissed or left for later; the question itself stays yours, and an answer still comes as `assistant.action`. Ask for this when you need it; there is no reason to ask again and again.
 
 ### Changing, filling, showing and taking back
 
@@ -510,7 +539,33 @@ How things stand with the requests of every program, in short: the open ones fir
 | `PUT /reviews/{id}` | The whole request again. Answers to points that stayed the same are kept. A point with another text, `why`, `group` or option asks again, and shows the old text and the old answer. When the title, the report or another text around the points changed, the owner is told and the answers stay. |
 | `POST /reviews/{id}/fill` | `{"answers": [{"item": "p1", "answer": "card", "details": ""}]}`: what the owner said by voice. Each point once. `"mark": "other"` with their words in `details`, or `"mark": "ask"`, stands instead of an `answer`. It is marked "From your voice", and the owner still checks and sends it: a Send that comes before they could see it does not count. |
 | `POST /reviews/{id}/show` | Opens the window on it, because the owner asked for it. |
+| `POST /reviews/{id}/read-aloud` | Reads its plan or report to the owner, see below. |
+| `DELETE /reviews/{id}/read-aloud` | Stops that. |
+| `GET`, `POST /reviews/{id}/questions/{question}` | Reads a question the owner waits for, and answers it, see below. |
 | `DELETE /reviews/{id}` | Takes it back. Optional body: `{"reason": ""}`. |
+
+#### Reading aloud
+
+`POST /reviews/{id}/read-aloud` opens the window on the request and reads its text there, sentence by sentence. The sentence that is heard is marked and the text scrolls along.
+
+- `{}` reads from the start to the end. `{"heading": "Costs"}` begins at a heading, which may be written a little differently; a heading that is not there answers 400 with the list of them. With `"section_only": true` it ends with that section.
+- `{"go_on": true}` goes on after a pause, or after a section with what follows it.
+- Tables and lists are read as short sentences. Links, ids, paths and code are left out.
+- The answer has `"reading": {"id", "state", "heading", "sentence"}`, and so have `GET /reviews/{id}` and `GET /reviews` while it is read. The event `review.reading` tells every new state.
+- It pauses when the owner speaks, presses `Esc` or switches the voice off, after `POST /stop`, and after a `/speak` with `interrupt`. A `/speak` without `interrupt` is said between two sentences, and then the reading goes on. So say nothing after you started it.
+- It is heard also when the voice is off, because the owner asked for it. It ends when the window closes or shows another request. The owner has the same buttons in the window.
+
+#### Questions while reading
+
+A program that says `"helper": true` on [the board](#post-assistantboard) gets `review.asked` when the owner presses *Explain* or asks about a marked part. The answer appears in the same place while the window stays open.
+
+1. `GET /reviews/{id}/questions/{question}` gives the `question`, the `part` it is about (with `heading`, or the `point` with its options), `earlier` questions and answers about the same part, and the request: `title`, `why`, `document` or `blocks`, `session`, `from`, `plan`, `version`.
+2. `POST` to the same address `{"state": "working"}` at once, then again and again with `text`, the whole answer so far. End with `{"state": "done", "text": "", "unsure": true}` (`unsure` only when you do not know), or `{"state": "failed", "error": "No connection."}`.
+
+- Without a first sign after 12 seconds, or a new one after 100, the window says that the helper did not answer. After that, and when the window was closed, `POST` answers 409: stop then.
+- **A question is never a yes, a no or an approval**, and neither is what the helper says. The point stays in `not_answered`.
+- They are kept with the request. `GET /reviews/{id}` has them in every state: `"questions": [{"id": "q1", "about": {"item": "p1"}, "part": "", "question": "", "answer": "", "state": "done", "at": 0}]`, with `unsure` or `passed` when that is so. A question about a marked part that got its answer is no longer in `notes`; one without an answer is.
+- After `review.passed` bring the question to the session, or answer it yourself (`manager`). The request still waits.
 
 400: something is wrong, and the message names the field. 404: no such request. 409: it is closed or dismissed already. 429: 20 requests of your program or 50 in all wait already. Every program has the same key, so a program could read or take back a request of another one; use only your own ids. Finished requests are removed after 30 days.
 

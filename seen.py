@@ -191,7 +191,7 @@ class News:
         self._path = path
         self.known: dict[str, bool] = {}  # key: whether it is not seen
         self.told: list[str] = []  # decisions the voice has named already
-        self.asked: set[str] = set()  # questions of the board that had their window already: it does not come a second time
+        self.closed: set[str] = set()  # questions of the board the owner closed at the side: they do not come there again by themselves
         self._fresh = True  # nothing is known yet: what is there now is no news
         self._loud: set[str] = set()  # messages the program itself says nobody heard
         self._texts: dict[str, tuple[str, int]] = {}  # of messages said here, until the board brings them under their own id
@@ -199,7 +199,7 @@ class News:
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.known = {str(key): bool(value) for key, value in saved["known"].items()}
             self.told = [str(key) for key in saved.get("told", [])]
-            self.asked = {str(key) for key in saved.get("asked", [])}
+            self.closed = {str(key) for key in saved.get("closed", [])}
             self._fresh = False
         except FileNotFoundError:
             pass
@@ -212,7 +212,7 @@ class News:
         new = self._path.with_suffix(".new")
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            new.write_text(json.dumps({"known": self.known, "told": self.told[-200:], "asked": sorted(self.asked)}), encoding="utf-8")
+            new.write_text(json.dumps({"known": self.known, "told": self.told[-200:], "closed": sorted(self.closed)}), encoding="utf-8")
             os.replace(new, self._path)
         except OSError:
             log.exception("what the owner has seen could not be saved")
@@ -279,9 +279,9 @@ class News:
                 sorted((message for message in said if self.known.get(f"m:{message['id']}") and message["id"] not in inside),
                        key=lambda message: message["at"], reverse=True))
 
-    def had_window(self, questions: set[str]) -> None:
-        if questions != self.asked:
-            self.asked = set(questions)
+    def were_closed(self, questions: set[str]) -> None:
+        if questions != self.closed:
+            self.closed = set(questions)
             self.save()
 
     def all_seen(self) -> bool:

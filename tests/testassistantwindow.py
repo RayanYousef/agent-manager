@@ -10,13 +10,14 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt  # noqa: E402
-from PySide6.QtGui import QEnterEvent, QGuiApplication, QImage, QWheelEvent  # noqa: E402
+from PySide6.QtGui import QColor, QEnterEvent, QGuiApplication, QImage, QPalette, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from assistant_board import AssistantStore, now_ms  # noqa: E402
-from assistant_window import DROPPED, EDGE, FULL_LEAST, GLOW, VIEW_H, WAVE_H, Assistant, letters_height, reading_seconds  # noqa: E402
+from assistant_window import DROPPED, EDGE, FULL_LEAST, GLOW, VIEW_H, WAVE_H, Assistant, QuestionBox, letters_height, reading_seconds  # noqa: E402
 from characters import Character  # noqa: E402
+from window_looks import LOOKS, NOW  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
@@ -234,6 +235,27 @@ class AssistantTest(unittest.TestCase):
         QTest.mouseClick(self.full.cards["q2"], Qt.LeftButton)
         self.assertEqual(self.full.question_box.question["id"], "q2")
 
+    def test_an_old_problem_and_the_parts_of_a_task_look_like_what_they_are(self) -> None:
+        hour, now = 3_600_000, now_ms()
+        self.connect(tasks=[
+            task("new", "problem", report={"status": "blocked", "summary": "No access", "at": now - hour}),
+            task("old", "problem", report={"status": "blocked", "summary": "I could not see it", "at": now - 20 * hour}),
+            task("failed", "problem", finishedAt=now - 48 * hour, report={"status": "failed", "summary": "It broke", "at": now - 48 * hour}),
+            task("plan", "needs-you", report={"status": "progress", "summary": "Half way"}),
+            task("parts", "working", was="Readable text", renamedAt=now, steps=[{"text": "The text is readable", "at": now}, {"text": "It reads aloud", "at": now}],
+                 report={"status": "progress", "summary": "It reads aloud", "next": "The quick helper", "at": now}),
+            task("renamed", "working", was="Long ago", renamedAt=now - 30 * hour, report={"status": "progress", "summary": "Half way", "at": now})])
+        self.assertEqual([text for text in texts(self.full.tasks) if text in ("Problem", "Needs you", "Working", "Left open", "Done today", "Stopped today")],
+                         ["Problem", "Needs you", "Working", "Left open"])
+        self.assertEqual(set(self.full.cards), {"new", "plan", "parts", "renamed", "old"})  # what failed the day before yesterday is over
+        self.assertEqual(texts(self.full.cards["parts"]), ["Parts", "Finished, part 2: It reads aloud", "Now: The quick helper", "Before: Readable text"])
+        self.assertEqual(texts(self.full.cards["plan"]), ["Plan", "Its request waits behind the round sign"])
+        self.assertTrue(any(text.startswith("Stands still since") for text in texts(self.full.cards["old"])))
+        self.assertEqual(texts(self.full.cards["renamed"]), ["Renamed", "Finished: Half way"])
+        self.full.show_task("parts")
+        self.full.refill()
+        self.assertIn("The text is readable", texts(self.full.cards["parts"]))
+
     def test_the_keyboard_focus_never_lands_on_an_answer_by_itself(self) -> None:
         delete = question(choices=[{"id": "delete", "label": "Delete it", "style": "danger"}])
         self.connect(tasks=[task("ask", "needs-you"), task("busy", "working")], questions=[delete])
@@ -295,7 +317,7 @@ class AssistantTest(unittest.TestCase):
         self.store.add_message("you", "Hello")
         self.assertEqual(self.full.shown_messages(), [("mine", "Hello")])
 
-    def test_a_board_from_before_is_marked_and_its_questions_do_not_come_up(self) -> None:
+    def test_a_board_from_before_is_marked_and_its_questions_come_back_unless_closed(self) -> None:
         self.connect(mood="problem", tasks=[task("busy", "working")], questions=[question()])
         self.window.set_program(False)
         self.assertFalse(self.small.isVisible())
@@ -304,9 +326,76 @@ class AssistantTest(unittest.TestCase):
         self.window.set_program(True)
         self.assertFalse(self.small.isVisible())
         self.store.set_board(board(questions=[question()]))
-        self.assertFalse(self.small.isVisible(), "it had its window: after a restart it waits behind the round sign")
+        self.assertTrue(self.small.isVisible(), "a short break of the connection must not hide it")
+        self.small.close_button.click()
+        self.window.set_program(False)
+        self.window.set_program(True)
+        self.store.set_board(board(questions=[question()]))
+        self.assertFalse(self.small.isVisible(), "the owner closed it: it waits behind the round sign")
         self.store.set_board(board(questions=[question(), {**question(), "id": "new"}]))
         self.assertTrue(self.small.isVisible(), "a new one comes")
+
+    def asked(self) -> list[str]:
+        """The ids of the questions at the side, from the top."""
+        return [box.question["id"] for box in self.small.findChildren(QuestionBox) if box.isVisibleTo(self.small)]
+
+    def test_every_open_question_stands_at_the_side_with_its_session_and_buttons(self) -> None:
+        """26 December 2026, 23:33: two sessions had asked, and only one question could be seen."""
+        self.connect(questions=[question("one", session="The shop", place="shops"), question("two", session="The film", place="films"), question("three")])
+        self.assertEqual(sorted(self.asked()), ["one", "three", "two"])
+        shown = " ".join(texts(self.small))
+        self.assertIn("The shop", shown)
+        self.assertIn("The film", shown)
+        box = next(box for box in self.small.findChildren(QuestionBox) if box.question["id"] == "two")
+        next(button for button in box.flow.buttons if button.text() == "Yes").click()
+        self.assertEqual(self.answers[-1][:2], ("two", "yes"))
+
+    def test_closing_is_for_what_was_there_and_a_new_question_comes(self) -> None:
+        closed = []
+        self.window.on_closed = lambda ids: closed.append(set(ids))
+        self.connect(questions=[question("one")])
+        self.small.close_button.click()
+        self.assertEqual((self.small.isVisible(), closed), (False, [{"one"}]))
+        self.store.set_board(board(questions=[question("one"), question("two")]))
+        self.assertEqual((self.asked(), self.small.isVisible()), (["two"], True))
+        self.assertIn("1 more waits behind the round sign.", texts(self.small))
+
+    def test_a_question_that_came_a_moment_before_the_click_stays(self) -> None:
+        self.connect(questions=[question("one")])
+        self.window.show_reply("The first one waits.", {}, silent=True)
+        self.store.set_board(board(questions=[question("one"), question("two")]))
+        self.small.close_button.click()
+        app.processEvents()
+        self.assertEqual((self.asked(), self.small.isVisible(), self.window._closed), (["two"], True, {"one"}))
+        self.small.close_button.click()  # it is alone there now, so this click is for it
+        app.processEvents()
+        self.assertEqual((self.small.isVisible(), self.window._closed), (False, {"one", "two"}))
+        self.window.show_reply(question("one")["text"], {"message_id": "m9"}, silent=True)
+        self.assertEqual(self.asked(), ["one"])
+        self.small.close_button.click()
+        app.processEvents()
+        self.assertFalse(self.small.isVisible(), "a window that has just opened closes too")
+
+    def test_a_question_that_was_closed_comes_back_when_a_reply_is_about_it(self) -> None:
+        self.connect(tasks=[{**task("t1", "needs-you"), "name": "Tea shop"}], questions=[question("one", taskId="t1"), question("two", task="Film")])
+        self.small.close_button.click()
+        self.window.show_reply("Something else is done.", {"task": "Garden", "message_id": "m1"}, silent=True)
+        self.assertEqual(self.asked(), [])
+        self.window.show_reply("The tea shop needs your answer.", {"task": "Tea shop", "message_id": "m2"}, silent=True)
+        self.assertEqual(self.asked(), ["one"])
+        self.window._joined.clear()  # a while later
+        self.small.close_button.click()
+        for text in ("Two things are new.", f"Two things are new. {question('two')['text']}"):  # said sentence by sentence
+            self.window.show_reply(text, {"message_id": "m3"}, silent=True)
+        self.assertEqual(self.asked(), ["two"])
+
+    def test_a_short_break_of_the_connection_loses_no_question(self) -> None:
+        self.connect(questions=[question("one"), question("two")])
+        for _time in range(3):
+            self.window.set_program(False)
+            self.window.set_program(True)
+            self.store.set_board(board(questions=[question("one"), question("two")]))
+        self.assertEqual((self.small.isVisible(), sorted(self.asked())), (True, ["one", "two"]))
 
     def test_a_reply_goes_to_the_full_view_when_that_is_open(self) -> None:
         self.window.open_full()
@@ -650,6 +739,59 @@ class AssistantTest(unittest.TestCase):
         self.window.follow_voice(about, 9, 21, "All is well.")
         self.window.set_talking(False)
         self.assertEqual(label.selectedText(), "All")
+
+    def test_an_answer_is_as_easy_to_read_while_it_is_spoken_and_when_a_newer_one_came(self) -> None:
+        def light(colour: QColor) -> float:
+            parts = [part / 12.92 if part <= 0.03928 else ((part + 0.055) / 1.055) ** 2.4 for part in colour.getRgbF()[:3]]
+            return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+        def contrast(one: QColor, other: QColor) -> float:
+            high, low = sorted((light(one), light(other)), reverse=True)
+            return (high + 0.05) / (low + 0.05)
+
+        ink = lambda label: label.palette().color(QPalette.WindowText).name()
+        about, arabic = {"message_id": "m2"}, "\u0627\u0644\u0637\u0644\u0628\u0627\u062a \u062e\u0644\u0635\u062a."
+        for look in LOOKS:
+            with self.subTest(look):
+                self.window.end_replies()
+                self.small.set_look(look)
+                self.small.opened = look != NOW
+                self.window.show_reply("The first answer.", {"message_id": "m1"})
+                app.processEvents()
+                first = ink(self.small._reply), self.small._reply.font().pixelSize()
+                self.window.show_reply(f"It runs. {arabic}", about)
+                app.processEvents()
+                old, new = [label for label in self.small._inner.findChildren(QLabel) if label.text() in ("The first answer.", self.small._reply.text())]
+                self.assertEqual([(ink(label), label.font().pixelSize()) for label in (old, new)], [first, first])
+                size = new.size()
+                self.window.follow_voice(about, 9, 20, arabic)
+                self.assertEqual(new.selectedText(), arabic)
+                colours = new.palette()
+                self.assertEqual(colours.color(QPalette.Highlight).alpha(), 0)  # nothing behind the letters
+                for under in ("#04101A", "#111C26"):  # the panel, and a message on it
+                    self.assertGreater(contrast(colours.color(QPalette.HighlightedText), QColor(under)), 9)
+                    self.assertGreater(contrast(QColor(first[0]), QColor(under)), 9)
+                self.assertEqual((ink(new), new.size()), (first[0], size))  # the rest of the text stays as it was
+                self.window.show_reply(f"It runs. {arabic} And more.", about)  # it grows while it is spoken
+                self.assertEqual((ink(new), new.selectedText()), (first[0], arabic))
+                self.small.set_mood("problem", True, "Phantom")  # another colour of the window
+                self.assertEqual(new.palette().color(QPalette.Highlight).alpha(), 0)
+                self.assertEqual(ink(new), first[0])
+                self.window.set_talking(False)
+                self.assertFalse(new.hasSelectedText())
+                self.assertEqual(ink(new), first[0])
+
+    def test_what_the_owner_selects_looks_selected_also_in_a_text_that_is_spoken(self) -> None:
+        about = {"message_id": "m1"}
+        self.window.show_reply("It runs. All is well.", about)
+        label = self.small._reply
+        usual = label.palette().color(QPalette.Highlight)
+        self.window.follow_voice(about, 0, 8, "It runs.")
+        self.assertNotEqual(label.palette().color(QPalette.Highlight), usual)
+        QTest.mousePress(label, Qt.LeftButton, Qt.NoModifier, QPoint(2, 5))
+        label.setSelection(9, 3)
+        self.window.follow_voice(about, 9, 21, "All is well.")
+        self.assertEqual((label.selectedText(), label.palette().color(QPalette.Highlight)), ("All", usual))
 
     def test_a_phrase_without_a_message_is_not_marked(self) -> None:
         self.window.show_reply("On it.")

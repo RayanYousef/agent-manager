@@ -17,7 +17,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QMenu  # noqa: E402
 import reviews  # noqa: E402
 import waiting  # noqa: E402
 from assistant_board import AssistantStore, now_ms  # noqa: E402
-from assistant_window import Assistant  # noqa: E402
+from assistant_window import DISMISS, Assistant  # noqa: E402
+from away_view import Decision  # noqa: E402
 from review_parts import Pill, WhoLine  # noqa: E402
 from settings import Settings  # noqa: E402
 
@@ -28,6 +29,11 @@ LIST = {"from": {"name": "Claude Code"}, "title": "Two decisions", "items": [{"i
 
 def question(name: str = "q1") -> dict:
     return {"id": name, "title": "Website", "text": f"Start with 12? ({name})", "choices": CHOICES, "at": 1}
+
+
+def of(session: str, name: str = "q1") -> dict:
+    """A question of a session."""
+    return {**question(name), "sessionId": session, "session": f"Session {session}", "place": "shops", "by": "Phantom"}
 
 
 def key(window, code: int, native: int = 0) -> None:
@@ -76,6 +82,142 @@ class Case(unittest.TestCase):
     def sign(self) -> tuple[bool, int, int]:
         sign = self.waiting.sign
         return sign.isVisible(), sign.decisions, sign.news
+
+
+def asks(session: str, title: str, **more) -> dict:
+    """A request of a session."""
+    return {"from": {"name": f"Session {session}", "place": "shops", "id": session}, "title": title, "items": [{"id": title, "text": f"{title}?"}], **more}
+
+
+class OneCardTest(Case):
+    """However much a session asks, it is one card and one in the number of the sign."""
+
+    def cards(self) -> list[Decision]:
+        self.waiting.open_view()
+        qt.processEvents()
+        return [card for card in self.waiting.view.findChildren(Decision) if card.isVisibleTo(self.waiting.view)]
+
+    def test_a_quiet_question_waits_in_the_card_of_its_session_and_no_window_comes(self) -> None:
+        self.board(questions=[{**of("s1"), "quiet": True}, {**of("s2", "q2"), "quiet": True}])
+        self.assertFalse(self.assistant.small.isVisible() or self.assistant.full.isVisible() or self.waiting._seen(self.waiting._window))
+        self.assertEqual(len(self.waiting.cards(self.waiting.decisions())), 2)
+        self.assertTrue(self.waiting.sign.isVisible())
+        self.board(questions=[{**of("s1"), "quiet": True}])  # the other one was answered in its own session
+        self.assertEqual(len(self.waiting.cards(self.waiting.decisions())), 1)
+        self.assistant.answer("q1", "open")  # shows the session, and is no answer
+        self.assertEqual(self.answers, [("q1", "open", "")])
+        self.assertEqual(len(self.waiting.cards(self.waiting.decisions())), 1)
+        # A reply about it brings it to the side, and the next board leaves it there.
+        self.assistant.show_reply("Session s1 waits for you.", {"task": "Session s1"})
+        self.assertTrue(self.assistant.small.isVisible())
+        self.board(questions=[{**of("s1"), "quiet": True}], mood="needs-you")
+        self.assertEqual([each["id"] for each in self.assistant._for_window()], ["q1"])
+        self.board()
+        self.assertEqual(self.waiting.decisions(), [])
+
+    def test_three_requests_of_one_session_are_one_card(self) -> None:
+        for title in ("One", "Two", "Three"):
+            self.waiting.reviews.add(asks("s1", title))
+        self.assertEqual((self.sign[1], len(self.cards())), (1, 1))
+        self.waiting.open_window()
+        self.assertEqual((len({id(card) for card in self.waiting.window.rail.cards.values()}), self.waiting.window.waiting.text()), (1, "1 waiting"))
+
+    def test_three_versions_of_one_request_are_one_request(self) -> None:
+        plan = lambda words: asks("s1", "The rules", items=[], plan=True, document=words)
+        made = {self.waiting.reviews.add(plan(words))["id"] for words in ("Four.", "Five.", "Six.")}
+        self.assertEqual((len(made), self.sign[1], len(self.cards())), (1, 1, 1))
+
+    def test_two_sessions_with_two_each_are_two_cards(self) -> None:
+        for session in ("s1", "s2"):
+            for title in ("One", "Two"):
+                self.waiting.reviews.add(asks(session, title))
+        self.assertEqual((self.sign[1], len(self.cards())), (2, 2))
+        self.waiting.open_window()
+        self.assertEqual((len({id(card) for card in self.waiting.window.rail.cards.values()}), self.waiting.window.waiting.text()), (2, "2 waiting"))
+
+    def test_the_small_question_and_the_request_of_a_session_are_one_card(self) -> None:
+        made = self.waiting.reviews.add(asks("s1", "The list"))["id"]
+        self.board(questions=[of("s1")])
+        self.assertEqual((self.sign[1], len(self.cards())), (1, 1))
+        self.assertEqual([request["id"] for request in self.assistant.small.question_box.question["requests"]], [made], "and at the side too")
+        self.assistant.answer("q1", f"#open:{made}")
+        self.assertTrue(self.waiting.window.isVisible())
+        self.assertIn("q1/yes", self.waiting.window.parts.buttons)
+        self.waiting.window.parts.buttons["q1/yes"].click()
+        self.assertEqual((self.answers, self.sign[1], self.waiting.reviews.told(made)["state"]), ([("q1", "yes", "")], 1, "waiting"), "the request still waits")
+
+    def test_dismiss_at_the_side_is_for_the_whole_card_and_tells_nobody(self) -> None:
+        told = self.waiting.reviews._publish = Mock()
+        made = self.waiting.reviews.add(asks("s1", "The list"))["id"]
+        self.board(questions=[of("s1"), of("s2", "q2")])
+        self.assistant.answer("q1", DISMISS)
+        qt.processEvents()
+        self.assertEqual((self.sign[1], sorted(self.waiting.reviews.dismissed())), (1, ["q:q1", made]))
+        self.waiting.reviews.finish_dismissed(all_of_them=True)
+        self.assertEqual((self.answers, [call.args[0] for call in told.call_args_list]), ([], ["review.dismissed", "assistant.action"]), "only what its program notes")
+
+    def test_undo_brings_the_whole_card_back_also_when_the_program_is_away(self) -> None:
+        made = [self.waiting.reviews.add(asks("s1", title))["id"] for title in ("One", "Two")]
+        self.board(questions=[of("s1"), of("s1", "q2"), of("s2", "q3")])
+        for key in ("q:q1", "q:q2", *made):
+            self.waiting.reviews.dismiss("q:q1")
+            qt.processEvents()
+            self.assertEqual((self.sign[1], len(self.waiting._dismissed())), (1, 1), "one line to bring it back")
+            self.assistant.set_program(False)
+            self.assertTrue(self.waiting.reviews.undismiss(key))
+            self.assistant.set_program(True)
+            self.board(questions=[of("s1"), of("s1", "q2"), of("s2", "q3")])
+            self.assertEqual((self.sign[1], self.waiting.reviews.dismissed(), len(self.waiting.reviews.waiting()), self.waiting.reviews.marks), (2, [], 2, {}))
+
+    def test_a_reply_about_a_session_with_two_requests_shows_one_card(self) -> None:
+        self.board(tasks=[{"id": "t1", "name": "The rules", "state": "working", "session": "Session s1", "sessionId": "s1"}])
+        made = {self.waiting.reviews.add(asks("s1", title))["id"] for title in ("One", "Two")}
+        self.assistant.show_reply("Both wait.", {"task": "The rules"}, True)
+        shown = self.assistant._for_window()
+        self.assertEqual((len(shown), {part["id"] for part in shown[0]["requests"]}), (1, made))
+        said = " ".join(label.text() for label in self.assistant.small.question_box.findChildren(QLabel))
+        self.assertTrue("One" in said and "Two" in said)
+
+    def test_the_side_window_shows_what_is_true_when_the_large_one_closes(self) -> None:
+        made = self.waiting.reviews.add(asks("s1", "The list"))["id"]
+        self.board(questions=[of("s1")])
+        self.assistant.open_full()
+        self.waiting.reviews.withdraw(made)
+        self.assistant.full.hide()
+        qt.processEvents()
+        self.assertEqual((self.assistant.small.isVisible(), self.assistant.small.question_box.question.get("requests", [])), (True, []))
+
+    def test_an_answer_without_a_reaction_can_be_given_again_in_the_review_window(self) -> None:
+        self.waiting.open_window(self.waiting.reviews.add(asks("s1", "The list"))["id"])
+        self.board(questions=[of("s1")])
+        buttons = self.waiting.window.parts.buttons
+        buttons["q1/yes"].click()
+        self.assertFalse(self.waiting.window.parts.buttons["q1/yes"].isEnabled())
+        self.assistant._answer_again()
+        self.waiting._assistant_visible()
+        self.assertTrue(self.waiting.window.parts.buttons["q1/yes"].isEnabled())
+
+    def test_the_list_offers_an_answer_without_a_reaction_again(self) -> None:
+        self.board(questions=[of("s1")])
+        self.waiting.open_view()
+        self.waiting.view.answered.emit("q1", "yes", "")
+        qt.processEvents()
+        self.assertEqual(self.sign[1], 0)
+        self.assistant._answer_again()
+        self.waiting._assistant_visible()
+        qt.processEvents()
+        self.assertTrue([button for button in self.waiting.view.findChildren(Pill) if button.text() == "Yes, do it" and button.isVisibleTo(self.waiting.view)])
+
+    def test_a_reply_about_a_task_brings_the_request_of_its_session_to_the_side(self) -> None:
+        self.board(tasks=[{"id": "t1", "name": "The rules", "state": "working", "session": "Session s1", "sessionId": "s1"}])
+        made = self.waiting.reviews.add(asks("s1", "The list"))["id"]
+        self.assertFalse(self.assistant.small.isVisible(), "a request alone is only in the number")
+        self.assistant.show_reply("The list needs your answer.", {"task": "The rules"}, True)
+        qt.processEvents()
+        self.assertEqual((self.assistant.small.isVisible(), self.assistant.small.question_box.question["id"]), (True, f"r:{made}"))
+        self.waiting.reviews.withdraw(made)
+        qt.processEvents()
+        self.assertIsNone(self.assistant.small.question_box)
 
 
 class PutAwayTest(Case):
@@ -145,12 +287,15 @@ class PutAwayTest(Case):
         self.store.on_change = lambda what: (again.changed(what), made.board_changed())
         again.set_program(True)
         self.board(questions=[question()])
-        self.assertEqual((again.small.isVisible(), made.decisions()), (False, ["q:q1"]))
+        self.assertEqual((again.small.isVisible(), made.decisions()), (True, ["q:q1"]), "the owner has neither answered nor closed it")
+        again.small.close_button.click()
+        self.board(questions=[question()])
+        self.assertEqual((again.small.isVisible(), made.decisions(), waiting.seen.News(self.waiting.news._path).closed), (False, ["q:q1"], {"q1"}))
         self.board(questions=[question(), question("q2")])
         self.assertEqual((again.small.isVisible(), again.small.question_box.question["id"]), (True, "q2"))
 
     def test_a_small_question_is_set_aside_and_put_back(self) -> None:
-        self.board(questions=[question(), question("q2")])
+        self.board(questions=[of("s1"), of("s2", "q2")])
         self.waiting.open_view()
         self.pill("Set aside").click()
         self.assertEqual((self.sign[1], list(self.waiting.reviews.marks), self.assistant._waiting_question()["id"]), (1, ["q:q1"], "q2"))
@@ -176,6 +321,7 @@ class PutAwayTest(Case):
         self.assertEqual([words for words in self.shown() if "dismissed" in words], ["“Two decisions” is dismissed.", "“Start with 12? (q1)” is dismissed."])
         self.pill("Undo", 1).click()
         self.assertEqual((self.sign[1], self.assistant.small.isVisible()), (1, False), "its window does not come again")
+        self.assertEqual(self.answers, [])
         self.pill("Dismiss").click()
         self.assertTrue(self.waiting._undo_timer.isActive())
         told.assert_not_called()
@@ -183,7 +329,7 @@ class PutAwayTest(Case):
             at["at"] -= 60_000
         self.waiting.reviews.marks["q:q1"]["dismissed"] -= 60_000
         self.waiting._finish_dismissed()
-        self.assertEqual([(call.args[0], call.kwargs.get("action") or call.kwargs["state"]) for call in told.call_args_list], [("review.state", "removed"), ("assistant.action", "dismiss")])
+        self.assertEqual([(call.args[0], call.kwargs.get("action", "")) for call in told.call_args_list], [("review.dismissed", ""), ("assistant.action", "dismissed")])
         self.assertEqual((self.waiting._undo_timer.isActive(), [words for words in self.shown() if "dismissed" in words]), (False, []))
         self.board(questions=[question()])
         self.assertEqual((self.sign, self.assistant.small.isVisible(), self.answers), ((True, 0, 0), False, []), "an older program leaves it on its board")
@@ -268,7 +414,7 @@ class PutAwayTest(Case):
     def test_two_questions_closed_together_do_not_come_again_after_a_restart(self) -> None:
         self.board(questions=[question(), question("q2")])
         self.assistant._dismissed()
-        self.assertEqual(waiting.seen.News(self.waiting.news._path).asked, {"q1", "q2"})
+        self.assertEqual(waiting.seen.News(self.waiting.news._path).closed, {"q1", "q2"})
 
     def test_what_is_left_for_later_comes_after_sleep_or_a_changed_clock(self) -> None:
         for moved in (lambda: self.waiting.hold("asleep", False), self.waiting.pc.on_clock):

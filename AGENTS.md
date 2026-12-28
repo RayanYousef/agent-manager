@@ -189,6 +189,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | [window_looks.py](./window_looks.py), [look_page.py](./look_page.py) | The four looks of the small assistant view with their small parts, and the choice between them on the Replies page. |
 | [waiting.py](./waiting.py) | Puts the next six together, and decides when a window may open by itself. The rules are at its top. |
 | [reviews.py](./reviews.py) | What programs want answered: the store, its rules, and the addresses under `/reviews`. No window in it. |
+| [review_ask.py](./review_ask.py) | Questions to the helper while reading, answered under a point or in a note. The store keeps them (`ask`, `answered`); a program answers. |
 | [review_window.py](./review_window.py), [review_parts.py](./review_parts.py), [review_page.py](./review_page.py) | The review window in its three looks, their parts, and the pictures for the choice on the Replies page. |
 | [pc_watch.py](./pc_watch.py) | What Windows tells by itself: another window in front, the whole screen taken, the microphone in use, a game pad moved. |
 | [seen.py](./seen.py) | Whether the owner is there, and what they have not seen yet. |

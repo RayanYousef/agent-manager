@@ -121,6 +121,9 @@ class AwayView(Frame):
         open_ids = {question["id"] for question in questions}
         done = [entry[0] for key, entry in self._answers.items() if key not in open_ids]
         self.keys = list(dict.fromkeys(self.keys + keys)) if self.isVisible() else keys
+        cards: dict[str, tuple[list[dict], list[dict]]] = {}  # of each session everything together, the requests in their order
+        for at, each in [(0, request) for request in requests] + [(1, question) for question in done + questions]:
+            cards.setdefault(self.card(each), ([], []))[at].append(each)
         shown = (span, notes, repr(done + questions), repr(self._answers), repr(problems),
                  repr([(request["id"], request["version"], reviews.progress(request), reviews.who(request)) for request in requests]), repr(tasks), repr(messages), repr(self._wide),
                  [(request["id"], request["state"], reviews.who(request)) for request in self.last], repr(self.away), repr(self.dismissed), self._unfolded)
@@ -132,16 +135,14 @@ class AwayView(Frame):
         self.span.setVisible(bool(span))
         empty(self._column)
         self.cards, self._boxes = [], {}
-        count = sum(1 for question in questions if question["id"] not in self._answers) + len(requests)
+        count = sum(1 for wanted, asked in cards.values() if wanted or any(question["id"] not in self._answers for question in asked))
         self.waiting.setText(f"{several(count, 'decision')} waiting" if count else "Nothing waits for a decision")
         for each in self.dismissed:
             self._add_dismissed(each)
         if done or questions or requests:
             self._heading("NEEDS YOU" if count else "ANSWERED", f"{count} waiting" if count else "", count > 0)
-        for request in requests:
-            self._add_request(request)
-        for question in done + questions:
-            self._add_question(question, notes, problems.get(question["id"], ""))
+        for wanted, asked in cards.values():
+            self._add_card(wanted, asked, notes, problems)
         if tasks:
             self._heading("FINISHED AND FAILED", str(len(tasks)))
             self._list([self._task(task) for task in tasks])
@@ -206,19 +207,39 @@ class AwayView(Frame):
         self._column.addWidget(card)
         return card, column
 
-    def _add_request(self, request: dict) -> None:
+    card: Callable[[dict], str] = staticmethod(lambda about: about["id"])  # the session something belongs to
+
+    def _add_card(self, requests: list[dict], questions: list[dict], notes: bool, problems: dict[str, str]) -> None:
+        """All that one session wants: its questions with their buttons, then its requests for the review window."""
         card, column = self._card()
+        first = (questions or requests)[0]
+        parts, tasks = [*questions, *requests], list(dict.fromkeys(task for each in [*questions, *requests] if (task := each.get("task"))))
+        column.addLayout(self._facts(first["who"] if questions else reviews.who(first), apart(tasks, "  ·  "),
+                                     max(each.get("updated") or each.get("at", 0) for each in parts), any(each.get("now") for each in requests)))
+        open_now = [question for question in questions if question["id"] not in self._answers]
+        card.done = not open_now and not requests
+        foot = QHBoxLayout()
+        for at, each in enumerate(parts):
+            if at:
+                column.addWidget(line())
+            if at < len(questions):
+                self._add_question(card, column, foot if len(open_now) == 1 else None, each, notes, problems.get(each["id"], ""))
+            else:
+                self._add_request(card, column, each)
+        if not card.done:
+            self._add_leaving(foot, f"q:{open_now[0]['id']}" if open_now else requests[0]["id"])
+            column.addLayout(foot)
+
+    def _add_request(self, card: Decision, column: QVBoxLayout, request: dict) -> None:
         done, total = reviews.progress(request)
-        column.addLayout(self._facts(reviews.who(request), request.get("task", ""), request["at"], bool(request.get("now"))))
         column.addWidget(text(request["title"], "point"))
+        if request.get("updated"):
+            column.addWidget(text(f"New version from {clock(request['updated'])}", "small"))
         words = f"Go on, {total - done} left" if 0 < done < total else "Check and send" if total and done == total else f"Open the {several(total, 'question')}" if total else "Open the plan" if request.get("plan") else "Open the report"
         button = Pill(words, SEND, "open", high=36, size=14, keyboard=True)
         button.clicked.connect(lambda _on=False, key=request["id"]: self.review.emit(key))
         card.choices.append(button)
-        row = QHBoxLayout()
-        row.addWidget(button)
-        self._add_leaving(row, request["id"])
-        column.addLayout(row)
+        column.addWidget(button, 0, Qt.AlignLeft)
 
     def _add_leaving(self, row: QHBoxLayout, key: str) -> None:
         """"Later", "Set aside" and "Dismiss", at the right of a decision."""
@@ -278,34 +299,34 @@ class AwayView(Frame):
             column.addWidget(text(about["more"], "small"))
         return made
 
-    def _add_question(self, question: dict, notes: bool, problem: str) -> None:
+    def _add_question(self, card: Decision, column: QVBoxLayout, foot: QHBoxLayout | None, question: dict, notes: bool, problem: str) -> None:
+        """`foot`: the last row of the card. Without it the question is one of several, and has a row of its own."""
         key = question["id"]
-        card, column = self._card()
-        column.addLayout(self._facts(question["who"], question.get("task", ""), question.get("at", 0)))
         column.addWidget(text(question.get("text") or question["title"], "point"))
         listed = [detail for detail in question.get("details", []) if detail and detail not in question.get("text", "")]
         if listed:
             column.addWidget(text("\n".join(f"•  {detail}" for detail in listed), "soft"))
         if key in self._answers:
-            card.done = True
             column.addWidget(text(named("Answered", self._answers[key][1]), "okHead"))
             return
         flow = Flow()
-        for number, choice in enumerate(question.get("choices", []), 1):
+        before = len(card.choices)
+        for number, choice in enumerate(question.get("choices", []), before + 1):
             look = {"primary": SEND, "danger": RED}.get(choice["style"], PLAIN)
             button = Pill(choice["label"], look, key=str(number), high=36, size=14, keyboard=True)
             button.clicked.connect(lambda _on=False, choice=choice["id"]: self.answered.emit(key, choice, self._notes.get(key, "").strip()))
             card.choices.append(button)
             flow.add(button)
-        if card.choices:
+        if len(card.choices) > before:
             column.addWidget(flow)
-        foot = QHBoxLayout()
         if notes and question.get("kind") == "question":
-            self._add_details(column, foot, card, key)
+            row = foot or QHBoxLayout()
+            self._add_details(column, row, card, key)
+            if foot is None:
+                row.addStretch(1)
+                column.addLayout(row)
         if problem:
             column.addWidget(text(problem, "warn"))
-        self._add_leaving(foot, f"q:{key}")
-        column.addLayout(foot)
 
     def _add_details(self, column: QVBoxLayout, foot: QHBoxLayout, card: Decision, key: str) -> None:
         def show(focus: bool = True) -> None:

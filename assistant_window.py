@@ -12,6 +12,7 @@ What is shown comes from an `AssistantStore`. The look follows design/design-spe
 """
 from __future__ import annotations
 
+import logging
 import time
 from datetime import datetime
 from typing import Any, Callable, NamedTuple
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
     QTextEdit, QToolTip, QVBoxLayout, QWidget,
 )
 
-from assistant_board import AssistantStore, Who, plain
+from assistant_board import AssistantStore, Who, now_ms, plain
 from characters import Character
 from directions import Text, apart, follow_typing, in_paragraphs, on_button
 from marking import find_sentence, letters
@@ -55,13 +56,53 @@ TIP_AFTER = 5  # looks of MOUSE_MS over the sentence before the tip comes
 WATCH_MS = 200  # how often the voice is looked at while a reply is on screen
 EDIT, AGAIN = "edit", "again"  # choices of a question that Voice Hub handles itself
 DISMISS = "#dismiss"  # the button every question has beside its own
+OPEN = "#open:"  # and before the id of a request: the button that opens it in the review window
+REQUEST = "r:"  # a request stands here like a question under this and its id
+log = logging.getLogger("assistant-window")
+
+SPOKEN = "#5CDBFF"  # the letters that are spoken now: at least 10 to 1 on the panel and on a message
+GO_THERE = "open"  # the button of a question that opens its session, and answers nothing
+JUST_SECONDS = 1.0  # a question that came this short before a click on ✕ was not what the owner closed
 ANSWER_MS = 10_000  # after this long an answer that changed nothing may be given again
 AT_ONCE, A_TIME = 16, 6  # messages drawn when the list opens, and older ones added at each step after that
 
 GROUPS = (("problem", "Problem", "#FF4A40"), ("needs-you", "Needs you", "#FFAA32"), ("working", "Working", "#4FD8FF"),
-          ("done", "Done today", "#46F0A0"), ("stopped", "Stopped today", "#8FA3AE"))
+          ("left", "Left open", "#8FA3AE"), ("done", "Done today", "#46F0A0"), ("stopped", "Stopped today", "#8FA3AE"))
+FRESH_MS = 3 * 3_600_000  # after this a problem nobody acted on is no news any more; the page of the voice manager uses the same time
+RENAMED_MS = 24 * 3_600_000  # so long a task shows the name it had before
 QUIET_LINES = {"problem": "Something went wrong", "needs-you": "Waiting for your answer", "working": "Working",
                "done": "Done", "stopped": "Stopped"}
+
+
+def group_of(task: dict, now: int) -> str:
+    """The group of GROUPS a task stands in, or an empty text when it is over since before today."""
+    state, ended = task["state"], task.get("finishedAt")
+    if state == "problem":
+        if now - (ended or task.get("report", {}).get("at") or task.get("changedAt") or now) < FRESH_MS:
+            return state
+        if not ended:
+            return "left"
+        state = "stopped"  # it is over, without a result
+    if state in ("done", "stopped") and datetime.fromtimestamp((ended or task.get("changedAt") or 0) / 1000).date() != datetime.fromtimestamp(now / 1000).date():
+        return ""
+    return state
+
+
+def lines_of(task: dict, question: dict | None, now: int) -> list[str]:
+    """What the closed card of a task says: what it asks, how it ended, or what is finished of it and what is in work."""
+    report, state = task.get("report", {}), task["state"]
+    steps = [step["text"] for step in task.get("steps", ())] or ([report["summary"]] if report.get("status") == "progress" and report.get("summary") else [])
+    if question or state == "needs-you":
+        lines = [(question or {}).get("text") or "Its request waits behind the round sign"]
+    elif state == "working" and steps:
+        lines = [f"Finished{f', part {len(steps)}' if len(steps) > 1 else ''}: {steps[-1]}"] + ([f"Now: {report['next']}"] if report.get("next") else [])
+    else:
+        lines = [report.get("summary") or QUIET_LINES[state]]
+        if state == "problem" and report.get("at"):
+            lines.append(f"Stands still since {clock(report['at'])}" if not task.get("finishedAt") else f"Ended {clock(task['finishedAt'])}")
+    if task.get("was") and now - task.get("renamedAt", 0) < RENAMED_MS:
+        lines.append(f"Before: {task['was']}")
+    return [line if len(line) < 160 else line[:157].rstrip() + "…" for line in lines]
 
 
 def reading_seconds(text: str) -> float:
@@ -89,10 +130,12 @@ def style(colour: str) -> str:
     QLabel#text {{ font-size: 16px; color: #F2FAFD; }}
     QLabel#older {{ font-size: 15px; color: #8FB0BE; }}
     QLabel#quiet {{ font-size: 13.5px; color: #A9C3CF; }}
+    QFrame#between {{ background: #1E3A47; border: none; }}
     QLabel#group {{ font-size: 13.5px; font-weight: 600; color: #A9C3CF; }}
     QLabel#cardName {{ font-size: 15px; font-weight: 600; }}
     QLabel#cardLine {{ font-size: 14px; color: #B4CBD6; }}
     QLabel#term {{ font-size: 13px; color: #8FB0BE; }}
+    QLabel[spoken="true"] {{ selection-color: {SPOKEN}; selection-background-color: transparent; }}
     QLabel#said {{ font-size: 14px; }}
     QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
     QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px 0; }}
@@ -132,6 +175,13 @@ def words(text: str, name: str, select: bool = False, left: bool = False) -> QLa
     made.setWordWrap(True)
     if select:
         made.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    return made
+
+
+def line_between() -> QFrame:
+    made = QFrame()
+    made.setObjectName("between")
+    made.setFixedHeight(1)
     return made
 
 
@@ -206,7 +256,7 @@ class Follower:
         self._bar.setValue(max(self._bar.value(), wanted))
 
 
-def mark(label: QLabel | None, sentence: str, before: int) -> None:
+def mark(label: Text | None, sentence: str, before: int) -> None:
     """Marks the sentence that is spoken now, or none for an empty one. Only this label is painted again.
 
     It is the label's own selection: nothing is laid out again, and the text cannot jump. A selection of the owner stays.
@@ -215,16 +265,19 @@ def mark(label: QLabel | None, sentence: str, before: int) -> None:
         return
     now = (label.selectionStart(), label.selectedText()) if label.hasSelectedText() else None
     if now is not None and now != label.property("marked"):
+        label.show_spoken(False)
         return  # the owner selected this
     place = find_sentence(label.text(), sentence, before) if sentence else None
     if place is not None:
         wanted = (place[0], label.text()[place[0]:place[1]])
+        label.show_spoken(True)
         if wanted != now:
             label.setSelection(place[0], place[1] - place[0])
             label.setProperty("marked", (label.selectionStart(), label.selectedText()))
     elif now is not None:
         label.setSelection(0, 0)
         label.setProperty("marked", None)
+        label.show_spoken(False)
 
 
 def letters_height(label: QLabel, letters: int) -> int:
@@ -313,7 +366,7 @@ class QuestionBox(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(5)
         column.addWidget(words(asker(question["who"]), "older", left=True))
-        if titled:
+        if titled or not question.get("text"):
             column.addWidget(words(question["title"], "task"))
         for key, start in (("heard", "I heard: "), ("understood", "I understood: ")):
             if question.get(key):
@@ -324,7 +377,12 @@ class QuestionBox(QWidget):
         if listed:
             column.addWidget(words("\n".join(f"•  {detail}" for detail in listed), "said"))
         self.flow = Flow()
-        for choice in question.get("choices", []):
+        # What else waits from the same session: one card has all of it.
+        for request in question.get("requests", []):
+            if question["id"] != f"{REQUEST}{request['id']}":
+                column.addWidget(words(f"Also waits: {request['title']}", "older"))
+        opens = [{"id": f"{OPEN}{request['id']}", "label": request["button"], "style": "primary" if question["id"].startswith(REQUEST) else "plain"} for request in question.get("requests", [])]
+        for choice in [*question.get("choices", []), *opens]:
             label = choice["label"].replace("&", "&&")
             button = QPushButton(on_button(f"{label}  ·  sent" if choice["id"] == sent else label))
             button.setObjectName(choice["style"])
@@ -563,7 +621,7 @@ class SmallView(Panel):
         row.insertWidget(2, self.about)
         self.open_button = self._head_button("Open", "Open the tasks and all messages", self.open_full.emit)
         row.addWidget(self.open_button)
-        self.close_button = self._head_button("✕", "Close. A question stays on the board", self._dismiss)
+        self.close_button = self._head_button("✕", "Close. A question goes on waiting behind the round sign", self._dismiss)
         row.addWidget(self.close_button)
         outer.addWidget(header)
         self.robot, self.wave = RobotView(level), WaveView(level)
@@ -668,9 +726,9 @@ class SmallView(Panel):
     def again(self) -> None:
         """What is on screen follows a change of the look, of the voice, or of what the owner wants to read."""
         if self._filled is not None and self._short != self._is_short(self._filled[1]) or self.look != self._drawn_look:
-            replies, question, sent, note, more = self._filled or ([], None, "", "", 0)
+            filled = self._filled or ([], None, "", "", (), 0)
             self._filled = None
-            self.fill(replies, question, sent, note, more)
+            self.fill(*filled)
             self.drawn_again.emit()
         else:
             self.fit()
@@ -750,7 +808,7 @@ class SmallView(Panel):
         shape = CARD if self.whole or asked else LOOKS[self.look].small
         card = shape == CARD
         for part, there in ((self.header, card), (self.robot, card and now and self._character), (self.wave, card and now and not self._character),
-                            (self._scroll, card), (self._pinned, card and self.question_box is not None and bool(self.question_box.flow.buttons)),
+                            (self._scroll, card), (self._pinned, card and self._buttons.count() > 0),
                             (self.strip, shape == SENTENCE), (self.sign, shape == SIGN),
                             (self._dot, now), (self.title, now), (self.mood_label, now), (self.mini, not now), (self.about, not now)):
             if part.isHidden() == there:
@@ -851,13 +909,16 @@ class SmallView(Panel):
     def waiting(self) -> bool:
         return self._wait_ms > 0
 
-    def fill(self, replies: list[tuple[str, str]], question: dict | None, sent: str = "", note: str = "", more: int = 0) -> None:
-        """`replies` are (task, text), the newest last. The question comes below them.
+    def fill(self, replies: list[tuple[str, str]], question: dict | None, sent: str = "", note: str = "",
+             others: tuple[tuple[dict, str, str], ...] = (), closed: int = 0) -> None:
+        """`replies` are (task, text), the newest last. The question comes below them, and below it `others`, each a question, the
+        choice that is on its way and a note: every open question is there, with its session and its own buttons. `closed`: so many
+        more wait that the owner closed here.
 
         The same again changes nothing, and a reply that has grown only gets its new text: it is spoken while it is
         written, so this comes with every sentence. What is being read then stays where it is.
         """
-        before, self._filled = self._filled, (list(replies), question, sent, note, more)
+        before, self._filled = self._filled, (list(replies), question, sent, note, others, closed)
         if before == self._filled:
             return
         if replies and (before is None or not before[0] or not self._same_reply(before[0][-1], replies[-1])):
@@ -876,16 +937,18 @@ class SmallView(Panel):
         now, self._short = self.look == NOW, self._is_short(question)
         if self._short:
             if replies and LOOKS[self.look].small != SIGN:
-                self._above = words(self._sentence, "older")
+                self._above = words(self._sentence, "text")
                 self._rows.addWidget(self._above)
             replies = replies if self._above is not None else []
         for index, (task, text) in enumerate([] if self._short else replies):
+            if index:  # an answer looks the same when a newer one comes: a line tells them apart, not a weaker colour
+                self._rows.addWidget(line_between())
             newest = index == len(replies) - 1
             # the smaller looks have the task in the header, unless that has the question's
             head = words(task, "task") if newest and task and (now or question is not None and task != question["title"]) else None
             if head is not None:
                 self._rows.addWidget(head)
-            body = words(text, "text" if newest else "older", select=True)
+            body = words(text, "text", select=True)
             self._rows.addWidget(body)
             if newest:
                 self._newest, self._reply = head or body, body
@@ -898,13 +961,22 @@ class SmallView(Panel):
             self.question_box.chosen.connect(self.chosen)
             self._rows.addWidget(self.question_box)
             self._newest = self.question_box
-            if self.question_box.flow.buttons:
+            if others:  # the buttons stand with their own question
+                self._rows.addWidget(self.question_box.flow)
+            elif self.question_box.flow.buttons:
                 self._buttons.addWidget(self.question_box.flow)
+        for other, choice, said in others:
+            self._rows.addSpacing(8)
+            self._rows.addWidget(line_between())
+            self._rows.addSpacing(4)
+            box = QuestionBox(other, choice, said, titled=now)
+            box.chosen.connect(self.chosen)
+            self._rows.addWidget(box)
+            self._rows.addWidget(box.flow)
         self._name_task()
         self._arrange()
-        if more:
-            self._rows.addWidget(words(f"{more} more {'question is' if more == 1 else 'questions are'} waiting. Press Open to see "
-                                       f"{'it' if more == 1 else 'them'}.", "quiet"))
+        if closed:
+            self._rows.addWidget(words(f"{closed} more {'waits' if closed == 1 else 'wait'} behind the round sign.", "quiet"))
         self._rows.addStretch(1)
         reveal(self._rows)
         reveal(self._buttons)
@@ -980,7 +1052,8 @@ class SmallView(Panel):
             self._pinned.setFixedHeight(self._buttons.itemAt(0).widget().heightForWidth(self._wide - 2 - edges.left() - edges.right())
                                         + edges.top() + edges.bottom())
             above += self._pinned.height()
-        most = max(90, min(int(screen.height() * 0.4), screen.height() - above))
+        many = self._filled is not None and len(self._filled) > 4 and bool(self._filled[4])
+        most = max(90, min(int(screen.height() * (0.6 if many else 0.4)), screen.height() - above))
         high, foot = max(64 if self.look == NOW else 0, self._text_height()), 0
         few = LOOKS[self.look].lines if not self.whole and self.question_box is None and self._reply is not None else 0
         if few:
@@ -1125,20 +1198,20 @@ class TaskCard(QFrame):
     toggled = Signal(str)
     open_session = Signal(str)
 
-    def __init__(self, task: dict, colour: str, line: str, is_open: bool) -> None:
+    def __init__(self, task: dict, colour: str, lines: list[str], is_open: bool) -> None:
         super().__init__()
         self.task_id = task["id"]
         self._colour = QColor(colour)
         self._open = is_open
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setAccessibleName(f"{task['name']}: {line}")
+        self.setAccessibleName(f"{task['name']}: {' '.join(lines)}")
         column = QVBoxLayout(self)
         column.setContentsMargins(14, 9, 12, 10)
         column.setSpacing(2)
         column.addWidget(words(task["name"], "cardName"))
-        shown = words(line, "cardLine")
-        column.addWidget(shown)
+        for line in lines:
+            column.addWidget(words(line, "cardLine"))
         if not is_open:
             return
         self.setCursor(Qt.ArrowCursor)
@@ -1148,10 +1221,12 @@ class TaskCard(QFrame):
             ("I understood", task.get("understood", "")),
             *((f"Added {clock(extra['at'])}" if extra.get("at") else "Added", extra["text"] + ("" if extra["delivered"] else "  (waiting to be delivered)"))
               for extra in task["additions"]),
+            *((f"Finished {clock(step['at'])}" if step.get("at") else "Finished", step["text"]) for step in task.get("steps", ())),
             ("Last report" + (f", {clock(report['at'])}" if report.get("at") else ""), report.get("summary", "")),
             ("Its question", report.get("question", "")),
             ("Next step", report.get("next", "")),
             ("Where", "  ·  ".join(part for part in (task.get("session"), task.get("place")) if part)),
+            ("Name before", task.get("was", "")),
             ("Started", clock(task["startedAt"]) if task.get("startedAt") else ""),
         ]
         for term, text in details:
@@ -1383,11 +1458,12 @@ class FullView(Panel):
         self.show_tab(0)
 
     def fill_tasks(self, tasks: list[dict], questions: list[dict], connected: bool, sent: dict[str, str]) -> None:
-        today = datetime.now().date()
-        now = (tasks, questions, connected, sent, self._open_task, today)
+        at = now_ms()
+        where = {task["id"]: group_of(task, at) for task in tasks}  # it changes with the time too
+        now = (tasks, questions, connected, sent, self._open_task, where)
         if now == self._tasks_drawn:
             return
-        self._tasks_drawn = (list(tasks), list(questions), connected, dict(sent), self._open_task, today)
+        self._tasks_drawn = (list(tasks), list(questions), connected, dict(sent), self._open_task, where)
         place = self.tasks.verticalScrollBar().value()
         rows = self.tasks.rows
         self._leave(self.tasks)
@@ -1399,9 +1475,7 @@ class FullView(Panel):
         loose = [question for question in questions if question.get("taskId") not in {task["id"] for task in tasks}]
         any_shown = False
         for state, title, colour in GROUPS:
-            mine = [task for task in tasks if task["state"] == state]
-            if state in ("done", "stopped"):
-                mine = [task for task in mine if datetime.fromtimestamp((task.get("finishedAt") or task.get("changedAt") or 0) / 1000).date() == today]
+            mine = [task for task in tasks if where[task["id"]] == state]
             mine.sort(key=lambda task: -(task.get("changedAt") or 0))
             others = loose if state == "needs-you" else []
             if not mine and not others:
@@ -1410,14 +1484,12 @@ class FullView(Panel):
             rows.addWidget(words(title, "group"))
             for question in others:
                 holder = {"id": question["id"], "name": asker(question["who"]), "additions": []}
-                card = TaskCard(holder, colour, question.get("text") or QUIET_LINES[state], False)
+                card = TaskCard(holder, colour, [question.get("text") or QUIET_LINES[state]], False)
                 card.toggled.connect(self._show_question)
                 rows.addWidget(card)
                 self.cards[question["id"]] = card
             for task in mine:
-                question = asked.get(task["id"])
-                line = (question or {}).get("text") or task.get("report", {}).get("summary") or QUIET_LINES[state]
-                card = TaskCard(task, colour, line if len(line) < 160 else line[:157].rstrip() + "…", task["id"] == self._open_task)
+                card = TaskCard(task, colour, lines_of(task, asked.get(task["id"]), at), task["id"] == self._open_task)
                 card.toggled.connect(self._toggle_task)
                 card.open_session.connect(self.open_session)
                 rows.addWidget(card)
@@ -1764,9 +1836,19 @@ class Assistant(QObject):
         self._spoken: tuple[str, str, int] | None = None  # the sentence that is heard now: (message, sentence, letters before it)
         self._marked: list[QLabel] = []
         self._own = ""  # the last message the owner sent from here
-        self._closed: set[str] = set()  # questions whose window the owner closed: they wait behind the round sign
-        self._asked: set[str] = set()  # questions that had their window. After a restart, here or of the program, it does not come again
-        self.on_asked: Callable[[set[str]], None] = lambda asked: None
+        # An open question stands at the side from the moment it is asked until it is answered, put away, or closed with ✕. These
+        # were closed: they wait behind the round sign, also after a restart, and come back when a reply is about them.
+        self._closed: set[str] = set()
+        self._quiet: set[str] = set()  # these came to the round sign only, not to the side
+        self.on_closed: Callable[[set[str]], None] = lambda closed: None
+        self._called: set[str] = set()  # requests a reply was about: they stand at the side like a question
+        self.requests_of: Callable[[dict], list[dict]] = lambda question: []  # the requests that wait in the card of this question
+        self.requests_about: Callable[[str], list[dict]] = lambda task: []  # and the ones of the session of this task
+        self.waiting_request: Callable[[str], dict | None] = lambda request: None  # one that still waits, as a question
+        self.on_open_request: Callable[[str], None] = lambda request: None
+        self._was_shown: tuple = ()
+        self._stood = False  # the side window was open already at the last look
+        self._joined: dict[str, float] = {}  # questions that came into the open window, and when
         self.put_away: Callable[[str], bool] = lambda question: False  # the owner set it aside, dismissed it, or left it for later
         self.is_dismissed: Callable[[str], bool] = lambda question: False  # it is gone here, until the program takes it off its board
         self.on_dismiss: Callable[[str], None] = lambda question: None
@@ -1782,6 +1864,7 @@ class Assistant(QObject):
         self.small.dismissed.connect(self._dismissed)
         self.small.timed_out.connect(self._timed_out)
         self.small.closed.connect(self._paint_mood)
+        self.small.closed.connect(self._note_shown)
         self.small.moved.connect(lambda x, y: self.on_moved(x, y))
         self.small.drawn_again.connect(self._mark)
         self.full.refill = self.refresh
@@ -1902,31 +1985,43 @@ class Assistant(QObject):
         if what == "board":
             self._fresh = True
         ids = {question["id"] for question in self.store.board["questions"]} if self.connected else set()
-        if self.connected:
+        if self.connected and not self._closed <= ids:
             self._closed &= ids
-            self._asked &= ids
-        else:
-            self._closed |= self._asked
+            self.on_closed(self._closed)
+        if self.connected:
+            quiet = {question["id"] for question in self.store.board["questions"] if question.get("quiet")}
+            self._window_over(quiet - self._quiet)  # once: a reply about it may bring it to the side later
+            self._quiet = quiet
         self._sent = {key: value for key, value in self._sent.items() if key in ids}
         self._note = {key: value for key, value in self._note.items() if key in ids}
         if what == "messages":
             self._follow_own()
         self.refresh()
-        if what in ("board", "program") and not self.full.isVisible() and not self.small.isVisible() and self._waiting_question() is not None:
+        if what in ("board", "program"):
+            self._show_questions()
+
+    def _show_questions(self) -> None:
+        """The side window comes when a question waits that the owner has not closed. The large window has them all."""
+        if not self.full.isVisible() and not self.small.isVisible() and self._waiting_question() is not None:
+            self._fill_small()  # what it showed before can be over
             self.small.appear()
             self._paint_mood()
-        self._had_window()
+            self._note_shown()
 
-    def had_window(self, asked: set[str]) -> None:
-        """From before a restart: these questions wait without a window."""
-        self._asked, self._closed = set(asked), self._closed | asked
+    def were_closed(self, closed: set[str]) -> None:
+        """From before a restart: these questions wait behind the round sign."""
+        self._closed |= closed
 
-    def _had_window(self) -> None:
-        if self.small.isVisible() and (question := self._waiting_question()) is not None:
-            self._asked.add(question["id"])
-        if self.full.isVisible():
-            self._asked |= {question["id"] for question in self.open_questions()}
-        self.on_asked(self._asked)
+    def _note_shown(self) -> None:
+        """For the log: which questions stand at the side. Only their ids: what they say is nobody's business there."""
+        there = self.small.isVisible()
+        shown = tuple(question["id"] for question in self._for_window()) if there else ()
+        now = time.monotonic()
+        self._joined = {key: self._joined.get(key, now) for key in shown if key in self._joined or (self._stood and key not in self._was_shown)}
+        self._stood = there
+        if shown != self._was_shown:
+            self._was_shown = shown
+            log.info("questions at the side: %s; closed by the owner: %s", ", ".join(shown) or "none", ", ".join(sorted(self._closed)) or "none")
 
     def _follow_own(self) -> None:
         """The owner said or typed something: wherever they were reading, the newest is in view again."""
@@ -1942,8 +2037,31 @@ class Assistant(QObject):
         return next(reversed(self._for_window()), None)
 
     def _for_window(self) -> list[dict]:
-        """The open questions the owner has neither closed nor put away."""
-        return [question for question in self.open_questions() if question["id"] not in self._closed and not self.put_away(question["id"])]
+        """The open questions the owner has neither closed nor put away, and the requests a reply was about. A request in the card of
+        such a question stands with it."""
+        found = [question for question in self.open_questions() if question["id"] not in self._closed and not self.put_away(question["id"])]
+        found = [{**question, "requests": requests} if (requests := self.requests_of(question)) else question for question in found]
+        inside = {request["id"] for question in found for request in question.get("requests", [])}
+        called = {key: self.waiting_request(key) for key in sorted(self._called)}
+        self._called = {key for key, request in called.items() if request is not None}
+        first = []
+        for key, request in called.items():  # one for each card
+            if request is not None and key not in inside:
+                first.append(request)
+                inside |= {part["id"] for part in request["requests"]}
+        return first + found
+
+    def _call_up(self, reply: Reply) -> None:
+        """A reply is about something that waits: its card stands beside it, also when the owner had closed it."""
+        tasks = [task for task in self.store.board["tasks"] if reply.task and task["name"] == reply.task]
+        ids, sessions = {task["id"] for task in tasks}, {task["sessionId"] for task in tasks if task.get("sessionId")}
+        about = lambda question: bool(reply.task) and (reply.task in (question.get("task"), question["who"].name) or question.get("taskId") in ids or question.get("sessionId") in sessions) \
+            or bool(question.get("text")) and plain(question["text"]) in plain(reply.text)
+        back = {question["id"] for question in self.open_questions() if about(question)} & self._closed
+        if back:
+            self._closed -= back
+            self.on_closed(self._closed)
+        self._called |= {request["id"] for request in self.requests_about(reply.task)} if reply.task else set()
 
     def _mark(self) -> None:
         """Marks the sentence that is heard now where it is shown, and takes the mark off the one before."""
@@ -1985,6 +2103,8 @@ class Assistant(QObject):
         goes_on = bool(reply.id) and reply.id == self._last_id
         self._last, self._last_id = (reply.task, reply.text), reply.id
         self._silent_mood = about.get("mood", "") if silent else ""
+        if not (reply.id and reply.id in self._put_away):
+            self._call_up(reply)
         if self.full.isVisible():
             self.refresh()
             if silent and goes_on:
@@ -2003,7 +2123,7 @@ class Assistant(QObject):
         self.small.silent = silent
         self._fill_small()
         self.small.appear()
-        self._had_window()
+        self._note_shown()
         if not silent and not self.small.followed:
             self._heard.start()
         if silent and place is not None:
@@ -2086,14 +2206,19 @@ class Assistant(QObject):
         return self.small.isVisible() and bool(self._replies)
 
     def _window_over(self, questions: set[str]) -> None:
-        """These had their window, or need none: it never comes by itself again, also after a restart."""
-        if not questions <= self._closed & self._asked:
+        """The owner closed these, or put them away: they wait behind the round sign, also after a restart."""
+        if not questions <= self._closed:
             self._closed |= questions
-            self._asked |= questions
-            self.on_asked(self._asked)
+            self.on_closed(self._closed)
 
     def _dismissed(self) -> None:
-        self._window_over({question["id"] for question in self.open_questions()})
+        """✕ on the side window: it closes what stood there. What came in just before the click stays."""
+        just = {key for key, at in self._joined.items() if time.monotonic() - at < JUST_SECONDS}
+        self._window_over({question["id"] for question in self._for_window() if not question["id"].startswith(REQUEST)} - just)
+        self._called &= {key[len(REQUEST):] for key in just if key.startswith(REQUEST)}
+        if just:
+            QTimer.singleShot(0, self, self._show_questions)
+        log.info("the owner closed the side window")
         self._put_away = {reply.id for reply in self._replies if reply.id}
         self._replies = []
         self._silent_mood = ""
@@ -2109,6 +2234,7 @@ class Assistant(QObject):
         if self._spoken is not None:
             self._mark()  # what was drawn again, or has grown, lost it
         self._paint_mood()
+        self._note_shown()
 
     def fill_full(self) -> None:
         """Brings the full view up to date. Never for a closed one: with a long list that takes a third of a second
@@ -2131,13 +2257,13 @@ class Assistant(QObject):
         return "Standing by", "Nothing needs you right now."
 
     def _fill_small(self) -> None:
-        question = self._waiting_question()
-        replies = self._replies
+        question, replies = self._waiting_question(), self._replies
         if question is not None and replies and plain(replies[-1][1]) in (plain(question.get("text", "")), plain(question["title"])):
             replies = replies[:-1]  # the same words are in the question
-        waiting = self._for_window()
-        self.small.fill([(reply.task, reply.text) for reply in replies], question, self._sent.get(question["id"], ("", 0))[0] if question else "",
-                        self._note.get(question["id"], "") if question else "", max(0, len(waiting) - 1))
+        waiting, state = self._for_window(), lambda each: (self._sent.get(each["id"], ("", 0))[0], self._note.get(each["id"], ""))
+        behind = sum(1 for each in self.open_questions() if each["id"] in self._closed and not self.put_away(each["id"]))
+        self.small.fill([(reply.task, reply.text) for reply in replies], question, *(state(question) if question else ("", "")),
+                        tuple((each, *state(each)) for each in reversed(waiting[:-1])), behind)
 
     def _paint_mood(self) -> None:
         mood, speaking = self.mood, self._listening or self._talking
@@ -2163,11 +2289,10 @@ class Assistant(QObject):
         self.full.open()
 
     def _full_shown(self, on: bool) -> None:
-        if on:
-            self._closed |= {question["id"] for question in self.open_questions()}  # seen here
-            self._had_window()
-            if self._stale:
-                self.fill_full()
+        if on and self._stale:
+            self.fill_full()
+        elif not on:
+            self._show_questions()
         self._paint_mood()
 
     def answer_sent(self, question_id: str) -> str:
@@ -2189,6 +2314,12 @@ class Assistant(QObject):
         return self.full.isVisible() and self.full.tab == 1
 
     def answer(self, question_id: str, choice: str, details: str = "") -> None:
+        if choice.startswith(OPEN):
+            self.on_open_request(choice[len(OPEN):])
+            return
+        if choice == DISMISS and question_id.startswith(REQUEST):
+            self.on_dismiss(question_id)
+            return
         question = self.store.question(question_id)
         if question is None or question_id in self._sent or self.is_dismissed(question_id):
             return
@@ -2209,6 +2340,8 @@ class Assistant(QObject):
             self._note[question_id] = "Not sent: no program is listening now. The question stays open."
             self.refresh()
             return
+        if choice == GO_THERE:
+            return  # it only shows the session: the question waits on, here and there
         self._sent[question_id] = (choice, time.monotonic())
         self._note.pop(question_id, None)
         self._again.start(ANSWER_MS)

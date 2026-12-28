@@ -217,7 +217,7 @@ class SupertonicTest(unittest.TestCase):
             return SimpleNamespace(samples=[0.0] * 10, sample_rate=44100)
         voice = Speaker.__new__(Speaker)
         voice.voice, voice.arabic_voice, voice._kokoro = MICHAEL, "", None
-        voice._omnivoice = SimpleNamespace(close=lambda: None)
+        voice._omnivoice = SimpleNamespace(close=lambda: None, running=False)
         voice._supertonic = SimpleNamespace(generate=generate)
         with patch.object(speaker, "supertonic_available", return_value=True):
             for name in list(SUPERTONIC_VOICES)[:2]:

@@ -8,7 +8,7 @@ import ctypes
 import re
 from datetime import datetime
 from html import escape
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QLinearGradient, QPainter, QPen, QScreen
@@ -22,13 +22,18 @@ from directions import Text, follow_typing, on_button, right_to_left
 from names import APP_NAME
 from ui_widgets import FONT, MONO, app_tile
 
+if TYPE_CHECKING:
+    from review_ask import Asker, Asking
+
 FLAGS = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 RADIUS, SHADE = 14, 10  # the round corners, and the room around the panel for its shadow
 EDGE = 16  # between a window and the edge of the screen
 LINE = "#93C5FD"  # the edge of what the keyboard is on
 LATER_SAYS = "Choose when it comes up again. Until then it waits quietly, with everything you marked."
 ASIDE_SAYS = f"Puts it at the bottom of the list, without an answer. It stays there for {reviews.KEEP_DAYS} days with everything you marked, and you can still answer it."
-DISMISS_SAYS = f"Deletes it at once, without an answer. Who asked only hears that you dismissed it: neither yes nor no. You can undo it for {reviews.UNDO_MS // 1000} seconds."
+DISMISS_SAYS = f"Only hides it, with everything this session asks. Nobody gets a message, and it is neither yes nor no. You can undo it for {reviews.UNDO_MS // 1000} seconds."
+EXPLAIN_SAYS = "I do not understand this: explain it, and ask me again"
+EXPLAIN_NOW = "Explains this here, right away. You can ask more. It answers nothing for you"
 FROM_VOICE, FROM_REST = "From your voice, please check", "From “yes to the rest”"
 
 SHEET = f"""
@@ -273,7 +278,7 @@ class Pill(QAbstractButton):
 
 
 def draw_sign(p: QPainter, sign: str, at: QPointF, colour: QColor) -> None:
-    """The small signs: yes, no, words, warning, open, next, back, down, dot, ask, folder, good, bad, larger, smaller."""
+    """The small signs: yes, no, words, warning, open, next, back, down, dot, ask, folder, good, bad, larger, smaller, play, pause, again."""
     p.save()
     p.translate(at)
     pen = QPen(colour, 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
@@ -316,6 +321,15 @@ def draw_sign(p: QPainter, sign: str, at: QPointF, colour: QColor) -> None:
     elif sign == "smaller":  # and inwards
         for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
             line_to((4.8 * x, 1.6 * y), (1.6 * x, 1.6 * y), (1.6 * x, 4.8 * y))
+    elif sign == "play":
+        p.setBrush(colour)
+        line_to((-2.6, -3.8), (3.6, 0), (-2.6, 3.8), (-2.6, -3.8))
+    elif sign == "pause":
+        line_to((-2, -3.4), (-2, 3.4))
+        line_to((2, -3.4), (2, 3.4))
+    elif sign == "again":  # most of a circle, with the head of an arrow
+        p.drawArc(QRectF(-4.2, -4.2, 8.4, 8.4), 60 * 16, 300 * 16)
+        line_to((-1, -6.2), (2.1, -3.7), (-1, -1.4))
     elif sign == "dot":
         p.setPen(Qt.NoPen)
         p.setBrush(colour)
@@ -435,8 +449,9 @@ class Box(QTextEdit):
     done = Signal()  # Enter
     left = Signal()  # Escape
 
-    def __init__(self, words: str, hint: str, name: str) -> None:
+    def __init__(self, words: str, hint: str, name: str, highest: int = 200) -> None:
         super().__init__()
+        self._highest = highest
         self.setAcceptRichText(False)
         self.setTabChangesFocus(True)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -456,16 +471,20 @@ class Box(QTextEdit):
             self.written.emit(words)
 
     def _grow(self) -> None:
-        high = min(200, max(38, round(self.document().size().height()) + 14))
+        high = min(self._highest, max(38, round(self.document().size().height()) + 14))
         if self.height() != high or self.minimumHeight() != high:
             self.setFixedHeight(high)
-            self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded if high == 200 else Qt.ScrollBarAlwaysOff)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded if high == self._highest else Qt.ScrollBarAlwaysOff)
 
     def put(self, words: str) -> None:
         """A text from elsewhere, such as from the owner's voice. What is being typed here is left alone."""
         if words != self.toPlainText() and not self.hasFocus():
-            self._told = words
-            self.setPlainText(words)
+            self.start(words)
+
+    def start(self, words: str) -> None:
+        """The text of something else: whatever stood here belongs to what was open before."""
+        self._told = words
+        self.setPlainText(words)
 
     def keyPressEvent(self, event) -> None:
         enter = event.key() in (Qt.Key_Return, Qt.Key_Enter)
@@ -597,14 +616,19 @@ class Point(QFrame):
         self.buttons: dict[str, Pill | OptionButton] = {}  # by the answer they give
         self.box: Box | None = None  # details
         self.answer_box: Box | None = None
+        self.asker: Asker | None = None  # set by the window: a helper can answer questions about it here
+        self.asking: Asking | None = None
+        self._asked: tuple = ()  # the questions as they were drawn
         self.more = QVBoxLayout()  # where the box for details goes
         self.more.setContentsMargins(0, 0, 0, 0)
+        self.below = QVBoxLayout()  # the questions to the helper: the whole width, also below the buttons
+        self.below.setContentsMargins(0, 0, 0, 0)
         self.details_button = self._pill(self._details_words, GHOST, "words", high=self.high)
         self.details_button.clicked.connect(lambda _on=False: self.toggle_details())
         self.quiet = [self.details_button] if item["kind"] != reviews.TEXT else []  # the buttons beside the answers
         if reviews.has_buttons(item):
             ask = self.buttons[reviews.ASK] = self._pill("Explain", GHOST, "ask", high=self.high)
-            ask.setToolTip("I do not understand this: explain it, and ask me again")
+            ask.setToolTip(EXPLAIN_SAYS)
             ask.clicked.connect(lambda _on=False: self.choose(reviews.ASK))
             self.quiet.insert(0, ask)
         self.chip = text("", "chip", wrap=False)
@@ -674,12 +698,45 @@ class Point(QFrame):
     # ---- what the owner does ----
 
     def choose(self, answer: str, keyboard: bool = False) -> None:
-        """The same answer again takes it back."""
+        """The same answer again takes it back. "Explain" is no answer while a helper can explain it here."""
         if self.locked:
             return
         self.picked.emit(self.item["id"])
+        if answer == reviews.ASK and self.asker is not None and self.asker.can() and (self.draft or {}).get("answer") != reviews.ASK:
+            self._explain()
+            return
         given = "" if self.draft and self.draft.get("answer") == answer else answer
         self.answered.emit(self.item["id"], given, keyboard)  # this point may be gone after that: a program can have changed it
+
+    def _explain(self) -> None:
+        """The first time it asks at once. After that it puts the questions away, or shows them again."""
+        if self.asking is None:
+            self.asker.ask("item", self.item["id"], "")
+        else:
+            self.asking.setVisible(self.asking.isHidden())
+        if self.asking is not None and not self.asking.isHidden():
+            self.asking.box.setFocus(Qt.OtherFocusReason)
+            self.writing.emit()
+
+    def show_questions(self, request: dict) -> None:
+        """The questions to the helper about this point."""
+        if self.asker is None:
+            return
+        now = (request["questions"], self.asker.can())
+        if self._asked and now[0] is self._asked[0] and now[1] == self._asked[1]:
+            return
+        if reviews.ASK in self.buttons and (not self._asked or now[1] != self._asked[1]):
+            self.buttons[reviews.ASK].setToolTip(EXPLAIN_NOW if now[1] else EXPLAIN_SAYS)
+        self._asked = now
+        questions = reviews.asked_about(request, "item", self.item["id"])
+        if self.asking is None and questions:
+            from review_ask import Asking  # it is made of the parts in this file
+            self.asking = Asking(self.asker, "item", self.item["id"], self.item["text"], self.scale)
+            self.below.addWidget(self.asking)
+            self.asking.show()
+            self.asking.box.left.connect(lambda: self.picked.emit(self.item["id"]))
+        if self.asking is not None:
+            self.asking.show_state(questions)
 
     def writes_after(self, answer: str) -> bool:
         """After this answer there is a box to write in (what is right instead?), so the window does not go on by itself."""
@@ -748,6 +805,7 @@ class Point(QFrame):
     # ---- the newest state ----
 
     def show_state(self, request: dict) -> None:
+        self.show_questions(request)
         draft, locked = request["answers"].get(self.item["id"], {}), request["state"] != reviews.WAITING
         if draft == self.draft and locked == self.locked:
             return
@@ -853,6 +911,8 @@ class Row(Point):
         buttons.addStretch(1)
         top.addLayout(buttons)
         outer.addLayout(top)
+        self.below.setContentsMargins(round(24 * self.scale) + self.mark.width() + 16, 0, 0, 0)  # below the text of the point
+        outer.addLayout(self.below)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -920,6 +980,7 @@ class BigPoint(Point):
             more.addStretch(1)
             column.addLayout(more)
         column.addLayout(self.more)
+        column.addLayout(self.below)
 
 
 # ---- the frame of a window ----

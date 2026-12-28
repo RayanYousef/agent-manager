@@ -124,6 +124,165 @@ class WhoAsksTest(Case):
         self.assertEqual(ask(who="Somebody else"), ("", "Phantom", ""), "it is never read from outside")
 
 
+class OneCardTest(Case):
+    """One session has one card: a newer version takes the place of the older one, and one click is for everything in it."""
+
+    def ask(self, session: str = "s1", **more) -> dict:
+        return self.store.add(request(**{"from": {"name": f"Session {session}", "place": "shops", "id": session}, **more}))
+
+    def question(self, key: str, session: str) -> dict:
+        return clean_board({"version": 1, "name": "Phantom", "questions": [{"id": key, "title": f"{key}?", "session": f"Session {session}", "sessionId": session}]})["questions"][0]
+
+    def test_a_newer_version_takes_the_place_and_keeps_what_was_marked_on_unchanged_points(self) -> None:
+        first = self.ask()["id"]
+        self.store.answer(first, "tea", "yes")
+        self.store.answer(first, "days", "no")
+        items = copy.deepcopy(LIST["items"])
+        items[1]["text"] = "Parcels leave on Friday."
+        told = self.ask(items=items, title="Is this right now?", follows=first)
+        kept = self.store.get(first)
+        self.assertEqual((told["id"], told["version"], told["updated"], len(self.store.requests)), (first, 2, True, 1))
+        self.assertEqual((kept["answers"]["tea"]["answer"], "days" in kept["answers"], kept["items"][1]["was"]), ("yes", False, {"text": "Parcels leave on Monday.", "answer": "No"}))
+        self.assertFalse(self.store.send(first, 1, 0), "an answer to the older version is not taken")
+        self.assertTrue(self.store.send(first, 2, 0))
+        self.assertEqual([(given["item"], given["answer"]) for given in self.store.told(first)["answers"]], [("tea", "yes")])
+
+    def test_the_same_title_and_a_shared_point_is_a_newer_version_and_another_question_is_not(self) -> None:
+        first = self.ask()["id"]
+        self.assertEqual(self.ask(items=LIST["items"][:3])["id"], first)
+        self.assertNotEqual(self.ask(items=[{"id": "colour", "text": "Blue?"}])["id"], first, "the same title, but nothing in common: no question is lost")
+        self.assertNotEqual(self.ask(title="Something else")["id"], first)
+        self.assertEqual(len(self.store.waiting()), 3)
+        self.assertEqual(len({self.store.card(each) for each in self.store.waiting()}), 1)
+
+    def test_a_plan_with_new_words_is_the_same_plan(self) -> None:
+        plan = {"items": [], "plan": True, "title": "The rules"}
+        first = self.ask(**plan, document="Four sentences.")["id"]
+        told = self.ask(**plan, document="Five sentences.")
+        self.assertEqual((told["id"], told["version"], self.store.get(first)["document"]), (first, 2, "Five sentences."))
+        self.assertNotEqual(self.ask(items=[], title="The rules", document="A report.")["id"], first, "a report is not the plan")
+
+    def test_nobody_replaces_the_request_of_another_session(self) -> None:
+        first = self.ask()["id"]
+        other = self.ask("s2", follows=first)["id"]
+        self.assertNotEqual(first, other)
+        self.assertEqual(self.store.get(first)["version"], 1)
+        self.assertNotEqual(self.store.card(self.store.get(first)), self.store.card(self.store.get(other)))
+
+    def test_one_click_is_for_the_whole_card_with_its_questions(self) -> None:
+        mine, other = [self.ask(title=title)["id"] for title in ("One", "Two")], self.ask("s2")["id"]
+        self.store.questions = lambda: [self.question("q1", "s1"), self.question("q2", "s2")]
+        whole = {*mine, "q:q1"}
+        waits = lambda: ({each["id"] for each in self.store.waiting()}, set(self.store.marks))
+        self.assertEqual(set(self.store.together("q:q1")), whole)
+        for put in (self.store.set_aside, self.store.later):
+            put(mine[1])
+            self.assertEqual(waits(), ({other}, {"q:q1"}))
+            self.store.put_back("q:q1")
+            self.assertEqual(waits(), ({*mine, other}, set()))
+        self.store.later(mine[0], reviews.HOUR)
+        self.store.dismiss(mine[0])
+        self.assertEqual((set(self.store.dismissed()), waits()[0]), (whole, {other}))
+        self.assertTrue(self.store.undismiss("q:q1"))
+        self.assertEqual((self.store.dismissed(), all(self.store.get(each).get("later") for each in mine), "later" in self.store.marks["q:q1"]), ([], True, True), "as it was before")
+
+    def test_two_cards_dismissed_in_the_same_moment_come_back_one_by_one(self) -> None:
+        with patch.object(reviews, "now_ms", return_value=now_ms()):
+            made = [self.ask(session)["id"] for session in ("s1", "s2")]
+            for each in made:
+                self.store.dismiss(each)
+        self.store.undismiss(made[0])
+        self.assertEqual(self.store.dismissed(), [made[1]])
+
+    def test_one_click_is_only_for_what_stands_together(self) -> None:
+        report, plan, new = self.ask(title="Report", items=[], document="Fine.")["id"], self.ask(title="Plan", items=[], plan=True, document="x")["id"], None
+        self.store.read(report)
+        self.store.set_aside(plan)
+        self.store.put_back(plan)
+        self.assertEqual((self.store.told(report)["state"], self.store.told(plan)["state"]), ("read", "waiting"), "what they have read does not come again")
+        self.store.later(plan, reviews.TOMORROW)
+        new = self.ask(title="New")["id"]
+        self.store.dismiss(plan)
+        self.assertEqual([each["id"] for each in self.store.waiting()], [new], "a newer question is not in the same place")
+
+    def test_a_click_on_one_that_is_over_touches_nothing_else(self) -> None:
+        over, gone, new = (self.ask(title=title)["id"] for title in ("One", "Two", "Three"))
+        self.store.withdraw(over)
+        self.store.requests[gone].update(state="dismissed", dismissed={"at": now_ms(), "was": "waiting", "card": "x"})
+        for key in (over, gone):
+            self.assertEqual(self.store.together(key), [key])
+            self.store.set_aside(key)
+            self.store.dismiss(key)
+        self.assertEqual([each["id"] for each in self.store.waiting()], [new])
+
+    def test_a_report_is_read_only_in_the_version_that_was_seen(self) -> None:
+        made = self.ask(title="Report", items=[], document="Fine.")["id"]
+        self.ask(title="Report", items=[], document="Not fine.")
+        self.assertFalse(self.store.read(made, 1))
+        self.assertTrue(self.store.read(made, 2))
+
+    def saved(self, *requests: dict) -> ReviewStore:
+        base = lambda: clean_request(request(**{"from": {"name": "Writer", "id": "s1"}}, title="The rules", items=[], document="x"))
+        self.path.write_text(json.dumps({"requests": [{**base(), "version": 1, "state": "waiting", "comment": "", "answers": {}, "notes": [], "expires": now_ms() + DAY_MS, **each} for each in requests]}), encoding="utf-8")
+        return self.opened()
+
+    def test_versions_are_joined_right_in_any_order_and_with_notes_that_were_not_sent(self) -> None:
+        store = self.saved({"id": "r-0", "at": 5, "document": "old"}, {"id": "r-1", "at": 5, "document": "new"})
+        self.assertEqual([each["document"] for each in store.waiting()], ["new"], "both from the same moment")
+        store = self.saved({"id": "r-2", "at": 200, "document": "newest", "title": "C", "follows": "r-1"}, {"id": "r-1", "at": 100, "document": "middle", "title": "B", "follows": "r-0"}, {"id": "r-0", "at": 50, "document": "old", "title": "A"})
+        self.assertEqual([(each["id"], each["document"]) for each in store.waiting()], [("r-0", "newest")])
+        note = {"id": "n1", "kind": "comment", "quote": "x", "text": "Why?", "start": 0, "version": 1}
+        store = self.saved({"id": "r-0", "at": 1, "notes": [note]}, {"id": "r-1", "at": 2, "follows": "r-0", "aside": now_ms(), "read": True})
+        self.assertEqual((store.told("r-0")["state"], len(store.get("r-0")["notes"])), ("waiting", 1), "the note can still be sent")
+
+    def old_file(self) -> list[str]:
+        """Three versions of one plan as they were saved before one session had one card, and a question of another session."""
+        plans = []
+        for number, words in enumerate(("Four sentences.", "Five sentences.", "Five sentences and a rule.")):
+            made = clean_request(request(**{"from": {"name": "Writer", "place": "skills", "id": "s1"}}, title=f"The rules, {number}", items=[], plan=True, document=words))
+            made.update(id=f"r-{number}", version=1, state="waiting", at=now_ms() + number, comment="", answers={}, notes=[], fills=0, around=0, expires=now_ms() + DAY_MS)
+            if plans:
+                made["follows"] = plans[-1]["id"]
+            plans.append(made)
+        plans[0]["notes"] = [{"id": "n1", "kind": "comment", "quote": "Four", "text": "Why four?", "start": 0, "nth": 0, "of": 1, "version": 1}]
+        plans[1]["comment"] = "Nearly right"
+        self.path.write_text(json.dumps({"requests": plans, "questions": {}, "removed": {}}), encoding="utf-8")
+        return [plan["id"] for plan in plans]
+
+    def test_versions_saved_as_requests_of_their_own_become_one_and_nothing_is_lost_or_answered(self) -> None:
+        ids = self.old_file()
+        for _start in range(2):
+            self.store = self.opened()
+            one, = self.store.waiting()
+            self.assertEqual((one["id"], one["document"], one["comment"], [note["text"] for note in one["notes"]]), ("r-0", "Five sentences and a rule.", "Nearly right", ["Why four?"]))
+        self.assertEqual(self.events, [])
+        self.assertEqual([(told["state"], told["replaced_by"]) for told in map(self.store.told, ids[1:])], [("waiting", "r-0")] * 2)
+        with self.assertRaises(Closed):
+            self.store.change(ids[2], request())
+        self.assertEqual(self.store.add(request(**{"from": {"name": "Writer", "id": "s1"}}, title="Newest", items=[], plan=True, document="Six.", follows=ids[2]))["id"], "r-0")
+        self.store.send("r-0", one["version"] + 1, 0, approve=True)
+        self.assertEqual([self.store.told(key)["state"] for key in ids], ["sent", "replaced", "replaced"], "an answer is only told for what was on the screen")
+
+    def test_a_damaged_entry_costs_nothing_else(self) -> None:
+        ids = self.old_file()
+        whole = json.loads(self.path.read_text(encoding="utf-8"))
+        whole.update(removed={"r-gone": "yesterday", "r-ok": now_ms()}, replaced={"r-x": {"at": 1}}, questions={"q:one": {"later": 5}, "q:two": {"aside": now_ms()}})
+        self.path.write_text(json.dumps(whole), encoding="utf-8")
+        with self.assertLogs("reviews", "ERROR"):
+            self.store = self.opened()
+        self.assertEqual((list(self.store.removed), self.store.replaced.keys(), list(self.store.marks), len(self.store.waiting())), (["r-ok"], set(ids[1:]), ["q:two"], 1))
+        self.old_file()
+        with self.assertLogs("reviews", "ERROR"), patch.object(ReviewStore, "_new_version", side_effect=KeyError("x")):
+            self.store = self.opened()
+        self.assertEqual([each["id"] for each in self.store.waiting()], ids)
+
+    def test_what_waits_for_an_older_version_goes_on(self) -> None:
+        self.old_file()
+        self.store = self.opened()
+        begun = time.monotonic()
+        self.assertEqual((self.store.told("r-2", 5)["replaced_by"], time.monotonic() - begun < 1), ("r-0", True))
+
+
 class PutAwayTest(Case):
     """Set aside, later, read and removed: never an answer, and nothing the owner marked is lost."""
 
@@ -148,9 +307,13 @@ class PutAwayTest(Case):
         self.store.set_aside(self.id)
         self.store.change(self.id, request(title="Another title", now=True))
         self.assertEqual((self.store.told(self.id)["state"], self.store.waiting()), ("set-aside", []))
-        self.assertEqual(self.store.add(request(title="Another title", now=True))["id"] != self.id, True)
         self.store.withdraw(self.id)
         self.assertEqual((self.store.told(self.id)["state"], reviews.put_away(self.store.get(self.id))), ("withdrawn", True))
+
+    def test_a_newer_version_of_one_that_was_set_aside_waits_again(self) -> None:
+        self.store.set_aside(self.id)
+        told = self.store.add(request(why="I looked again."))
+        self.assertEqual((told["id"], told["state"], told["updated"], self.store.get(self.id)["answers"]["tea"]["answer"]), (self.id, "waiting", True, "yes"))
 
     def test_the_same_request_again_does_not_get_around_it(self) -> None:
         self.store.set_aside(self.id)
@@ -166,7 +329,7 @@ class PutAwayTest(Case):
         read = self.store.add(report)["id"]
         self.store.read(read)
         again = self.store.add(report)
-        self.assertEqual((again["id"] != read, again["state"]), (True, "waiting"), "it is shown again")
+        self.assertEqual((again["id"], again["state"], again["version"]), (read, "waiting", 2), "it is shown again")
 
     def test_a_report_is_read_also_from_where_it_was_put(self) -> None:
         made = self.store.add(request(items=[], document="All is well."))["id"]
@@ -241,7 +404,7 @@ class PutAwayTest(Case):
         self.assertFalse(self.store.put_back(self.id))
         self.assertEqual([fields["state"] for event, fields in self.events if event == "review.state"], ["set-aside", "waiting"], "later is nobody else's matter")
 
-    def test_dismissed_is_gone_at_once_and_told_when_it_can_no_longer_be_undone(self) -> None:
+    def test_dismissed_is_gone_at_once_and_nobody_gets_a_word(self) -> None:
         self.assertTrue(self.store.dismiss(self.id))
         self.assertFalse(self.store.dismiss(self.id))
         kept = self.store.get(self.id)
@@ -256,7 +419,7 @@ class PutAwayTest(Case):
             self.assertNotIn("tea", path.read_text(encoding="utf-8"))
         told = self.opened().told(self.id)
         self.assertEqual((told["state"], told["reason"]), ("removed", reviews.NO_ANSWER))
-        self.assertEqual([(event, fields["state"], fields["reason"]) for event, fields in self.events], [("review.state", "removed", reviews.NO_ANSWER)])
+        self.assertEqual(self.events, [("review.dismissed", {"id": self.id, "title": "Is this right?", "from": "Claude Code"})], "only for the notes of its program")
         with self.assertRaises(reviews.Unknown):
             self.store.told("r-other")
 
@@ -308,7 +471,7 @@ class PutAwayTest(Case):
         self.store.finish_dismissed(all_of_them=True)
         self.assertEqual(self.changes, ["removed"], "so that the undo leaves the screen")
         self.store.board_is(board)
-        told = ("assistant.action", {"action": "dismiss", "question": "one"})
+        told = ("assistant.action", {"action": "dismissed", "question": "one"})
         self.assertEqual((self.events, self.store.listed()["questions"]), ([told], [{"id": "one", "state": "dismissed"}]))
         self.store.program_came()
         self.store.board_is(board)

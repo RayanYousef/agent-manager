@@ -140,12 +140,18 @@ def _report(value: Any, where: str) -> dict:
     return _Reader(value, where).text("status", most=MOST_NAME).text("summary").text("question").text("next").when("at").out
 
 
+def _step(value: Any, where: str) -> dict:
+    return _Reader(value, where).text("text", True).when("at").out
+
+
 def _task(value: Any, where: str) -> dict:
     read = (_Reader(value, where).text("id", True, MOST_NAME).text("name", True, MOST_NAME).one_of("state", STATES, True)
             .text("place", most=MOST_NAME).text("session", most=MOST_NAME).text("sessionId", most=MOST_NAME).text("said").one_of("how", HOW).text("understood")
-            .items("additions", 500, _addition).when("startedAt").when("changedAt").when("finishedAt"))
+            .text("was", most=MOST_NAME).when("renamedAt").items("additions", 500, _addition).when("startedAt").when("changedAt").when("finishedAt"))
     if value.get("report") is not None:
         read.out["report"] = _report(value["report"], f"{where}.report")
+    if value.get("steps") is not None:
+        read.items("steps", 100, _step, newest=True)
     return _in_none(value, read.out)
 
 
@@ -156,8 +162,8 @@ def _choice(value: Any, where: str) -> dict:
 def _question(value: Any, where: str) -> dict:
     return {"kind": "question", **(_Reader(value, where).text("id", True, MOST_NAME).one_of("kind", KINDS).text("taskId", most=MOST_NAME)
             .text("task", most=MOST_NAME).text("title", True, MOST_NAME).text("text").text("heard").text("understood")
-            .text("place", most=MOST_NAME).text("session", most=MOST_NAME).text("by", most=60)
-            .items("details", 100, _text_item).items("choices", MOST_CHOICES, _choice).when("at").out)}
+            .text("place", most=MOST_NAME).text("session", most=MOST_NAME).text("sessionId", most=MOST_NAME).text("by", most=60)
+            .items("details", 100, _text_item).items("choices", MOST_CHOICES, _choice).when("at").mark("quiet").out)}
 
 
 def _message(value: Any, where: str) -> dict:
@@ -186,12 +192,15 @@ def clean_board(body: Any) -> dict:
     read = _Reader(body, "board")
     if body.get("version") != 1:
         raise ValueError("board.version must be 1")
-    read.text("name", most=60).one_of("mood", MOODS).mark("notes")
+    read.text("name", most=60).one_of("mood", MOODS).mark("notes").mark("helper")
     read.items("tasks", MOST_TASKS, _task).items("questions", MOST_QUESTIONS, _question)
     read.items("messages", KEPT, _message, newest=True).items("sessions", MOST_TASKS, _session)
     board = {**EMPTY, "version": 1, **read.out}
     for question in board["questions"]:
         question["who"] = _asker(question, board)  # made here, never read from outside
+        task = next((task for task in board["tasks"] if task["id"] == question.get("taskId")), {})
+        if "session" not in question or question["session"] == task.get("session"):
+            question.update({"sessionId": task["sessionId"]} if task.get("sessionId") else {})
     return board
 
 

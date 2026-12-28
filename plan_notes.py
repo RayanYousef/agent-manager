@@ -16,7 +16,8 @@ from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QScrollArea, QVB
 
 import reviews
 from plan_text import CHANGED, COLOURS, GONE, PlanText, Reading, became
-from review_parts import GHOST, PLAIN, Box, Pill, empty, named, several, text
+from review_ask import FIRST_HINT, Asker, Asking
+from review_parts import GHOST, PLAIN, VIOLET, Box, Pill, empty, named, several, text
 
 NAMES = {reviews.COMMENT: "Comment", reviews.REPLACE: "Change to", reviews.DELETE: "Remove", reviews.QUESTION: "Question", reviews.APPROVE: "Good",
          reviews.REJECT: "Not good"}
@@ -27,7 +28,9 @@ TIPS = {reviews.COMMENT: "Say something about this part", reviews.REPLACE: "Writ
         reviews.QUESTION: "Ask something about this part", reviews.APPROVE: "This part is good. It does not approve the plan",
         reviews.REJECT: "I do not agree with this part"}
 SHORT = 90  # letters of a part in a list
+HIGHEST_TALK = 280  # of the questions and answers in a note
 HIGHEST = 230  # of the open list
+HIGHEST_BOX = 120  # of the note on the whole: the text above it stays in sight
 AT_FIRST = 30  # notes on the text before that are shown at once; a click shows the others
 
 
@@ -121,13 +124,15 @@ class NoteBar(_Floating):
 
 
 class NoteCard(_Floating):
-    """One note: its words, and the buttons to end or remove it."""
+    """One note: its words, and the buttons to end or remove it. With a helper a question is asked here, and answered here."""
 
     WIDE = 380
 
-    def __init__(self, parent: QWidget, note: dict, locked: bool, scale: float) -> None:
+    def __init__(self, parent: QWidget, note: dict, locked: bool, scale: float, asker: Asker | None = None, questions: list[dict] = ()) -> None:
         super().__init__(parent)
         self.note, self.box = note, None
+        self.asking: Asking | None = None
+        self.ask: Pill | None = None  # asks the first question
         self.setFixedWidth(round(self.WIDE * min(scale, 1.2)))
         column = QVBoxLayout(self)
         column.setContentsMargins(12, 9, 9, 9)
@@ -142,10 +147,24 @@ class NoteCard(_Floating):
             made.setVisible(not locked or made is self.done)
             head.addWidget(made)
         column.addLayout(head)
-        if note["kind"] in reviews.WRITTEN:
-            self.box = Box(note["text"], HINTS[note["kind"]], f"{NAMES[note['kind']]}: {short(note['quote'])}")
+        if questions and asker is not None:
+            self.asking = Asking(asker, "note", note["id"], short(note["quote"]), scale, HIGHEST_TALK)
+            self.asking.setFixedWidth(self.width() - 22)
+            column.addWidget(self.asking)
+            self.asking.show_state(questions)
+            self.box = self.asking.box
+        elif note["kind"] in reviews.WRITTEN:
+            asks = note["kind"] == reviews.QUESTION and not locked and asker is not None and asker.can()
+            self.box = Box(note["text"], FIRST_HINT if asks else HINTS[note["kind"]], f"{NAMES[note['kind']]}: {short(note['quote'])}")
             self.box.setReadOnly(locked)
-            column.addWidget(self.box)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(self.box, 1)
+            if asks:
+                self.ask = Pill("Ask", VIOLET, high=round(34 * scale), size=13 * scale, keyboard=True)
+                self.ask.setToolTip("The helper answers here, right away")
+                row.addWidget(self.ask, 0, Qt.AlignTop)
+            column.addLayout(row)
 
 
 class NotedText(PlanText):
@@ -163,6 +182,8 @@ class NotedText(PlanText):
         self.notes: list[dict] = []
         self.gone: list[str] = []  # notes whose part is no longer in the text
         self.locked = False
+        self.asker: Asker | None = None  # set by the window: a helper can answer questions about a part here
+        self.questions: list[dict] = []
         self.card: NoteCard | None = None
         self.bar = NoteBar(self, scale)
         self.bar.picked.connect(self._pick)
@@ -185,6 +206,18 @@ class NotedText(PlanText):
                 self.close_card()
         if self.locked:
             self.bar.hide()
+        self.show_questions(request)
+
+    def show_questions(self, request: dict) -> None:
+        """What the helper says to the question in the open card."""
+        self.questions, card = request.get("questions", []), self.card
+        if card is None or card.note["kind"] != reviews.QUESTION:
+            return
+        about = reviews.asked_about(request, "note", card.note["id"])
+        if bool(about) != (card.asking is not None):
+            self._open(card.note["id"], card.box is not None and self.window().focusWidget() is card.box)
+        elif card.asking is not None:
+            card.asking.show_state(about)
 
     # ---- the bar ----
 
@@ -237,17 +270,25 @@ class NotedText(PlanText):
 
     def open_card(self, note_id: str, focus: bool = False, cursor: int = -1) -> bool:
         self.keep()  # else it could show older words than the owner has just typed
+        return self._open(note_id, focus, cursor)
+
+    def _open(self, note_id: str, focus: bool, cursor: int = -1) -> bool:
         note = next((note for note in self.notes if note["id"] == note_id), None)
         mark = next((mark for mark in self.marks if mark.id == note_id), None)
         self.close_card()
         if note is None or mark is None:
             return False
-        card = self.card = NoteCard(self, note, self.locked, self.scale)
+        card = self.card = NoteCard(self, note, self.locked, self.scale, self.asker, reviews.asked_about({"questions": self.questions}, "note", note_id))
         card.remove.clicked.connect(lambda _on=False: self._remove(note_id))
         card.done.clicked.connect(lambda _on=False: self._done())
-        if card.box is not None:
+        if card.asking is not None:
+            card.asking.grew.connect(self._grew)
+        elif card.box is not None:
             card.box.written.connect(lambda words: self.wrote.emit(note_id, words))
-            card.box.done.connect(self._done)
+            card.box.done.connect(self._done if card.ask is None else lambda: self._ask(note_id))
+        if card.ask is not None:
+            card.ask.clicked.connect(lambda _on=False: self._ask(note_id))
+        if card.box is not None:
             card.box.left.connect(self._escaped)
             card.box.document().documentLayout().documentSizeChanged.connect(lambda _size: self._grew())
         self.show_now(note_id)
@@ -261,6 +302,13 @@ class NotedText(PlanText):
             card.box.setTextCursor(at)
             self.writing.emit()
         return True
+
+    def _ask(self, note_id: str) -> None:
+        """The first question about this part. The answer takes the place of the box, with a new one below it."""
+        box = self.card.box
+        box.setFocus(Qt.OtherFocusReason)  # also after a click on the button: the next question can be written at once
+        self.keep()
+        self.asker.ask("note", note_id, box.toPlainText())
 
     def _grew(self) -> None:
         self._stand()
@@ -288,7 +336,7 @@ class NotedText(PlanText):
     def _escaped(self) -> None:
         """Escape in an empty note takes it back."""
         card = self.card
-        if card is not None and card.box is not None and not card.box.toPlainText().strip() and not self.locked:
+        if card is not None and card.box is not None and card.asking is None and not card.box.toPlainText().strip() and not self.locked:
             self._remove(card.note["id"])
         else:
             self._done()
@@ -360,21 +408,35 @@ class NoteLine(QWidget):
 
 
 class NotesStrip(QWidget):
-    """All notes above the foot: a line that opens the list. It is only there while there are notes."""
+    """Always in sight above the foot: the box for a note on the whole document, and a line that opens the list of the notes on its
+    parts."""
 
     picked = Signal(str)
     removed = Signal(str)
+    wrote = Signal(str)  # the note on the whole
+    left = Signal()  # the owner is done with it: the keyboard goes back to the window
 
-    def __init__(self, scale: float = 1, room: int = 0) -> None:
+    def __init__(self, scale: float = 1, room: Callable[[int], int] = lambda width: 16) -> None:
+        """`room`: the empty room on both sides, for a width."""
         super().__init__()
-        self._scale, self._shown, self.opened = scale, (), False
+        self._scale, self._room, self._shown, self.opened = scale, room, (), False
         self._lines: dict[str, NoteLine] = {}
+        self._of = ""  # the request whose note is in the box
         column = QVBoxLayout(self)
-        column.setContentsMargins(max(16, room), 6, max(16, room), 6)
+        column.setContentsMargins(16, 7, 16, 7)
         column.setSpacing(4)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.about = text("", "small", wrap=False)
+        self.box = Box("", "A general note. Type it or say it", "", HIGHEST_BOX)
+        self.box.written.connect(self.wrote)
+        self.box.done.connect(self.left)
         self.fold = Pill("", GHOST, "next", high=round(28 * scale), size=12 * scale, keyboard=True)
         self.fold.clicked.connect(lambda _on=False: self.open(not self.opened))
-        column.addWidget(self.fold, 0, Qt.AlignLeft)
+        row.addWidget(self.about)
+        row.addWidget(self.box, 1)
+        row.addWidget(self.fold)
+        column.addLayout(row)
         self._area = QScrollArea()
         self._area.setWidgetResizable(True)
         self._area.setFrameShape(QFrame.NoFrame)
@@ -396,13 +458,28 @@ class NotesStrip(QWidget):
         self._shown = ()
         self.show_state(*self._last)
 
-    _last: tuple = ({"notes": [], "state": reviews.WAITING}, [])
+    _last: tuple = ({"id": "", "notes": [], "comment": "", "blocks": [], "state": reviews.WAITING}, [])
+
+    def _show_whole(self, request: dict, locked: bool) -> None:
+        if request["id"] != self._of:  # also while the cursor is in it: those words are of the other request
+            self._of = request["id"]
+            self.box.start(request["comment"])
+        else:
+            self.box.put(request["comment"])
+        whole = reviews.whole_of(request)
+        self.about.setText(whole.removeprefix("the ").capitalize())
+        self.box.setAccessibleName(f"A note on {whole}")
+        self.box.setReadOnly(locked)
+        for made in (self.about, self.box):
+            made.setVisible(not locked or bool(request["comment"]))
 
     def show_state(self, request: dict, gone: list[str]) -> None:
         self._last = (request, gone)
         notes, locked = request["notes"], request["state"] != reviews.WAITING
-        self.setVisible(bool(notes))
-        self.fold.set(several(len(notes), "note") + (f", {len(gone)} without its part" if gone else ""))
+        self._show_whole(request, locked)
+        self.fold.setVisible(bool(notes))
+        self.setVisible(bool(notes) or not locked or bool(request["comment"]))
+        self.fold.set(several(len(notes), "marked part") + (f", {len(gone)} no longer there" if gone else ""))
         self.fold.sign = "down" if self.opened else "next"
         self.fold.update()
         self._area.setVisible(self.opened and bool(notes))
@@ -435,17 +512,19 @@ class NotesStrip(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if event.oldSize().width() != self.width():
+            room = self._room(self.width())
+            self.layout().setContentsMargins(room, 7, room, 7)
             self._fit()
 
 
 # ---- a new version ----
 
 class Changes(QFrame):
-    """At the top of a new version: each note on the text before, and what stands there now."""
+    """At the top of a new version: each note on the text before, and what stands there now. `whole`: the note on the whole of it."""
 
     show_place = Signal(int)
 
-    def __init__(self, before: dict, notes: list[dict], now: Reading, replies: list[dict], scale: float = 1) -> None:
+    def __init__(self, before: dict, notes: list[dict], now: Reading, replies: list[dict], scale: float = 1, whole: str = "") -> None:
         super().__init__()
         self.setObjectName("card")
         self._said, self._scale = {reply["note"]: reply["text"] for reply in replies}, scale
@@ -454,7 +533,7 @@ class Changes(QFrame):
         column.setContentsMargins(16, 11, 12, 13)
         column.setSpacing(9)
         head = QHBoxLayout()
-        head.addWidget(text(f"What became of your {several(len(notes), 'note')}", "blockHead", wrap=False))
+        head.addWidget(text(f"What became of your {several(len(notes) + bool(whole), 'note')}", "blockHead", wrap=False))
         head.addStretch(1)
         self.fold = Pill("Hide", GHOST, high=round(27 * scale), size=12 * scale, keyboard=True)
         head.addWidget(self.fold)
@@ -463,6 +542,8 @@ class Changes(QFrame):
         self._rows = QVBoxLayout(self.rows)
         self._rows.setContentsMargins(0, 0, 0, 0)
         self._rows.setSpacing(10)
+        if whole:
+            self._add_whole(whole, before)
         self._add(found[:AT_FIRST])
         if others := found[AT_FIRST:]:
             more = Pill(f"Show the other {len(others)}", GHOST, high=round(27 * scale), size=12 * scale, keyboard=True)
@@ -470,6 +551,18 @@ class Changes(QFrame):
             self._rows.addWidget(more, 0, Qt.AlignLeft)
         column.addWidget(self.rows)
         self.fold.clicked.connect(lambda _on=False: self._fold())
+
+    def _add_whole(self, words: str, before: dict) -> None:
+        row, inside = QHBoxLayout(), QVBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(Dot(reviews.COMMENT), 0, Qt.AlignTop)
+        inside.setSpacing(2)
+        inside.addWidget(text("On the whole document", "small"))
+        inside.addWidget(text(named("You wrote", words.strip()), "body", select=True))
+        answer = self._said.get(reviews.WHOLE)
+        inside.addWidget(text(named("Answer", answer), "body", select=True) if answer else text("No answer to it came with this version." if before.get("id") else "Not sent yet. It goes along when you send.", "soft"))
+        row.addLayout(inside, 1)
+        self._rows.addLayout(row)
 
     def _add(self, found: list[tuple[dict, str, str, int]]) -> None:
         said, scale = self._said, self._scale

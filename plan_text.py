@@ -31,6 +31,8 @@ from directions import layout_direction
 PART = 700  # letters: a part ends at the next paragraph after so many
 STEP_SECONDS = 0.008  # how long laying out may take at a time: the mouse of the whole PC waits for this thread
 SIDE, TOP = 18, 14  # between the edge of the card and the text
+BUTTON = 26  # the button beside a heading that reads its section
+SPOKEN = "#5CDBFF"  # the letters that are read aloud now, as in the answers (assistant_window.py): at least 10 to 1
 AROUND = 160  # letters of the paragraph around a note that its program gets
 MARKDOWN = QTextDocument.MarkdownFeature.MarkdownDialectGitHub | QTextDocument.MarkdownFeature.MarkdownNoHTML
 SPECIAL = re.compile(r"([\\`*_{}\[\]<>()#+\-.!|~&=:])")
@@ -196,6 +198,8 @@ class Part:
             level, cursor = shape.headingLevel(), QTextCursor(block)
             code = self._is_code(block)
             shape.setTopMargin(12 * scale if level and block.position() else 0)
+            if level:  # room for the button at its end
+                (shape.setLeftMargin if layout_direction(words) == Qt.RightToLeft else shape.setRightMargin)(BUTTON * scale + 8)
             shape.setBottomMargin(0 if code else (6 if level else 3 if block.textList() is not None else 0 if cursor.currentTable() is not None else 9) * scale)
             if not code:
                 shape.setLineHeight(118, int(QTextBlockFormat.LineHeightTypes.ProportionalHeight.value))
@@ -489,6 +493,7 @@ class PlanText(QWidget):
     pressed = Signal(str)  # a click on a note, or on none: ""
     ready = Signal()  # everything has its height
     moved = Signal()  # some of it has another place now
+    play = Signal(int)  # the owner wants to hear the section under this heading, by its place in the text
 
     def __init__(self, request: dict, scale: float = 1, name: str = "") -> None:
         super().__init__()
@@ -497,6 +502,11 @@ class PlanText(QWidget):
         self.now = ""  # the note whose card is open
         self._found: dict[tuple, tuple[int, int] | None] = {}  # where the notes are: the text never changes, only their words
         self._room = 0  # what stands over the text needs so much height
+        self.spoken: tuple[tuple[int, int], ...] = ()  # what the voice reads now
+        self.heads = [at for at, _words, level in self.reading.paragraphs() if level]  # each has a button to hear its section
+        self.head_now = -1  # the heading above what is read
+        self._over = -1  # the heading whose button is under the mouse
+        self.setMouseTracking(True)
         self.open_to = True  # it can be selected to leave a note
         self._from = self._to = 0  # what is selected
         self._dragging = False
@@ -704,6 +714,58 @@ class PlanText(QWidget):
             self.now = note_id
             self.update()
 
+    # ---- reading aloud ----
+
+    def show_spoken(self, spans: tuple[tuple[int, int], ...], head: int = -1) -> None:
+        """Marks what the voice reads now. Only the lines of it, and the ones from before, are painted again."""
+        if spans == self.spoken and head == self.head_now:
+            return
+        for start, end in (*self.spoken, *spans):
+            place = self.bounds(start, end)
+            self.update(0, place.top() - 2, self.width(), place.height() + 4)
+        self.spoken = spans
+        for each in {head, self.head_now} - {-1} if head != self.head_now else ():
+            self.update(self._button_at(each).toAlignedRect().adjusted(-2, -2, 2, 2))
+        self.head_now = head
+
+    def _button_at(self, head: int) -> QRectF:
+        """Where the button of a heading stands: at the end of its first line."""
+        line, size = self.line_at(head), BUTTON * self.scale
+        part = self.reading.parts[self.reading.part_at(head)]
+        left = part.document.findBlock(head - part.start).textDirection() == Qt.RightToLeft
+        return QRectF(SIDE - 6 if left else self.width() - SIDE + 6 - size, line.center().y() - size / 2, size, size)
+
+    def _button_under(self, point: QPointF) -> int:
+        """The heading whose button is under this point, -1 for none."""
+        y = point.y() - TOP
+        for part in self._in(y, y):
+            for head in self.heads[bisect_left(self.heads, part.start):bisect_right(self.heads, part.start + part.letters)]:
+                if self._button_at(head).contains(point):
+                    return head
+        return -1
+
+    def _hover(self, head: int) -> None:
+        if head != self._over:
+            for each in {head, self._over} - {-1}:
+                self.update(self._button_at(each).toAlignedRect().adjusted(-2, -2, 2, 2))
+            self._over = head
+            self.setCursor(Qt.PointingHandCursor if head >= 0 else Qt.IBeamCursor)
+            self.setToolTip("Read this section aloud" if head >= 0 else "")
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self._hover(-1)
+
+    def _draw_button(self, p: QPainter, head: int) -> None:
+        place, now, over = self._button_at(head), head == self.head_now, head == self._over
+        p.setPen(QPen(QColor(SPOKEN if now else "#56627E" if over else "#2E3648"), 1))
+        p.setBrush(QColor("#293245" if over else "#1B202C"))
+        p.drawEllipse(place.adjusted(1.5, 1.5, -1.5, -1.5))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(SPOKEN if now else "#FFFFFF" if over else "#A9B4C8"))
+        middle, high = place.center(), place.height() * 0.17
+        p.drawPolygon([middle + QPointF(-high * 0.75, -high), middle + QPointF(-high * 0.75, high), middle + QPointF(high * 1.1, 0)])
+
     # ---- selecting ----
 
     @property
@@ -731,6 +793,9 @@ class PlanText(QWidget):
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.LeftButton or not self.reading.parts:
             return super().mousePressEvent(event)
+        if (head := self._button_under(event.position())) >= 0:
+            self.play.emit(head)
+            return
         at = self._hit(event.position())
         if event.modifiers() & Qt.ShiftModifier and self._from != self._to:
             self.select(self._from, at)
@@ -744,12 +809,13 @@ class PlanText(QWidget):
         self._mouse = event.position()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.reading.parts:
+        if event.button() == Qt.LeftButton and self.reading.parts and self._button_under(event.position()) < 0:
             self._doubled = time.monotonic()
             self.select(*self._around(self._hit(event.position()), QTextCursor.SelectionType.WordUnderCursor))
 
     def mouseMoveEvent(self, event) -> None:
         if not self._dragging:
+            self._hover(self._button_under(event.position()))
             return
         self._mouse = event.position()
         self.select(self._from, self._hit(self._mouse))
@@ -773,6 +839,8 @@ class PlanText(QWidget):
     def mouseReleaseEvent(self, event) -> None:
         if event.button() != Qt.LeftButton:
             return super().mouseReleaseEvent(event)
+        if not self._dragging and self._button_under(event.position()) >= 0:
+            return
         self._dragging = False
         self._roll.stop()
         start, end = self.selection
@@ -818,6 +886,8 @@ class PlanText(QWidget):
         chosen = QTextCharFormat()
         chosen.setBackground(QColor("#2563EB"))
         chosen.setForeground(QColor("#FFFFFF"))
+        said = QTextCharFormat()
+        said.setForeground(QColor(SPOKEN))
         start, end = sorted((self._from, self._to))
         for part in self._in(seen.top(), seen.bottom()):
             last = part.start + part.letters
@@ -825,7 +895,8 @@ class PlanText(QWidget):
             context.palette.setColor(QPalette.ColorRole.Text, QColor("#E8ECF4"))
             context.palette.setColor(QPalette.ColorRole.WindowText, QColor("#2E3648"))  # a line across the text
             context.clip = seen.translated(-part.origin)
-            context.selections = [self._selected(part, mark.start, mark.end, self._look(mark)) for mark in self.marks if mark.start < last and mark.end > part.start] + (
+            context.selections = [self._selected(part, mark.start, mark.end, self._look(mark)) for mark in self.marks if mark.start < last and mark.end > part.start] + [
+                self._selected(part, *span, said) for span in self.spoken if span[0] < last and span[1] > part.start] + (
                 [self._selected(part, start, end, chosen)] if start < last + 1 and end > part.start and end > start else [])
             p.save()
             if part.special == "warning":
@@ -840,6 +911,8 @@ class PlanText(QWidget):
                 p.drawRoundedRect(place, 8, 8)
             part.document.documentLayout().draw(p, context)
             p.restore()
+            for head in self.heads[bisect_left(self.heads, part.start):bisect_right(self.heads, last)]:
+                self._draw_button(p, head)
 
     def bounds(self, start: int, end: int) -> QRect:
         """From the first to the last line of a part of the text; the right edge is where it ends."""

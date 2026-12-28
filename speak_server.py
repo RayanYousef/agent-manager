@@ -22,7 +22,8 @@ Only programs on this computer can reach it, and they must send the secret key.
     POST /assistant/board  the tasks, questions and messages for the assistant window
     POST /assistant/words  {"words": [{"word": "AcmeLabs", "from": "you"}]}  -> words the speech model should expect
     POST /reviews  a list, questions, a report or a plan for the owner to answer in the review window
-    GET, PUT, DELETE /reviews/{id}, POST /reviews/{id}/show, POST /reviews/{id}/fill  -> see docs/api.md and reviews.py
+    GET, PUT, DELETE /reviews/{id}, POST /reviews/{id}/show, POST /reviews/{id}/fill,
+    POST, DELETE /reviews/{id}/read-aloud  -> see docs/api.md and reviews.py
 
 The key goes in the header `X-Voice-Key`.
 """
@@ -131,7 +132,8 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 return
             if self.path == "/status":
                 self._reply(200, {"speaking": speaker.speaking, "available": speaker.available,
-                                  "voice": speaker.voice, "event_listeners": hub.listeners})
+                                  "voice": speaker.voice, "event_listeners": hub.listeners,
+                                  "reading": review_store.reading if review_store is not None else None})
             elif self.path == "/voices":
                 self._reply(200, {"selected": speaker.voice, "voices": voice_names()})
             elif self.path == "/settings/shortcuts":
@@ -265,6 +267,7 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 self._reply(400, {"error": f"send JSON like {{\"text\": \"Hello\", \"format\": \"mp3\"}} ({error})"})
                 return
             try:
+                log.info("a program asked for a sound file: voice %s, %d letters", body.get("voice") or "as chosen", len(str(body["text"])))
                 samples, rate = speaker.render(str(body["text"]), body.get("voice"), speed)
                 data = encode(samples, rate, format_)
                 if body.get("save_to"):

@@ -304,12 +304,19 @@ class App:
         self._waiting.in_call = lambda: bool(self._others_on_microphone())
         self._waiting.say = lambda words: self._speaker.say(words, about={"task": APP_NAME, "voice_only": True})
         self._waiting.can_say = lambda: self._voice_on() and not self._speaker.busy and not self._recording() and not self._processing
-        self._waiting.speaking = lambda: self._speaker.busy
+        self._waiting.speaking = lambda: self._speaker.replying
+        reader = self._waiting.reader  # reads a plan or a report aloud, a few sentences ahead (read_aloud.py)
+        reader.say = lambda words, about: self._speaker.say(words, about=about, aloud=True)
+        reader.hush = lambda: self._speaker.stop(tell=False)
+        reader.others = lambda: self._speaker.replying
+        self._speaker.on_done = lambda about, status: self._post(lambda: reader.done(about, status))
+        self._speaker.on_stopped = lambda: self._post(reader.stopped)
         self._store.on_change = lambda what: self._post(lambda: self._on_store(what))
         self._hub.on_listeners = lambda count: self._post(lambda: (self._waiting.reviews.program_came(), self._assistant.set_program(count > 0)))
         self._speaker.on_text = lambda text, about, silent: None if about.get("voice_only") else self._post(
             lambda: self._assistant.show_reply(text, about, silent))
-        self._speaker.on_place = lambda *place: self._post(lambda: self._assistant.follow_voice(*place))
+        self._speaker.on_place = lambda about, *place: self._post(
+            lambda: reader.placed(about) if about.get("reading") else self._assistant.follow_voice(about, *place))
         self._speaker.ready.recording = lambda: self._recording() or self._processing
         self._connect_assistant()
         self._sync_voice()
@@ -2296,7 +2303,7 @@ class App:
         self._assistant.set_talking(talking, about)
         if talking:
             self._was_heard = heard  # at the end the speaker no longer knows it
-        else:
+        elif not (about or {}).get("reading"):
             self._waiting.voice_ended(about or {}, self._was_heard or heard)
         if self._talk is not None:  # what Voice Hub says is no talk between people
             self._talk.leave_out(talking and self._speaker.heard)
@@ -2373,6 +2380,7 @@ class App:
         self._settings.set("voice_muted", not on)
         self._speaker.muted = not on
         if not on:
+            self._waiting.reader.pause()
             self._speaker.hush()
         if on and self._speaker.output == "show":
             self._leave_silent()

@@ -72,6 +72,11 @@ class CheckTest(unittest.TestCase):
         self.assertEqual([question.pop("who") for question in made["questions"]], [("deepseek-plugins", "Sidebar fixes", "")] * len(BOARD["questions"]), "made from its task")
         self.assertEqual(made, {**BOARD, "sessions": []})
 
+    def test_the_finished_parts_and_the_name_from_before_come_through(self) -> None:
+        extra = {"steps": [{"text": "Part one", "at": 3, "more": 1}], "was": "Old name", "renamedAt": 4}
+        made = clean_board({"version": 1, "tasks": [{"id": "t", "name": "N", "state": "working", **extra}]})["tasks"][0]
+        self.assertEqual((made["steps"], made["was"], made["renamedAt"]), ([{"text": "Part one", "at": 3}], "Old name", 4))
+
     def test_a_small_board_is_enough(self) -> None:
         made = clean_board({"version": 1})
         self.assertEqual((made["mood"], made["tasks"], made["questions"], made["messages"]), ("calm", [], [], []))

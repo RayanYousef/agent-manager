@@ -293,7 +293,7 @@ class StoreTest(unittest.TestCase):
         self.note()
         self.store.change(self.id, plan(document=TEXT.replace("two seconds", "one second")))
         self.assertEqual(self.store.add_note(self.id, 1, "comment", quote="x", start=0), "")
-        before, notes = self.store.former(self.store.get(self.id))
+        before, notes, _whole = self.store.former(self.store.get(self.id))
         self.assertEqual((before["document"] == TEXT, [note["id"] for note in notes], self.store.get(self.id)["around"]), (True, ["n1"], 2))
         self.store = ReviewStore(self.path)
         self.assertEqual(self.store.former(self.store.get(self.id))[0]["document"], TEXT)
@@ -331,6 +331,40 @@ class StoreTest(unittest.TestCase):
         self.assertEqual((self.store.former(after)[0]["id"], after["replies"]), (self.id, [{"note": "n1", "text": "Measured."}]))
         alone = self.store.get(self.store.add(plan(title="Alone", follows="r-none"))["id"])
         self.assertIsNone(self.store.former(alone))
+
+    def test_a_note_on_the_whole_goes_alone_or_with_the_others_and_never_approves(self) -> None:
+        self.store.comment(self.id, "Shorter, please.\nأقصر من كده")
+        self.assertNotIn("general_note", self.store.told(self.id), "nothing is told before Send")
+        self.store = ReviewStore(self.path)
+        self.note()
+        self.store.send(self.id, 1, 0)
+        told = self.store.told(self.id)
+        self.assertEqual((told["approved"], told["comment"], len(told["notes"])), (False, "Shorter, please.\nأقصر من كده", 1))
+        self.assertEqual(told["general_note"], {"id": "whole", "about": "the whole document", "text": told["comment"]})
+        self.assertEqual(self.store.listed()["requests"][0]["notes"], 2)
+
+    def test_a_note_on_the_whole_makes_a_read_report_wait_again(self) -> None:
+        self.id = self.store.add(plan(plan=False, title="A report"))["id"]
+        self.store.read(self.id)
+        self.assertTrue(self.store.comment(self.id, "Good, but long"))
+        self.assertEqual(self.store.told(self.id)["state"], "waiting")
+        self.assertFalse(self.store.read(self.id), "there is something to send")
+        self.store.comment(self.id, " ")
+        self.assertTrue(self.store.read(self.id))
+
+    def test_a_new_version_knows_the_note_on_the_whole_of_the_text_before(self) -> None:
+        self.store.comment(self.id, "Too long")
+        self.store.change(self.id, plan(document="Short."))
+        self.store.comment(self.id, "Too short now")
+        self.store = ReviewStore(self.path)
+        before, notes, whole = self.store.former(self.store.get(self.id))
+        self.assertEqual((before["document"], notes, whole), (TEXT, [], "Too long"))
+        self.store.comment(self.id, "")
+        self.assertEqual(self.store.former(self.store.get(self.id))[2], "", "it was taken back")
+        self.store.comment(self.id, "Too short now")
+        self.store.send(self.id, 2, 0)
+        after = self.store.get(self.store.add(plan(title="Again", follows=self.id))["id"])
+        self.assertEqual(self.store.former(after)[1:], ([], "Too short now"))
 
     def test_a_plan_or_a_report_with_notes_is_not_only_read(self) -> None:
         self.assertFalse(self.store.read(self.id), "a plan waits for an answer")
@@ -591,13 +625,13 @@ class WindowTest(unittest.TestCase):
                 self.select("The shop stays open.")
                 key(self.window, 0, D)
                 strip = self.window.strip
-                self.assertFalse(strip.isHidden())
+                self.assertFalse(strip.fold.isHidden())
                 strip.open(True)
                 self.assertGreater(strip._area.height(), 20)
                 strip.picked.emit(self.notes[-1]["id"])
                 self.assertEqual(self.window.plan.card.note["id"], self.notes[-1]["id"])
                 strip.removed.emit(self.notes[-1]["id"])
-                self.assertEqual((self.notes, strip.isHidden(), self.window.plan.card), ([], True, None))
+                self.assertEqual((self.notes, strip.fold.isHidden(), self.window.plan.card), ([], True, None))
 
     def test_a_new_version_says_what_became_of_the_notes(self) -> None:
         self.select("after a week")
@@ -612,6 +646,73 @@ class WindowTest(unittest.TestCase):
                 shown = [label.text() for label in self.window.findChildren(QLabel)]
                 for words in ("What became of your 1 note", "You wrote: Too early", "Now: Delete the old copies after a month.", "Answer: You are right."):
                     self.assertIn(words, shown)
+
+    def test_a_note_on_the_whole_in_every_look_and_size_alone_and_with_others(self) -> None:
+        long = "\n\n".join([TEXT] * 6)
+        for name in self.each():
+            for others in (False, True):
+                for approve in (False, True):
+                    with self.subTest(name, others=others, approve=approve):
+                        self.id = self.store.add(plan(title=f"{name} {others} {approve}", document=long))["id"]
+                        self.window.open_request(self.id)
+                        self.window.resize(1200, 760)
+                        qt.processEvents()
+                        if others:
+                            self.select("two seconds")
+                            key(self.window, 0, D)
+                        area = self.window.doc or self.window._page_area
+                        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+                        qt.processEvents()
+                        box = self.window.strip.box
+                        self.assertEqual((box.toPlainText(), box.visibleRegion().boundingRect().size()), ("", box.size()), "always in sight, and empty for this one")
+                        box.setFocus()
+                        QTest.keyClicks(box, "S")
+                        self.assertTrue(self.window.foot.send.isEnabled(), "from the first letter")
+                        QTest.keyClicks(box, "horter")
+                        key(self.window, Qt.Key_Return, 0, Qt.ShiftModifier)
+                        box.insertPlainText("خليها أقصر")
+                        blocks = [box.document().findBlockByNumber(at).textDirection() for at in (0, 1)]
+                        self.assertEqual(blocks, [Qt.LeftToRight, Qt.RightToLeft])
+                        key(self.window, Qt.Key_Return)
+                        self.assertFalse(box.hasFocus())
+                        words = "2 notes" if others else "1 note"
+                        self.assertEqual((self.window.foot.send.text(), self.window.foot.approve.text()), (f"Send {words}", f"Approve with {words}"))
+                        self.window._program_at = 0
+                        (self.window.foot.approve if approve else self.window.foot.send).click()
+                        told = self.store.told(self.id)
+                        self.assertEqual((told["state"], told["approved"], told["general_note"]["text"], len(told["notes"])), ("sent", approve, "Shorter\nخليها أقصر", int(others)))
+                        self.assertTrue(box.isReadOnly() and not box.isHidden())
+
+    def test_the_words_on_the_whole_never_go_to_another_request(self) -> None:
+        other = self.store.add(plan(title="Another"))["id"]
+        box = self.window.strip.box
+        box.setFocus()
+        QTest.keyClicks(box, "For the first")
+        self.window.open_request(other)  # with the cursor still in the box
+        self.assertEqual(self.window.strip.box.toPlainText(), "")
+        QTest.keyClicks(self.window.strip.box, "Second")
+        self.window.open_request(self.id)
+        self.assertEqual((self.window.strip.box.toPlainText(), self.store.get(self.id)["comment"], self.store.get(other)["comment"]), ("For the first", "For the first", "Second"))
+        self.store.change(self.id, plan(document="Changed while they write."))
+        self.window.strip.box.setFocus()
+        QTest.keyClicks(self.window.strip.box, "!")
+        self.window.hide()
+        self.assertIn("!", self.store.get(self.id)["comment"])
+
+    def test_a_new_version_answers_the_note_on_the_whole(self) -> None:
+        self.store.comment(self.id, "Too long")
+        self.store.change(self.id, plan(document="Shorter."))
+        shown = lambda: [label.text() for label in self.window.findChildren(QLabel)]
+        self.assertIn("Not sent yet. It goes along when you send.", shown())
+        self.window._program_at = 0
+        self.window.send()
+        for replies, words in (([], "No answer to it came with this version."), ([{"note": "whole", "text": "Half as long now."}], "Answer: Half as long now.")):
+            made = self.store.add(plan(title=f"Again {len(replies)}", document="Short.", follows=self.id, replies=replies))["id"]
+            for name in self.each():
+                with self.subTest(name, words=words):
+                    self.window.open_request(made)
+                    for each in ("What became of your 1 note", "On the whole document", "You wrote: Too long", words):
+                        self.assertIn(each, shown())
 
     def test_a_report_with_a_note_needs_send_and_one_without_is_only_read(self) -> None:
         report = self.id = self.store.add(plan(plan=False, title="A report"))["id"]

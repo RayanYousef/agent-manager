@@ -156,6 +156,43 @@ class EveryLookTest(Case):
             self.window.foot.send.click()
             self.assertEqual(self.store.told(made)["state"], "sent")
 
+    def test_after_approve_notes_or_answers_the_button_that_closes_is_in_sight(self) -> None:
+        text = "\n\n".join(f"Paragraph {at} of a long message." for at in range(80))
+        plan = {"document": text, "blocks": [], "items": [], "plan": True}
+        ways = {"approve": plan, "notes": plan, "answers": {"document": text, "blocks": []}}
+        for full in (False, True):
+            self.window.set_full(full)
+            for look in self.in_each():
+                for way, body in ways.items():
+                    with self.subTest(full=full, look=look, way=way):
+                        made = self.id = self.store.add(request(title=f"{way} {look} {full}", **body))["id"]
+                        self.window.open(made)
+                        self.window.resize(1200, 700)  # the screen of the tests is narrower than any real one
+                        qt.processEvents()
+                        for other in self.store.open():
+                            if other["id"] != made:
+                                self.store.withdraw(other["id"])
+                        if way == "notes":
+                            self.store.add_note(made, self.window.version, reviews.DELETE, **self.window.plan.reading.note_at(0, 9))
+                        elif way == "answers":
+                            self.store.answer(made, "tea", "yes")
+                        area = self.window.doc or self.window._page_area
+                        end = time.monotonic() + 2
+                        while (area.verticalScrollBar().maximum() < 100 or (self.window.doc and self.window.doc._queue)) and time.monotonic() < end:
+                            QTest.qWait(10)
+                        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+                        qt.processEvents()
+                        self.assertGreater(area.verticalScrollBar().value(), 0)
+                        (self.window.foot.approve if way == "approve" else self.window.foot.send).click()
+                        qt.processEvents()
+                        told, button = self.store.told(made), self.window.notice.button
+                        self.assertEqual((told["state"], self.store.get(made).get("approved", False)), ("sent", way == "approve"))
+                        self.assertEqual(button.text(), "Close")
+                        self.assertEqual(button.visibleRegion().boundingRect().size(), button.size(), "all of it is seen")
+                        self.assertTrue(self.window.isVisible(), "it does not close by itself")
+                        button.click()
+                        self.assertFalse(self.window.isVisible())
+
     def test_set_aside_is_one_click_and_can_be_undone_or_answered(self) -> None:
         for look in self.in_each():
             made = self.store.add(request(title=f"Away in {look}"))["id"]
@@ -226,7 +263,7 @@ class EveryLookTest(Case):
             self.window.foot.dismiss.click()
             shown = " ".join(self.words(self.window.notice))
             self.assertIn("You dismissed this.", shown)
-            self.assertIn("Claude Code hears only that: neither yes nor no.", shown)
+            self.assertIn("Nobody gets a message. It is neither yes nor no.", shown)
             self.assertEqual([each.isHidden() for each in (self.window.foot.dismiss, self.window.foot.later, self.window.foot.send)], [True] * 3)
             self.window.notice.button.click()
             self.assertTrue(reviews.waits(self.store.get(self.id)) and self.window.notice.isHidden())
@@ -412,22 +449,23 @@ class PlaceTest(Case):
         self.window.set_look(LIST)
         self.window.set_full(True)
 
-    def test_the_comment_stays_in_sight_while_the_rows_are_made(self) -> None:
+    def test_a_long_list_stays_where_it_is_while_the_note_on_the_whole_is_written(self) -> None:
         self.window.open(self.long())
-        self.window.set_look(ONE)
-        self.window.go_to(SUMMARY)
-        self.window._last_comment.setFocus()
+        self.all_rows()
+        self.window.go_to("p75")
+        self.window.strip.box.setFocus()
+        self.window.set_look(LIST)
         self.window.set_look(DESK)
         self.all_rows()
-        self.assertEqual(len(self.window.doc.rows), 137)
-        self.assertTrue(self.window.doc.in_sight(self.window.doc.comment))
+        self.assertTrue(self.window.doc.in_sight(self.window.doc.rows["p75"]))
+        self.assertIs(self.window.focusWidget(), self.window.strip.box)
 
     def test_a_comment_is_kept_too(self) -> None:
-        self.window.doc.comment.setFocus()
-        self.window.doc.comment.insertPlainText("All fine")
+        self.window.strip.box.setFocus()
+        self.window.strip.box.insertPlainText("All fine")
         for look in (ONE, LIST, DESK):
             self.window.set_look(look)
-            box = self.window._last_comment if look == ONE else self.window.doc.comment
+            box = self.window.strip.box
             self.assertEqual((self.window.focusWidget() is box, box.toPlainText()), (True, "All fine"))
 
     def test_the_place_in_a_long_list_stays_while_the_rows_above_are_made(self) -> None:
@@ -508,11 +546,11 @@ class DeskTest(Case):
         other = self.store.add(request(title="A long one", blocks=[], items=many))["id"]
         plain = self.store.add(request(title="No groups", blocks=[], items=[{"id": f"p{n}", "text": f"Plain {n}"} for n in range(9)]))["id"]
         cards = self.window.rail.cards
-        lines = lambda which: [(line.words.words, line.count.text()) for line, _kind, _items in cards[which].lines]
+        lines = lambda which: [(line.words.words, line.count.text()) for line, _kind, _items in cards[which].lines[which]]
         self.assertEqual([each[0] for each in lines(self.id)], ["The report", "1 step", "The shop sells tea.", "الطلبات بتتشحن يوم الاتنين.", "An account?", "A last sentence?"])
         self.assertEqual(lines(other), [("First", "0/5"), ("Second", "0/4")])
         self.assertEqual(lines(plain)[-1], ("and 4 more", "0/4"))
-        QTest.mouseClick(cards[other].lines[1][0], Qt.LeftButton)
+        QTest.mouseClick(cards[other].lines[other][1][0], Qt.LeftButton)
         self.assertEqual((self.window.current, self.window.now_item), (other, "p5"))
 
     def test_an_urgent_request_stands_first(self) -> None:
@@ -578,7 +616,7 @@ class DeskTest(Case):
         rail.fold.click()
         self.assertEqual((set(rail.cards), rail.stay.isHidden()), ({self.id, *old}, False))
         self.assertIn("30 days", rail.stay.text())
-        self.assertEqual((rail.cards[old[0]].lines, rail.cards[old[0]].state.text()), ([], "Set aside"))
+        self.assertEqual((rail.cards[old[0]].lines[old[0]], rail.cards[old[0]].state.text()), ([], "Set aside"))
         self.window.set_look(LIST)
         names = [self.window.menu.itemText(at) for at in range(self.window.menu.count())]
         self.assertEqual((len(names), names[1], names[2][:12]), (5, "", "Set aside · "), "below a line")
@@ -847,7 +885,7 @@ class OneTest(Case):
         self.window.foot.undo.click()
         self.assertEqual(said(), before)
         self.store.withdraw(self.id)
-        self.assertTrue(self.window._last_comment.isReadOnly())
+        self.assertTrue(self.window.strip.box.isReadOnly())
 
 
 if __name__ == "__main__":

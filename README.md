@@ -161,11 +161,11 @@ It does not need administrator rights. Settings and logs are in `%LOCALAPPDATA%\
 | **Escape** while the voice talks | Stops the voice. |
 | Click the **round sign** at the edge of the screen | Opens what waits for you: requests, questions, and what you missed while you were away. A right-click hides it. |
 
-In the review window, every request also has three quiet ways out. None of them is an answer:
+One session has one card: its questions and its requests stand together, and a newer version takes the place of the older one. Every card has three quiet ways out. None of them is an answer:
 
 - **Later** closes it, and it comes up again at the time you choose.
 - **Set aside** puts it at the bottom of the list for 30 days.
-- **Dismiss** deletes it. The agent hears only that: neither yes nor no.
+- **Dismiss** hides it for good. Nobody gets a message, so it costs nothing. An agent that looks sees only that you dismissed it: neither yes nor no.
 
 | Page of the window | What is there |
 | --- | --- |
@@ -195,6 +195,7 @@ Send JSON as UTF-8. The full format is in <folder>\docs\api.md.
 - **Ask me several things, or show me a plan:** POST /reviews with
   {"from": {"name": "<you>", "place": "<project>"}, "title": "...", "items": [{"id": "a", "kind": "yes-no", "text": "..."}]}
   or, for a plan, "document": "<Markdown>", "plan": true. Then GET /reviews/<id>?wait=50, again while it says "waiting".
+  To correct it, PUT the whole request to /reviews/<id>. When it is no longer needed: DELETE /reviews/<id>.
 - What I leave open is never a yes. "set-aside" means that I may still answer. "removed" means that I dismissed it:
   neither a yes nor a no, so do not ask again.
 ```

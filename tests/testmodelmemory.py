@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import tempfile
 import threading
 import time
@@ -335,7 +336,7 @@ class Helper:
     def __init__(self, folder: str, answers: bool = True) -> None:
         self.lines: list[str] = []
         self.wake = threading.Condition()
-        self.ended = False
+        self.ended, self.gone = False, threading.Event()
         self.answers, self.folder = answers, folder
         self.stdin = SimpleNamespace(write=self.write, flush=lambda: None)
         self.stdout = iter(self.read, None)
@@ -366,6 +367,7 @@ class Helper:
         with self.wake:
             self.ended = True
             self.wake.notify_all()
+        self.gone.set()
 
 
 class StuckVoiceTest(unittest.TestCase):
@@ -394,7 +396,9 @@ class StuckVoiceTest(unittest.TestCase):
         self.voice.last_voice = self.voice._told_voice = ""
         self.voice.on_voice = lambda name: None
         self.voice._groq_until, self.voice._kokoro, self.voice._supertonic = 0.0, None, None
-        self.voice._omnivoice = OmniVoiceWorker()
+        self.voice._omnivoice, self.voice._omnivoice_rest = OmniVoiceWorker(), None
+        self.voice._texts, self.voice._lock, self.voice._engine = queue.Queue(), threading.Lock(), threading.Lock()
+        self.addCleanup(lambda: self.voice._omnivoice_rest and self.voice._omnivoice_rest.cancel())
         self.addCleanup(lambda: [helper.kill() for helper in self.started])
 
     def say(self, voice: str = BRITISH) -> str:
@@ -428,19 +432,49 @@ class StuckVoiceTest(unittest.TestCase):
             self.say()
         self.assertEqual(len(self.started), 2)
 
-    def test_a_voice_that_stands_in_does_not_unload_it_but_another_chosen_voice_does(self) -> None:
+    def loaded(self) -> None:
         self.voice._omnivoice.begin()
-        self.started[0].say({"ready": True})
+        self.started[-1].say({"ready": True})
         self.assertTrue(self.voice._omnivoice._ready.wait(2))
-        self.voice._asked = BRITISH
-        self.voice._make_with("Hello.", DAVID, 1.0)
-        self.assertTrue(self.voice._omnivoice.loaded)
-        self.voice._asked = DAVID
+
+    def test_replies_between_two_sentences_of_a_narration_do_not_unload_it(self) -> None:
+        """26 December 2026: another session made a film with it, sentence by sentence, and it was loaded again 16 times."""
+        self.loaded()
+        for _sentence in range(4):
+            self.assertEqual(self.say(), BRITISH)
+            self.assertEqual(self.say(DAVID), DAVID)
+        self.assertEqual((len(self.started), self.voice._omnivoice.loaded), (1, True))
+
+    def test_it_goes_when_nobody_asked_for_it_for_a_while(self) -> None:
+        self.enterContext(patch.object(speaker, "OMNIVOICE_KEEP_SECONDS", 0.2))
+        self.loaded()
+        self.say()
+        self.assertTrue(self.voice._omnivoice.running)
+        self.assertTrue(self.started[0].gone.wait(3))
+        self.assertFalse(self.voice._omnivoice.running)
+        self.assertIsNone(self.voice._omnivoice_rest, "nothing goes on running")
+
+    def test_a_timer_that_ends_just_after_a_new_sentence_does_nothing(self) -> None:
+        self.loaded()
+        self.say()
+        newer = self.voice._omnivoice_rest
+        self.voice._omnivoice_unused()  # the older timer, that was already on its way
+        self.assertTrue(self.voice._omnivoice.running and self.voice._omnivoice_rest is newer)
+        self.voice._closed = True
+        self.voice._rest_omnivoice()
+        self.assertIs(self.voice._omnivoice_rest, newer, "no new one after the app closed")
+
+    def test_the_owners_own_choice_keeps_it(self) -> None:
+        self.loaded()
         self.voice.memory = ModelMemory({"omnivoice": "15-minutes"})
-        self.voice._make_with("Hello.", DAVID, 1.0)
-        self.assertTrue(self.voice._omnivoice.loaded)  # the owner chose a time for it
+        self.voice._omnivoice_unused()
+        self.assertTrue(self.voice._omnivoice.loaded, "they chose a time for it")
         self.voice.memory = ModelMemory()
-        self.voice._make_with("Hello.", DAVID, 1.0)
+        self.voice.voice = BRITISH
+        self.voice._omnivoice_unused()
+        self.assertTrue(self.voice._omnivoice.loaded, "it is their voice")
+        self.voice.voice = DAVID
+        self.voice._omnivoice_unused()
         self.assertFalse(self.voice._omnivoice.running)
 
     def test_no_room_on_the_card_is_known_before_loading(self) -> None:

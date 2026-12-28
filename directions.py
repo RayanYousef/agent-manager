@@ -103,6 +103,20 @@ class Text(QLabel):
     def text(self) -> str:
         return self._text
 
+    def show_spoken(self, on: bool) -> None:
+        """What is selected is what the voice says now: its letters get a colour and nothing behind them, so all of the
+        text stays as easy to read. `on` False: a selection looks like one again."""
+        if on == bool(self.property("spoken")):
+            return
+        # The colours are in the style sheet of the window. Set here, they were lost when that one took another colour.
+        self.setProperty("spoken", on)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event) -> None:
+        self.show_spoken(False)  # the owner may select something now, and has to see it
+        super().mousePressEvent(event)
+
 
 def follow_typing(box: QTextEdit) -> None:
     """Gives every paragraph in a text box its direction while the owner types. A change is one more step for Undo."""

@@ -33,6 +33,7 @@ def make_app(**settings):
     app._speaker = SimpleNamespace(output={"Speak out loud": "speak", SILENT: "show", "Speak and show": "both"}[values["voice_output"]],
                                    muted=values["voice_muted"], heard=not values["voice_muted"], busy=False, stop=lambda: None, hush=lambda: None)
     app._assistant = Shown()
+    app._waiting = SimpleNamespace(reader=SimpleNamespace(pause=lambda: None))  # a document that is read aloud
     ducked = []
     app._duck = SimpleNamespace(begin=lambda level: ducked.append("down"), end=lambda: ducked.append("up"))
     app._duck_timer = SimpleNamespace(stop=lambda: None, start=lambda ms: None)

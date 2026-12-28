@@ -4,8 +4,10 @@ When the review window opens by itself, decided by the owner on 26 December 2026
 - the owner asks for it (a program says so with `asked`, or `POST /reviews/{id}/show`),
 - the owner clicks the round sign or the tray,
 - a program needs an answer now (`now`); in a game or a call that waits until it is over.
-Everything else is only a number in the sign, also every small question of the board: from the moment it is asked until it is
-answered anywhere. What the owner set aside, dismissed or left for later is not counted (reviews.py). No window that comes by itself takes the keyboard. When the owner comes back,
+Everything else is a number in the sign. It counts sessions: what one session wants is one card, with its requests and its small
+questions together, from the moment it is asked until it is answered anywhere. A small question also stands at the side
+(assistant_window.py), and so does a request when a reply is about it. What the owner set aside, dismissed or left for later is not
+counted (reviews.py). No window that comes by itself takes the keyboard. When the owner comes back,
 nothing opens and nothing sounds, except one spoken line when a decision waits, once for the same decision.
 
 Nothing here looks again and again. Windows tells what happens (pc_watch.py), and only while something waits. While the owner is
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -24,12 +27,15 @@ from PySide6.QtCore import QObject, Qt, QTimer
 
 import seen
 from assistant_board import now_ms, plain
-from assistant_window import Assistant
+from assistant_window import REQUEST, Assistant
 from away_sign import AwaySign
 from away_view import AwayView
 from pc_watch import PcWatch
+from plan_text import Reading
+from read_aloud import FAILED, PAUSED, ReadAloud, Script, section_named
 from review_parts import again_words, ended_words
 from review_window import ReviewWindow
+import reviews
 from reviews import DISMISSED, WAITING, ReviewStore, by_session, put_away, who
 
 log = logging.getLogger("waiting")
@@ -41,6 +47,8 @@ SAY_MS = 1200  # after coming back: the screen is unlocked and the owner sits
 
 
 AGAIN_MS = 2000
+SIGN_SECONDS, WORDS_SECONDS = 12, 100  # so long a question to the helper waits for a sign that somebody works on it, and then for more words
+READ_WAIT_SECONDS = 8  # how long a program waits until the window has begun to read
 LAST = 5  # so many finished requests are shown when nothing waits
 
 
@@ -63,11 +71,22 @@ class Waiting(QObject):
         self.reviews = ReviewStore(folder / "reviews.json", publish)
         self.reviews.on_change = lambda what, key: post(lambda: self._review_changed(what, key))
         self.news = seen.News(folder / "seen.json")
-        assistant.had_window(self.news.asked)
-        assistant.on_asked = self.news.had_window
+        self.reviews.questions = assistant.open_questions
+        self.reviews.helper = lambda: assistant.connected and assistant.store.board.get("helper") is True
+        self._answers: dict[tuple[str, str], float] = {}  # questions to the helper that have no whole answer, and when that is too late
+        self.reader = ReadAloud()  # stays when the window is let go; the app gives it the voice
+        self.reader.on_state = self.reviews.reading_is
+        self.reviews.on_read = self._read_for_program
+        self.reviews.on_read_stop = lambda: post(self.reader.close)
+        assistant.were_closed(self.news.closed)
+        assistant.on_closed = self.news.were_closed
         assistant.put_away = lambda question: f"q:{question}" in self.reviews.marks
         assistant.is_dismissed = lambda question: "dismissed" in self.reviews.marks.get(f"q:{question}", {})
-        assistant.on_dismiss = lambda question: self.reviews.dismiss(f"q:{question}")
+        assistant.on_dismiss = lambda question: self.reviews.dismiss(question[len(REQUEST):] if question.startswith(REQUEST) else f"q:{question}")
+        assistant.requests_of = lambda question: self._as_parts(self.reviews.card(question))
+        assistant.requests_about = lambda task: self._as_parts(*{each["sessionId"] for each in assistant.store.board["tasks"] if each["name"] == task and each.get("sessionId")})
+        assistant.waiting_request = self._as_question
+        assistant.on_open_request = lambda request: self.open_window(request)
         self.presence = seen.Presence(60 * get("away_minutes"))
         self._window: ReviewWindow | None = None
         self._view: AwayView | None = None
@@ -93,6 +112,7 @@ class Waiting(QObject):
         self._undo_timer = self._once(self._finish_dismissed)  # what the owner dismissed can no longer be brought back
         self._again_timer = self._once(self.paint)  # one more look after a program took the screen, in case that was only a moment
         self._drop_timer = self._once(self._drop_windows)
+        self._answer_timer = self._once(self._late_answers, Qt.CoarseTimer)
         # Several of these come together, and the reply is in its place only after them.
         self._visible_soon = self._once(self._assistant_visible, Qt.PreciseTimer)
         assistant.on_visible = lambda: self._visible_soon.start(0)
@@ -113,7 +133,7 @@ class Waiting(QObject):
         self.look()
 
     def close(self) -> None:
-        for timer in (self._visible_soon, self._away_timer, self._expire_timer, self._wake_timer, self._drop_timer, self._again_timer, self._undo_timer):
+        for timer in (self._visible_soon, self._away_timer, self._expire_timer, self._wake_timer, self._drop_timer, self._again_timer, self._undo_timer, self._answer_timer):
             timer.stop()
         self.pc.stop()
         if self._view is not None:
@@ -130,11 +150,14 @@ class Waiting(QObject):
     @property
     def window(self) -> ReviewWindow:
         if self._window is None:
-            made = self._window = ReviewWindow(self.reviews, self._get("review_look"), self._get("review_places"), self._get("review_full"))
+            made = self._window = ReviewWindow(self.reviews, self._get("review_look"), self._get("review_places"), self._get("review_full"), self.reader)
             made.on_place = lambda places: self._keep("review_places", places)
             made.on_look = lambda look: self._keep("review_look", look)
             made.on_full = lambda on: self._keep("review_full", on)
             made.on_seen = self._own_visible
+            made.questions = lambda: [question for question in self.assistant.open_questions() if not self.assistant.put_away(question["id"])]
+            made.answer_question = lambda question, choice: self._answered(question, choice, "")
+            made.answer_sent = self.assistant.answer_sent
         return self._window
 
     @property
@@ -170,6 +193,9 @@ class Waiting(QObject):
         """The assistant's window opened, closed, or shows another page."""
         if self._there():
             self._saw_what_is_shown()
+        if self._window is not None:
+            self._window.board_changed()  # an answer given there can be given again
+        self._refresh_view()
         self.paint()
 
     # ---- what waits ----
@@ -178,6 +204,24 @@ class Waiting(QObject):
         """The keys of what waits for the owner's decision: questions of the board, and requests."""
         return [f"q:{question['id']}" for question in self.assistant.open_questions() if not self.assistant.answer_sent(question["id"]) and not self.assistant.put_away(question["id"])] + [
             f"r:{request['id']}" for request in self.reviews.waiting()]
+
+    def cards(self, keys: list[str]) -> list[str]:
+        """The cards these stand in: one for each session, however much it asks."""
+        questions = {f"q:{question['id']}": question for question in self.assistant.open_questions()}
+        about = [questions.get(key) or self.reviews.requests.get(key[2:]) for key in keys]
+        return list(dict.fromkeys(self.reviews.card(each) for each in about if each is not None))
+
+    def _as_parts(self, *cards: str) -> list[dict]:
+        """The requests that wait in these cards, as the side window shows them beside a question."""
+        return [{"id": request["id"], "title": request["title"], "button": "Open the plan" if request.get("plan") else "Open the report" if reviews.is_report(request) else "Open the list"}
+                for request in self.reviews.waiting() if self.reviews.card(request) in cards] if cards else []
+
+    def _as_question(self, request_id: str) -> dict | None:
+        """A request as the side window shows it when a reply is about it. None when it no longer waits."""
+        request = self.reviews.requests.get(request_id)
+        if request is None or not reviews.waits(request):
+            return None
+        return {"id": f"{REQUEST}{request_id}", "title": "Waits for your answer", "text": request["title"], "who": who(request), "choices": [], "requests": self._as_parts(self.reviews.card(request))}
 
     def _news_now(self) -> tuple[list[dict], list[dict]]:
         return self.news.open(self.assistant.store.board)
@@ -201,7 +245,7 @@ class Waiting(QObject):
             self.sign.hide()
             return
         news = 0 if self.speaking() else len(tasks) + len(messages)
-        self.sign.show_count(len(decisions), news)
+        self.sign.show_count(len(self.cards(decisions)), news)
 
     # ---- what happens ----
 
@@ -332,7 +376,7 @@ class Waiting(QObject):
         waiting = self.decisions()
         if self.presence.here and self._free() and self.can_say() and any(key not in self.news.told for key in waiting):
             self.news.name(waiting)
-            self.say(line_for(len(waiting)))
+            self.say(line_for(len(self.cards(waiting))))
 
     def _there(self) -> bool:
         return self.presence.here and not self.covered()
@@ -346,6 +390,8 @@ class Waiting(QObject):
         if self._there():
             self._saw_what_is_shown()
         self._refresh_view()
+        if self._window is not None:
+            self._window.board_changed()
         self.paint()
 
     def spoke(self) -> None:
@@ -377,6 +423,13 @@ class Waiting(QObject):
             self.news.mark([f"m:{message['id']}" for message in self.assistant.store.board["messages"] if message["who"] == "manager"])
 
     def _review_changed(self, what: str, key: str) -> None:
+        if what in ("asked", "answering"):
+            self._mind_answers(key)
+            if self._window is not None:
+                self._window.refresh_from_store(key) if what == "asked" else self._window.show_answer(key)
+            return
+        if what in ("sent", "withdrawn", "expired", "aside", "read", "later", "dismissed"):
+            self.reviews.leave(key)
         if self._window is not None:
             self._window.refresh_from_store(key)
         request = self.reviews.requests.get(key, {})
@@ -393,10 +446,33 @@ class Waiting(QObject):
             self._wake()
         if what in ("dismissed", "undone"):
             self._finish_dismissed()
-        if key.startswith("q:"):
-            self.assistant.refresh()
+        if key.startswith("q:") or self.assistant.small.isVisible():
+            self.assistant.refresh()  # a request stands there with the question of its session
         self._refresh_view()
         self.paint()
+
+    # ---- questions to the helper ----
+
+    def _mind_answers(self, key: str) -> None:
+        """One timer for the first question that would wait too long. Every sign of the helper gives it new time."""
+        now, known = time.monotonic(), self._answers
+        self._answers = {each: at for each, at in known.items() if each[0] != key}
+        for question in self.reviews.requests.get(key, {}).get("questions", []):
+            if question["state"] == reviews.ASKED:
+                self._answers[key, question["id"]] = known.get((key, question["id"]), now + SIGN_SECONDS)
+            elif question["state"] == reviews.WORKING:
+                self._answers[key, question["id"]] = now + WORDS_SECONDS
+        self._answer_timer.stop()
+        if self._answers:
+            self._answer_timer.start(max(0, round((min(self._answers.values()) - now) * 1000)) + 50)
+
+    def _late_answers(self) -> None:
+        now = time.monotonic()
+        for key, question in [each for each, at in self._answers.items() if at <= now]:
+            self._answers.pop((key, question))
+            self.reviews.give_up(key, question, "The helper did not answer.")
+        if self._answers:
+            self._answer_timer.start(max(0, round((min(self._answers.values()) - now) * 1000)) + 50)
 
     def _open_urgent(self) -> None:
         """What needs an answer now comes to the front, but not in the place of a request the owner is answering."""
@@ -407,6 +483,47 @@ class Waiting(QObject):
             first = next(request["id"] for request in self.reviews.waiting() if request["id"] in self._urgent)
             self._urgent.clear()
             self.open_window("" if self.window.answering else first, keyboard=False, small=True)
+
+    # ---- reading aloud ----
+
+    def _read_for_program(self, request: dict, wanted: dict) -> dict:
+        """Called on the thread of the program's call. What is read then, or an error that says what is wrong."""
+        done, result = threading.Event(), {}
+
+        def work() -> None:
+            try:
+                result["state"] = self._read_aloud(request["id"], **wanted)
+            except Exception as error:
+                result["error"] = error
+            done.set()
+
+        self._post(work)
+        if not done.wait(READ_WAIT_SECONDS):
+            raise reviews.Closed("the window did not answer in time")
+        if isinstance(result.get("error"), (ValueError, reviews.Unknown)):
+            raise result["error"]
+        if "error" in result:
+            log.error("could not read a text aloud", exc_info=result["error"])
+            raise reviews.Closed("it could not be read. See app.log")
+        return result["state"]
+
+    def _read_aloud(self, request_id: str, heading: str = "", section_only: bool = False, go_on: bool = False) -> dict:
+        request = self.reviews.get(request_id)
+        if go_on and self.reader.reads(request) and (self.reader.state in (PAUSED, FAILED) or self.reader.can_go_on):
+            self.reader.go_on()
+            return self.reviews.reading
+        section = None
+        if heading:
+            sections = Script(Reading(request)).sections
+            if (section := section_named(sections, heading)) is None:
+                names = "; ".join(each.title for each in sections[:40])
+                raise ValueError(f"no heading is called “{heading}”. " + (f"The headings are: {names}" if names else "This text has no headings"))
+        if not self._seen(self._window) or self._window.current != request_id:
+            self.open_window(request_id, keyboard=False)
+        self.window.read_aloud(section, section_only, wait=True)
+        if self.reviews.reading is None:
+            raise ValueError("there is nothing in it that can be read")
+        return self.reviews.reading
 
     # ---- the windows ----
 
@@ -448,6 +565,7 @@ class Waiting(QObject):
         span = "" if not presence.left_at else f"{hour(presence.left_at)} – {hour(presence.back_at)}" if presence.back_at >= presence.left_at else f"Since {hour(presence.left_at)}"
         asked = assistant.open_questions()
         questions = [question for question in asked if not assistant.put_away(question["id"])]
+        self.view.card = self.reviews.card
         self.view.away = self._put_away(asked)
         self.view.dismissed = self._dismissed()
         last = sorted((request for request in list(self.reviews.requests.values()) if request["state"] not in (WAITING, DISMISSED) and not put_away(request)), key=lambda request: -request.get("closed_at", 0))[:LAST]
@@ -461,7 +579,12 @@ class Waiting(QObject):
         """What the owner dismissed a moment ago, to bring it back."""
         titles = {f"q:{question['id']}": question.get("text") or question["title"] for question in self.assistant.store.board["questions"]}
         titles |= {key: request["title"] for key, request in list(self.reviews.requests.items())}
-        return [{"key": key, "title": titles[key]} for key in self.reviews.dismissed() if key in titles]
+        found: dict[str, dict] = {}  # what went with one click comes back with one click
+        for key in self.reviews.dismissed():
+            whole = self.reviews.dismissed_with(key)
+            if key in titles and not any(each in found for each in whole):
+                found[key] = {"key": key, "title": titles[next((each for each in whole if each in titles and not each.startswith("q:")), key)]}
+        return list(found.values())
 
     def _put_away(self, questions: list[dict]) -> list[dict]:
         """What is left for later, then what is set aside, the newest first, for "While you were away"."""

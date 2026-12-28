@@ -23,11 +23,15 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QLinearG
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 import reviews
+from assistant_window import Flow
 from directions import apart, on_button, right_to_left
 from names import APP_NAME
 from plan_notes import Changes, NotedText, NotesStrip
+from read_aloud import ENDED, FAILED, OFF, PAUSED, READING as READS, ReadAloud
+from review_ask import Asker
 from review_parts import (AMBER, ASIDE_SAYS, BLUE, DISMISS_SAYS, GHOST, GREEN, LATER_SAYS, PLAIN, RED, SEND, SHADE, VIOLET, BigPoint, Box, Frame, Mark, Pill, Point,
                           Row, WhoLine, again_words, clock, day_of, empty, ended_words, later_menu, line, mark_of, several, sheet, text, tip)
+from plan_text import SPOKEN, TOP
 from reviews import ReviewStore
 from ui_widgets import Menu
 
@@ -78,7 +82,7 @@ READ_SECONDS = 2.0  # a report that was open for so long is read when the owner 
 AWAY_AT_ONCE = 40  # so many cards of the section "Set aside" are made at a time
 REPORT, SUMMARY = "#report", "#summary"  # pages of the look "one" that are no point
 ALL, OPEN, NO = "All", "Open", "No"
-Y_KEY, N_KEY, D_KEY, Z_KEY, O_KEY, E_KEY = 0x59, 0x4E, 0x44, 0x5A, 0x4F, 0x45  # Windows' names for the places of these keys: they also work with the Arabic keyboard
+Y_KEY, N_KEY, D_KEY, Z_KEY, O_KEY, E_KEY, P_KEY = 0x59, 0x4E, 0x44, 0x5A, 0x4F, 0x45, 0x50  # Windows' names for the places of these keys: they also work with the Arabic keyboard
 
 
 def kind_of(request: dict) -> str:
@@ -90,9 +94,10 @@ def kind_of(request: dict) -> str:
 class Short(QWidget):
     """A text in one line, cut at its end when there is no room."""
 
-    def __init__(self, words: str, colour: str, size: int = 13, bold: bool = False) -> None:
+    def __init__(self, words: str, colour: str, size: int = 13, bold: bool = False, left: bool = False) -> None:
+        """`left`: our own words, with a name in them that may be Arabic."""
         super().__init__()
-        self.words, self._colour = words, colour
+        self.words, self._colour, self._left = words, colour, left
         self._font = QFont("Segoe UI")
         self._font.setPixelSize(size)
         self._font.setWeight(QFont.DemiBold if bold else QFont.Normal)
@@ -116,7 +121,8 @@ class Short(QWidget):
         p.setPen(QColor(self._colour))
         words = " ".join(self.words.split())
         shown = QFontMetrics(self._font).elidedText(words, Qt.ElideRight, self.width())
-        p.drawText(self.rect(), Qt.AlignVCenter | (Qt.AlignRight if right_to_left(words) else Qt.AlignLeft) | Qt.AlignAbsolute, on_button(shown))
+        right = right_to_left(words) and not self._left
+        p.drawText(self.rect(), Qt.AlignVCenter | (Qt.AlignRight if right else Qt.AlignLeft) | Qt.AlignAbsolute, on_button(shown) if right else shown)
 
 
 # ---- the whole request as one list (looks A and C) ----
@@ -155,6 +161,10 @@ class Stack(QWidget):
             self._dirty.add(watched)
             self._soon.start()
         return super().eventFilter(watched, event)
+
+    def dirty(self, rows: set[Row]) -> None:
+        self._dirty |= rows
+        self.settle()
 
     def settle(self) -> None:
         """Puts every row in its place now."""
@@ -249,7 +259,6 @@ class Document(QScrollArea):
     made = Signal(Row)  # a new row, for the window to connect
     read = Signal(NotedText)  # the text of the request, for the window to connect
     rest = Signal(str)  # "yes to these" of a group
-    commented = Signal(str)
 
     def __init__(self, scale: float = 1, most: int = 0) -> None:
         super().__init__()
@@ -283,7 +292,6 @@ class Document(QScrollArea):
         self._later = QTimer(self)
         self._later.setInterval(5)
         self._later.timeout.connect(self._make_some)
-        self.comment: Box | None = None
 
     def resizeEvent(self, event) -> None:
         if self._most:
@@ -319,13 +327,6 @@ class Document(QScrollArea):
         self.nothing.setAlignment(Qt.AlignCenter)
         self.nothing.hide()
         self._column.addWidget(self.nothing)
-        if request["items"]:
-            self.comment = Box(request["comment"], "Anything else you want to say about all of this? It is optional.", "A comment on the whole request")
-            self.comment.written.connect(self.commented)
-            self.comment.setReadOnly(request["state"] != reviews.WAITING)
-            self._column.addWidget(self.comment)
-        else:
-            self.comment = None
         self._around = next((number for _section, item, number in self._queue if item["id"] == at.top), 0)
         if self._around or self.filter != ALL:  # what is seen, then what follows, then what stands above, from below
             self._queue.sort(key=lambda each: (not self._shown(each[1]), each[2] < self._around, each[2] if each[2] >= self._around else -each[2]))
@@ -371,6 +372,12 @@ class Document(QScrollArea):
             section.layout().activate()
         self._holder.layout().activate()
         QApplication.sendEvent(self, QEvent(QEvent.LayoutRequest))
+
+    def settle_asked(self) -> None:
+        """The points with questions to the helper get the height of what was written now."""
+        for section in self.sections:
+            if asked := {row for row in section.rows if row.asking is not None}:
+                section.stack.dirty(asked)
 
     def _release(self) -> None:
         """The rows above get their place, and what the owner sees stays where it is."""
@@ -446,9 +453,6 @@ class Document(QScrollArea):
             row.show_state(request)
         for section in self.sections:
             section.show_state(request)
-        if self.comment is not None:
-            self.comment.put(request["comment"])
-            self.comment.setReadOnly(request["state"] != reviews.WAITING)
 
     def _fits(self, item: dict, wanted: str) -> bool:
         answer = reviews.answer_of(self.request, item)
@@ -598,17 +602,39 @@ class Contents(QWidget):
         show_outline(self._lines, request, now_item)
 
 
+class PartHead(QWidget):
+    """The title of one request in a card that has several, and how far it is. A click opens it."""
+
+    def __init__(self, request: dict, pick: Callable[[], None], scale: float) -> None:
+        super().__init__()
+        self._pick = pick
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName(request["title"])
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 3, 0, 0)
+        row.setSpacing(6)
+        self.title, self.state = text(request["title"], "body"), text("", "chip", wrap=False)
+        self.title.setAttribute(Qt.WA_TransparentForMouseEvents)
+        row.addWidget(self.title, 1)
+        row.addWidget(self.state, 0, Qt.AlignTop)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._pick()
+
+
 class RailCard(QFrame):
-    """One request on the left: its workspace and session, what it is about, how far it is, and its questions."""
+    """One session on the left: its workspace and name, and everything it asks in one card. Each request in it with its title, how
+    far it is, and its questions."""
 
     picked = Signal(str, str)  # the request, and a point in it or ""
 
-    def __init__(self, request: dict, scale: float = 1) -> None:
+    def __init__(self, requests: list[dict], scale: float = 1) -> None:
         super().__init__()
-        self.request, self.kind, self.chosen = request, self.kind_of(request), False
+        self.requests, self.kind, self.chosen = requests, self.kind_of(requests), False
         self.setCursor(Qt.PointingHandCursor)
-        asks = reviews.who(request)
-        self.setAccessibleName(f"{asks.line}: {request['title']}")
+        asks, first, several_here = reviews.who(requests[0]), requests[0], len(requests) > 1
+        self.setAccessibleName(f"{asks.line}: {', '.join(request['title'] for request in requests)}")
         column = QVBoxLayout(self)
         column.setContentsMargins(13, 9, 9, 9)
         column.setSpacing(4)
@@ -616,50 +642,79 @@ class RailCard(QFrame):
         top.setSpacing(6)
         self.who = [WhoLine(asks, 12 * scale, "place" if asks.place else "name")]
         top.addWidget(self.who[0], 1)
-        if request.get("now"):
+        if any(request.get("now") for request in requests):
             top.addWidget(text("Now", "chipWarn", wrap=False))
-        top.addWidget(text(clock(request["at"]), "clock", wrap=False))
+        top.addWidget(text(clock(max(request.get("updated") or request["at"] for request in requests)), "clock", wrap=False))
         column.addLayout(top)
         if asks.place:  # below it, so that the title of the session has the whole width
             self.who.append(WhoLine(asks, 13 * scale, "name"))
             column.addWidget(self.who[1])
-        title = text(request["title"], "body" if asks.place else "name")
-        title.setAttribute(Qt.WA_TransparentForMouseEvents)
-        column.addWidget(title)
-        below = QHBoxLayout()
-        below.addWidget(Short(f"through {asks.by}" if asks.by else "", "#8B96AD", round(12 * scale)), 1)
-        self.state = text("", "chip", wrap=False)
-        below.addWidget(self.state)
-        column.addLayout(below)
-        self.lines: Lines = []
-        inside = QVBoxLayout()
-        inside.setContentsMargins(0, 3, 0, 0)
-        inside.setSpacing(1)
-        for words, kind, items in outline_of(request, OUTLINE) if self.kind[2] else ():
-            made = OutlineLine(words, "" if kind == "point" else None, "", lambda first=items[0]["id"] if items else "": self.picked.emit(request["id"], first), scale)
-            self.lines.append((made, kind, items))
-            inside.addWidget(made)
-        column.addLayout(inside)
+        self.states: dict[str, QLabel] = {}
+        self.lines: dict[str, Lines] = {}
+        for request in requests:
+            if several_here:
+                head = PartHead(request, lambda key=request["id"]: self.picked.emit(key, ""), scale)
+                self.states[request["id"]] = head.state
+                column.addWidget(head)
+            else:
+                title = text(request["title"], "body" if asks.place else "name")
+                title.setAttribute(Qt.WA_TransparentForMouseEvents)
+                column.addWidget(title)
+                self.states[request["id"]] = text("", "chip", wrap=False)
+            by = reviews.who(request).by
+            facts = apart([part for part in (f"through {by}" if by else "", f"new version {clock(request['updated'])}" if request.get("updated") else "") if part], "  ·  ")
+            if facts or not several_here:
+                below = QHBoxLayout()
+                below.addWidget(Short(facts, "#8B96AD", round(12 * scale)), 1)
+                if not several_here:
+                    below.addWidget(self.states[request["id"]])
+                column.addLayout(below)
+            lines = self.lines[request["id"]] = []
+            inside = QVBoxLayout()
+            inside.setContentsMargins(0, 3, 0, 0)
+            inside.setSpacing(1)
+            for words, kind, items in outline_of(request, OUTLINE) if self._shows_inside(request) else ():
+                made = OutlineLine(words, "" if kind == "point" else None, "", lambda key=request["id"], first=items[0]["id"] if items else "": self.picked.emit(key, first), scale)
+                lines.append((made, kind, items))
+                inside.addWidget(made)
+            column.addLayout(inside)
+
+    @property
+    def request(self) -> dict:
+        """The first one in it: the one that waits longest."""
+        return self.requests[0]
+
+    @property
+    def state(self) -> QLabel:
+        return self.states[self.request["id"]]
 
     @staticmethod
-    def kind_of(request: dict) -> tuple:
-        """A card is made again when this is another. What was put away or left for later shows no questions under it."""
-        return request["id"], request["version"], not (reviews.put_away(request) or request.get("later")), reviews.who(request)
+    def _shows_inside(request: dict) -> bool:
+        """What was put away or left for later shows no questions under it."""
+        return not (reviews.put_away(request) or request.get("later"))
 
-    def show_state(self, request: dict, chosen: bool, now_item: str) -> None:
-        self.request = request
-        done, total = reviews.progress(request)
-        changed = len(reviews.changed_items(request))
-        words, name = (ended_words(request) if not reviews.waits(request) else (f"{changed} changed", "chipWarn") if changed
-                       else (f"{done} / {total}" if total else several(len(request["notes"]), "note") if request["notes"] else "to approve" if request.get("plan") else "to read", "chip"))
-        if words != self.state.text():
-            self.state.setText(words)
-            self.state.setObjectName(name)
-            self.state.style().unpolish(self.state)
-            self.state.style().polish(self.state)
-        show_outline(self.lines, request, now_item if chosen else "")
-        if chosen != self.chosen:
-            self.chosen = chosen
+    @classmethod
+    def kind_of(cls, requests: list[dict]) -> tuple:
+        """A card is made again when this is another."""
+        return tuple((request["id"], request["version"], cls._shows_inside(request), reviews.who(request)) for request in requests)
+
+    def show_state(self, requests: list[dict], chosen: str, now_item: str) -> None:
+        """`chosen`: the request that is open."""
+        self.requests = requests
+        for request in requests:
+            state = self.states[request["id"]]
+            done, total = reviews.progress(request)
+            changed = len(reviews.changed_items(request))
+            words, name = (ended_words(request) if not reviews.waits(request) else (f"{changed} changed", "chipWarn") if changed
+                           else (f"{done} / {total}" if total else several(notes, "note") if (notes := reviews.notes_in(request)) else "to approve" if request.get("plan") else "to read", "chip"))
+            if words != state.text():
+                state.setText(words)
+                state.setObjectName(name)
+                state.style().unpolish(state)
+                state.style().polish(state)
+            show_outline(self.lines[request["id"]], request, now_item if request["id"] == chosen else "")
+        if (here := any(request["id"] == chosen for request in requests)) != self.chosen:
+            self.chosen = here
             self.update()
 
     def enterEvent(self, _event) -> None:
@@ -693,7 +748,8 @@ class RailCard(QFrame):
 
 
 class Rail(QScrollArea):
-    """All requests of the desk, the ones that need an answer now on top. At the bottom, folded, what the owner put away."""
+    """All requests of the desk, one card for each session, the ones that need an answer now on top. At the bottom, folded, what the
+    owner put away."""
 
     picked = Signal(str, str)
     folded = Signal(bool)  # the owner opened or closed the section
@@ -726,34 +782,40 @@ class Rail(QScrollArea):
         self._column.insertWidget(2, self.stay)
         self._column.addWidget(self.more, 0, Qt.AlignLeft)
         self._column.addStretch(1)
-        self._made: tuple[dict[str, RailCard], dict[str, RailCard]] = ({}, {})  # of each part: a request can go from one to the other
+        self._made: tuple[list[RailCard], list[RailCard]] = ([], [])  # of each part: a card can go from one to the other
+        self.together: Callable[[list[dict]], list[list[dict]]] = lambda requests: [[request] for request in requests]  # by their session
         self._most, self._last = AWAY_AT_ONCE, ([], [], "", "", False)
 
     def show_state(self, requests: list[dict], away: list[dict], chosen: str, now_item: str, unfolded: bool) -> None:
         """`away`: what the owner put away. Its cards are only made while the section is open."""
         self._last = (requests, away, chosen, now_item, unfolded)
-        shown = away[:self._most] if unfolded else []
-        for at, (layout, wanted) in enumerate(((self._waiting, requests), (self._away, shown))):
+        put_away = self.together(away)
+        shown = put_away[:self._most] if unfolded else []
+        for at, (layout, wanted) in enumerate(((self._waiting, self.together(requests)), (self._away, shown))):
             cards = self._made[at]
-            if [RailCard.kind_of(request) for request in wanted] != [card.kind for card in cards.values()]:
+            if [RailCard.kind_of(parts) for parts in wanted] != [card.kind for card in cards]:
                 empty(layout)
                 cards.clear()
-                for request in wanted:
-                    card = cards[request["id"]] = RailCard(request, self._scale)
+                for parts in wanted:
+                    card = RailCard(parts, self._scale)
                     card.picked.connect(self.picked)
+                    cards.append(card)
                     layout.addWidget(card)
-            for request in wanted:
-                cards[request["id"]].show_state(request, request["id"] == chosen, now_item)
-        self.fold.set(f"Set aside  {len(away)}")
+            for card, parts in zip(cards, wanted):
+                card.show_state(parts, chosen, now_item)
+        read = sum(1 for parts in put_away if all(request.get("read") for request in parts))
+        names = [f"{words}  {count}" for words, count in (("Set aside", len(put_away) - read), ("Read", read)) if count]
+        self.fold.set("  ·  ".join(names))
         self.fold.sign = "down" if unfolded else "next"
         self.fold.update()
         self.fold.setVisible(bool(away))
         self.stay.setVisible(bool(shown))
-        self.more.setVisible(len(shown) < len(away) and unfolded)
+        self.more.setVisible(len(shown) < len(put_away) and unfolded)
 
     @property
     def cards(self) -> dict[str, RailCard]:
-        return {**self._made[0], **self._made[1]}
+        """Every request, and the card it stands in."""
+        return {request["id"]: card for part in self._made for card in part for request in card.requests}
 
     def _show_more(self) -> None:
         self._most += AWAY_AT_ONCE
@@ -903,6 +965,115 @@ class Notice(QFrame):
             self._row.addWidget(self.button)
 
 
+class Parts(QFrame):
+    """In the card of a session that wants more than the open request: its other requests, and its small questions with their buttons.
+    So everything of one session is in one place. It is only there when there is something else."""
+
+    picked = Signal(str)  # another request of the card
+    chosen = Signal(str, str)  # a question of the board, and the choice
+
+    def __init__(self, scale: float = 1) -> None:
+        super().__init__()
+        self.setObjectName("noteBox")
+        self._scale, self._shown = scale, ()
+        self._column = QVBoxLayout(self)
+        self._column.setContentsMargins(13, 9, 10, 10)
+        self._column.setSpacing(7)
+        self.buttons: dict[str, Pill] = {}  # by the id of the request, or the id of the question and the choice
+        self.hide()
+
+    def show_state(self, requests: list[dict], current: str, questions: list[tuple[dict, str]]) -> None:
+        """`questions`: each with the choice that is on its way."""
+        shown = ([(request["id"], request["title"], request["state"], reviews.waits(request)) for request in requests], current, repr(questions))
+        if shown == self._shown:
+            return
+        self._shown = shown
+        empty(self._column)
+        self.buttons = {}
+        for question, sent in questions:
+            self._column.addWidget(text("THIS SESSION ALSO ASKS" if not self.buttons else "AND", "captionNeeds", wrap=False))
+            self._column.addWidget(text(question.get("text") or question["title"], "point"))
+            flow = Flow()
+            for choice in question.get("choices", []):
+                look = {"primary": SEND, "danger": RED}.get(choice["style"], PLAIN)
+                button = Pill(f"{choice['label']}  ·  sent" if choice["id"] == sent else choice["label"], look, high=round(32 * self._scale), size=13 * self._scale, keyboard=True)
+                button.setEnabled(not sent)
+                button.clicked.connect(lambda _on=False, key=question["id"], choice=choice["id"]: self.chosen.emit(key, choice))
+                self.buttons[f"{question['id']}/{choice['id']}"] = button
+                flow.add(button)
+            if flow.buttons:
+                self._column.addWidget(flow)
+        if len(requests) > 1:
+            self._column.addWidget(text(f"{len(requests)} REQUESTS OF THIS SESSION", "caption", wrap=False))
+            for number, request in enumerate(requests, 1):
+                over = "" if reviews.waits(request) else f"  ·  {ended_words(request)[0]}"
+                title = " ".join(request["title"].split())
+                button = Pill(f"{number}  {title if len(title) <= 60 else title[:59].rstrip() + '…'}{over}", PLAIN if request["id"] == current else GHOST, high=round(30 * self._scale), size=12.5 * self._scale, keyboard=True)
+                button.clicked.connect(lambda _on=False, key=request["id"]: self.picked.emit(key))
+                self.buttons[request["id"]] = button
+                self._column.addWidget(button, 0, Qt.AlignLeft)
+        self.setVisible(bool(questions) or len(requests) > 1)
+
+
+class ReadBar(QWidget):
+    """Above the notes while the text is read aloud: which section it is, and the buttons for it."""
+
+    def __init__(self, scale: float, room: Callable[[int], int]) -> None:
+        super().__init__()
+        self._room, self._scale = room, scale
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 7, 16, 0)
+        row.setSpacing(6)
+        small = lambda words, sign, look=GHOST, key="": Pill(words, look, sign, key=key, high=round(28 * scale), size=12 * scale, keyboard=True)
+        self.words = Short("", SPOKEN, round(13 * scale), left=True)
+        self.show_place = small("Show the place", "", BLUE)
+        self.main, self.again, self.start, self.stop = small("Pause", "pause", PLAIN, "P"), small("Again", "again"), small("Start", "back"), small("", "no")
+        self.start.setToolTip(tip("Reads the whole text from the start."))
+        self.stop.setAccessibleName("Stop reading")
+        self.stop.setToolTip(tip("Stops reading aloud."))
+        row.addWidget(self.words, 1)
+        row.addStretch()  # while the words are hidden
+        for made in (self.show_place, self.main, self.again, self.start, self.stop):
+            row.addWidget(made)
+        self.show_place.hide()
+        self.hide()
+
+    def show_state(self, reader: ReadAloud | None) -> None:
+        """`reader`: None while this request is not read."""
+        if reader is None or reader.state == OFF:
+            self.hide()
+            return
+        state, heading, part = reader.state, apart([reader.heading], ""), reader.only is not None
+        self.words.set(f"Reading: {heading}" if state == READS and heading else "Reading" if state == READS else f"Paused: {heading}" if state == PAUSED and heading
+                       else "Paused" if state == PAUSED else "The voice did not work" if state == FAILED else f"End of “{heading}”" if part else "Read to the end",
+                       "#FCA5A5" if state == FAILED else SPOKEN if state == READS else "#A9B4C8")
+        self.main.sign = "pause" if state == READS else "play"
+        self.main.set("Pause" if state == READS else "Try again" if state == FAILED else "Go on")
+        self.main.update()
+        self.main.setVisible(state != ENDED or reader.can_go_on)
+        self.again.setToolTip(tip("Reads this section again." if state != ENDED or part else "Reads the whole text again."))
+        self.again.setVisible(state == ENDED or reader.section >= 0)
+        self.start.setVisible(state != ENDED or part)
+        self.show()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        room = self._room(self.width())
+        self.layout().setContentsMargins(room, 7, room, 0)
+        self._fit()
+
+    def offer_place(self, on: bool) -> None:
+        """The way back to the sentence that is read."""
+        if self.show_place.isHidden() == on:
+            self.show_place.setVisible(on)
+            self._fit()
+
+    def _fit(self) -> None:
+        """In a narrow window the way back stands in the place of the words."""
+        left = self.width() - 2 * self.layout().contentsMargins().left()
+        self.words.setVisible(self.show_place.isHidden() or left > 480 * self._scale)
+
+
 class Foot(QWidget):
     """How far it is, and the buttons that count for the whole request. They are always in sight."""
 
@@ -1022,8 +1193,13 @@ class Switch(QFrame):
 class ReviewWindow(Frame):
     """The window with all its looks. `store` has the requests; everything here runs on the window's thread."""
 
-    def __init__(self, store: ReviewStore, look: str = DESK, places: dict | None = None, full: bool = False) -> None:
+    def __init__(self, store: ReviewStore, look: str = DESK, places: dict | None = None, full: bool = False, reader: ReadAloud | None = None) -> None:
+        """`reader`: reads a plan or a report aloud. The one of the app speaks, and stays when the window is let go."""
         super().__init__("your answers", LOOKS[DESK].least)
+        self.reader = reader or ReadAloud()
+        self.reader.changed.connect(self._read_changed)
+        self.reader.moved.connect(self._read_moved)
+        self._to_mark = False  # the next sentence is brought into sight wherever the owner is
         self.store = store
         self.look = look if look in LOOKS else DESK
         self.places = dict(places or {})
@@ -1031,6 +1207,10 @@ class ReviewWindow(Frame):
         self.on_look: Callable[[str], None] = lambda look: None  # the owner picked another look in the window
         self.on_full: Callable[[bool], None] = lambda on: None
         self.on_seen: Callable[[], None] = lambda: None  # it opened or closed
+        # The small questions of the board: one that belongs to the session of the open request stands in the same card.
+        self.questions: Callable[[], list[dict]] = list
+        self.answer_question: Callable[[str, str], None] = lambda question, choice: None
+        self.answer_sent: Callable[[str], str] = lambda question: ""
         self._like_full = full  # how the owner left it: so it opens the next time
         self.current = ""  # the request on the right
         self.version = self.fills = 0  # what is drawn of it: only this is sent
@@ -1038,6 +1218,7 @@ class ReviewWindow(Frame):
         self._looked: set[tuple] = set()  # changes the owner has gone to, which need no new answer
         self.now_item = ""  # the point the keys work on, or a page of the look "one"
         self._filtered: tuple[str, str, frozenset] = ("", ALL, frozenset())  # the filter of a request, while the look "one" is open
+        self._could_ask = False  # a helper was there when it was last drawn
         self._session: list[str] = []  # requests seen since the window opened: a finished one stays until it closes
         self._refused = False  # Send came too late, so nothing was sent
         self._unfolded = False  # the section "Set aside" is open
@@ -1154,11 +1335,11 @@ class ReviewWindow(Frame):
         """Where the owner is, with what they typed until now kept."""
         self.flush()
         found, box = Place(self.now_item), self.focusWidget()
-        writing = next(((key, name) for key, point in self._points().items() for name, each in (("answer", point.answer_box), ("details", point.box))
+        writing = next(((key, name) for key, point in self._points().items() for name, each in (("answer", point.answer_box), ("details", point.box), ("ask", point.asking and point.asking.box))
                         if each is not None and each is box), None)
         if writing is not None:
             found = found._replace(now=writing[0], box=writing[1], item=self._points()[writing[0]].item)
-        elif box is not None and box is (self.doc.comment if self.doc is not None else self._last_comment):
+        elif box is not None and box is self.strip.box:
             found = found._replace(box="comment")
         if (plan := self.plan) is not None:
             if plan.card is not None:
@@ -1172,7 +1353,7 @@ class ReviewWindow(Frame):
         if self.doc is not None:
             top, offset = self.doc.first_in_sight()
             now = self.doc.rows.get(found.now)
-            found = found._replace(seen=bool(found.box) or (now is not None and not now.isHidden() and self.doc.in_sight(now)),
+            found = found._replace(seen=found.box not in ("", "comment") or (now is not None and not now.isHidden() and self.doc.in_sight(now)),
                                    top=top, offset=offset, filter=self.doc.filter, chosen=frozenset(self.doc._chosen))
             self._filtered = (self.current, found.filter, found.chosen)
         elif found.now == REPORT:
@@ -1181,8 +1362,6 @@ class ReviewWindow(Frame):
             keys = [item["id"] for item in self.store.requests[self.current]["items"]] if self.current in self.store.requests else []
             at = keys.index(found.now) if found.now in keys else 0
             found = found._replace(top=keys[at - 1] if at > 1 else "")  # in a list the point before it is seen too
-        elif found.box == "comment" and self.current in self.store.requests:
-            found = found._replace(top=self.store.requests[self.current]["items"][-1]["id"])  # the comment stands below the last one
         if self.doc is None and self._filtered[0] == self.current and self._filtered[1] != ALL:  # the look "one" has no filter, but the owner had picked one
             if found.now in self._filtered[2] or found.now.startswith("#"):
                 found = found._replace(filter=self._filtered[1], chosen=self._filtered[2], top=found.top if found.top in self._filtered[2] else "")
@@ -1195,14 +1374,14 @@ class ReviewWindow(Frame):
         if place.box == "note":
             return
         if place.box == "comment":
-            box = self.doc.comment if self.doc is not None else self._last_comment
+            box = self.strip.box
         else:
             point = self._points().get(place.now) if place.box else None
             if point is not None and place.item is not None and not reviews.same_point(place.item, point.item):
                 return  # the next letters were meant for the old question
             if point is not None and place.box == "details":
                 point.show_details()
-            box = None if point is None else point.answer_box if place.box == "answer" else point.box
+            box = None if point is None else point.answer_box if place.box == "answer" else point.asking and point.asking.box if place.box == "ask" else point.box
         if box is None or box.isReadOnly():
             return
         box.setFocus(Qt.OtherFocusReason)
@@ -1210,7 +1389,7 @@ class ReviewWindow(Frame):
         cursor.setPosition(min(place.cursor[0], last))
         cursor.setPosition(min(place.cursor[1], last), QTextCursor.KeepAnchor)
         box.setTextCursor(cursor)
-        if self.doc is not None:
+        if self.doc is not None and place.box != "comment":  # that one is always in sight
             self.doc.show_box(box)
 
     def _build(self) -> None:
@@ -1238,11 +1417,25 @@ class ReviewWindow(Frame):
         self.numbers: Numbers | None = None
         self.big: BigPoint | None = None
         self._summary: QVBoxLayout | None = None
-        self._last_comment: Box | None = None
+        self.parts = Parts(self.scale)
+        self.parts.picked.connect(lambda key: self.open_request(key) if key != self.current else None)
+        self.parts.chosen.connect(lambda question, choice: (self.answer_question(question, choice), self.refresh()))
         self.notice, self.foot, self.filter = Notice(), Foot(self.look == ONE, self.scale, self._most), Filter(self.scale)
-        self.strip = NotesStrip(self.scale, SIGN_ROOM if self.full else 0)
+        room = (lambda width, most=self._most: side_room(width, most)) if self.full else lambda width: 16
+        self.listen = Pill("Read aloud", GHOST, "play", key="P", high=round(26 * self.scale), size=12 * self.scale, keyboard=True)
+        self.listen.setToolTip(tip("Reads the text to you and marks the sentence you hear. The small button at a heading reads only that section."))
+        self.listen.clicked.connect(lambda _on=False: self.toggle_reading())
+        self.reading = ReadBar(self.scale, room)
+        self.reading.main.clicked.connect(lambda _on=False: self.toggle_reading(go_on=True))
+        self.reading.again.clicked.connect(lambda _on=False: self.reader.again())
+        self.reading.start.clicked.connect(lambda _on=False: self.read_aloud())
+        self.reading.show_place.clicked.connect(lambda _on=False: self.show_mark())
+        self.reading.stop.clicked.connect(lambda _on=False: (self.reader.close(), self.setFocus(Qt.OtherFocusReason)))
+        self.strip = NotesStrip(self.scale, room)
         self.strip.picked.connect(self._to_note)
         self.strip.removed.connect(self._remove_note)
+        self.strip.wrote.connect(self._commented)
+        self.strip.left.connect(lambda: (self.flush(), self.setFocus(Qt.OtherFocusReason)))
         self._page_plan: NotedText | None = None  # in the look "one"
         # In the narrow column at the side the session gets a line of its own.
         self._narrow = self.full and self.look != DESK
@@ -1271,7 +1464,11 @@ class ReviewWindow(Frame):
         self.title.setObjectName("big" if big else "head")
         column = QVBoxLayout()
         column.setSpacing(4)
-        column.addWidget(self.who)
+        asks = QHBoxLayout()
+        asks.setSpacing(8)
+        asks.addWidget(self.who, 1)
+        asks.addWidget(self.listen, 0, Qt.AlignRight)
+        column.addLayout(asks)
         column.addWidget(self.who_name)
         facts = QHBoxLayout()
         facts.setSpacing(8)
@@ -1292,7 +1489,7 @@ class ReviewWindow(Frame):
         doc.made.connect(self._connect)
         doc.read.connect(self._connect_plan)
         doc.rest.connect(lambda group: (self.flush(), self.store.rest(self.current, group, self.version)))
-        doc.commented.connect(self._commented)
+        doc.verticalScrollBar().valueChanged.connect(self._look_for_mark)
         return doc
 
     def _build_desk(self) -> None:
@@ -1314,6 +1511,7 @@ class ReviewWindow(Frame):
         self.rail = Rail(self.scale)
         self.rail.picked.connect(self._rail_picked)
         self.rail.folded.connect(self._unfold)
+        self.rail.together = self._cards
         column.addWidget(self.rail, 1)
         row.addWidget(left)
         row.addWidget(self._between())
@@ -1323,9 +1521,11 @@ class ReviewWindow(Frame):
         doc.top.setSpacing(12)
         doc.top.setContentsMargins(0, 0, 0, 12)
         doc.top.addLayout(self._titles(big=True))
+        doc.top.addWidget(self.parts)
         doc.top.addWidget(self.notice)
         doc.top.addWidget(self.filter)
         right.addWidget(doc, 1)
+        right.addWidget(self.reading)
         right.addWidget(self.strip)
         right.addWidget(self.foot)
         row.addLayout(right, 1)
@@ -1349,6 +1549,7 @@ class ReviewWindow(Frame):
         side.setSpacing(12)
         side.addWidget(self.menu)
         side.addLayout(self._titles(big=True))
+        side.addWidget(self.parts)
         side.addWidget(self.notice)
         area.setWidget(inside)
         inside.setAutoFillBackground(False)
@@ -1378,6 +1579,7 @@ class ReviewWindow(Frame):
             side.addWidget(self.contents)
             side.addStretch(1)
             right.addWidget(self._document(), 1)
+            right.addWidget(self.reading)
             right.addWidget(self.strip)
             right.addWidget(self.foot)
             return
@@ -1389,11 +1591,13 @@ class ReviewWindow(Frame):
         band.setSpacing(9)
         band.addWidget(self.menu)
         band.addLayout(self._titles(big=False))
+        band.addWidget(self.parts)
         band.addWidget(self.notice)
         band.addWidget(self.filter)
         column.addLayout(band)
         column.addWidget(line())
         column.addWidget(self._document(), 1)
+        column.addWidget(self.reading)
         column.addWidget(self.strip)
         column.addWidget(self.foot)
 
@@ -1416,10 +1620,13 @@ class ReviewWindow(Frame):
             band.addWidget(self.menu)
             band.addLayout(self._titles(big=False))
             band.addWidget(self._numbers_area)
+            band.addWidget(self.parts)
             band.addWidget(self.notice)
             column.addLayout(band)
             column.addWidget(line())
         column.addWidget(self._page_area, 1)
+        self._page_area.verticalScrollBar().valueChanged.connect(self._look_for_mark)
+        column.addWidget(self.reading)
         column.addWidget(self.strip)
         column.addWidget(self.foot)
 
@@ -1438,9 +1645,39 @@ class ReviewWindow(Frame):
         """What the owner put away, the newest first."""
         return sorted((request for request in list(self.store.requests.values()) if reviews.put_away(request)), key=lambda request: -request["aside"])
 
+    def _cards(self, requests: list[dict]) -> list[list[dict]]:
+        """These requests by their session, in the order they have."""
+        found: dict[str, list[dict]] = {}
+        for request in requests:
+            found.setdefault(self.store.card(request), []).append(request)
+        return list(found.values())
+
+    def _left(self, listed: list[dict]) -> list[dict]:
+        """What waits beside the open request: first the rest of its card."""
+        now = self.store.requests.get(self.current)
+        here = self.store.card(now) if now is not None else ""
+        return sorted((request for request in listed if reviews.waits(request) and request["id"] != self.current), key=lambda request: self.store.card(request) != here)
+
     def _next(self) -> str:
         """The request to go on with, or nothing."""
-        return next((request["id"] for request in self._listed() if reviews.waits(request) and request["id"] != self.current), "")
+        return next((request["id"] for request in self._left(self._listed())), "")
+
+    def _asked_too(self, request: dict) -> list[tuple[dict, str]]:
+        """The small questions of the same session, each with the choice that is on its way."""
+        here = self.store.card(request)
+        return [(question, self.answer_sent(question["id"])) for question in self.questions() if self.store.card(question) == here] if request["state"] == reviews.WAITING else []
+
+    def board_changed(self) -> None:
+        """The questions of a session stand in its card. A helper can have come or gone."""
+        if self.isVisible() and self._could_ask != self.store.helper():
+            self.show_answer(self.current)
+        if self.isVisible() and (request := self.store.requests.get(self.current)) is not None:
+            self._show_parts(request, self._listed())
+
+    def _show_parts(self, request: dict, listed: list[dict]) -> None:
+        here = self.store.card(request)
+        group = [each for each in (self._away() if reviews.put_away(request) else listed) if self.store.card(each) == here]
+        self.parts.show_state(group, self.current, self._asked_too(request))
 
     def open(self, request_id: str = "", keyboard: bool = False, small: bool = False) -> bool:
         """Opens it with this request, or the first one that waits. `keyboard`: the owner clicked for it. `small`: it opens by
@@ -1490,6 +1727,8 @@ class ReviewWindow(Frame):
         if place is None:
             self._since = time.monotonic()
         self.version, self.fills = request["version"], request["fills"]
+        if not self.reader.reads(request):
+            self.reader.close()  # another request, or its text is another one now
         self.store.saw(self.current, self.version)
         items = [item["id"] for item in request["items"]]
         first = next((item["id"] for item in request["items"] if reviews.counts(item) and not reviews.answer_of(request, item)), items[0] if items else "")
@@ -1513,8 +1752,6 @@ class ReviewWindow(Frame):
     @staticmethod
     def _page_for(place: Place, request: dict) -> str:
         """The page of the look "one" that shows what the owner saw in a list: the point they worked on, or the one they read."""
-        if place.box == "comment":
-            return SUMMARY
         if place.text is not None or place.note:
             return REPORT
         if place.seen or not place.top:
@@ -1530,6 +1767,32 @@ class ReviewWindow(Frame):
         """A request changed. A closed window draws nothing: it does that when it opens."""
         if self.isVisible():
             self.refresh()
+
+    def show_answer(self, request_id: str) -> None:
+        """The helper wrote some more. Only its words are drawn, until the answer is whole."""
+        request = self.store.requests.get(request_id)
+        if not self.isVisible() or request_id != self.current or request is None or request["version"] != self.version:
+            return
+        box = self.focusWidget()
+        follows = isinstance(box, Box) and box is not self.strip.box and not box.visibleRegion().isEmpty()
+        if not any(reviews.pending(each) for each in request["questions"]):
+            self.refresh()  # a question that has its answer is no open note any more
+        for point in self._points().values():
+            point.show_questions(request)
+        if self.doc is not None:
+            self.doc.settle_asked()
+        elif self.big is not None:
+            part = self.big
+            while part is not self._page_area.viewport():
+                if part.layout() is not None:
+                    part.layout().activate()
+                part = part.parentWidget()
+            QApplication.sendEvent(self._page_area, QEvent(QEvent.LayoutRequest))
+        if self.plan is not None:
+            self.plan.show_questions(request)
+        self._could_ask = self.store.helper()
+        if follows:
+            self._see.start()
 
     # ---- drawing what is new ----
 
@@ -1566,6 +1829,7 @@ class ReviewWindow(Frame):
         self._show_foot(request)
         self._show_notice(request, listed)
         self._mark_now()
+        self._show_reading()
 
     def _again(self) -> None:
         """The program changed the request: drawn anew at the same place, and what the owner is writing goes on."""
@@ -1598,6 +1862,8 @@ class ReviewWindow(Frame):
                 cursor = box.textCursor()
                 cursor.setPosition(min(writing[2], len(box.toPlainText())))
                 box.setTextCursor(cursor)
+        elif place.box == "ask":
+            self._write_on(place)
 
     @property
     def plan(self) -> NotedText | None:
@@ -1619,7 +1885,7 @@ class ReviewWindow(Frame):
         self.kind.setText(kind_of(request))
         self.about.setText(apart([part for part in (f"Through {asks.by}" if asks.by else "", request.get("task", "")) if part], "  ·  "))
         self.about.setVisible(bool(self.about.text()))
-        self.when.setText(clock(request["at"]))
+        self.when.setText(f"New version {clock(request['updated'])}" if request.get("updated") else clock(request["at"]))
         if self.contents is not None:
             self.contents.show_state(request, self.now_item)
         if self.rail is None:
@@ -1638,7 +1904,8 @@ class ReviewWindow(Frame):
             self.menu.setCurrentIndex(max(0, self.menu.findData(self.current)))
             self.menu.setVisible(len(names) > 1)
         else:
-            self.waiting.setText(f"{sum(1 for each in listed if reviews.waits(each))} waiting")
+            self.waiting.setText(f"{len(self._cards([each for each in listed if reviews.waits(each)]))} waiting")
+        self._show_parts(request, listed)
         if self.doc is not None:
             self.filter.show_state(request, self.doc.filter)
 
@@ -1649,8 +1916,8 @@ class ReviewWindow(Frame):
     def _show_foot(self, request: dict) -> None:
         foot, open_now = self.foot, request["state"] == reviews.WAITING
         done, total = reviews.progress(request)
-        rest, comments = len(reviews.for_rest(request)), sum(1 for draft in request["answers"].values() if draft.get("details")) + bool(request["comment"])
-        notes, plan = len(request["notes"]), bool(request.get("plan"))
+        rest, comments = len(reviews.for_rest(request)), sum(1 for draft in request["answers"].values() if draft.get("details"))
+        notes, plan = reviews.notes_in(request), bool(request.get("plan"))
         foot.done = done / total if total else 1.0
         ways = "Select any part of the text to leave a note"
         foot.count.setText(" · ".join([*([f"{done} of {total} answered"] if total else []), *([several(notes, "note")] if notes else [])]) if total or notes
@@ -1682,7 +1949,7 @@ class ReviewWindow(Frame):
         foot.update()
 
     def _show_notice(self, request: dict, listed: list[dict]) -> None:
-        left = [each for each in listed if reviews.waits(each) and each["id"] != self.current]
+        left = self._left(listed)
         button, action = ("", None)
         if request["state"] == reviews.DISMISSED:
             button, action = "Undo", lambda: self._bring_back(self.current)
@@ -1692,11 +1959,11 @@ class ReviewWindow(Frame):
         asks = reviews.who(request)
         name = asks.by or asks.name
         if request["state"] == reviews.DISMISSED:
-            self.notice.show_words(None, "You dismissed this. It is gone.", f"{name} hears only that: neither yes nor no.", button, action)
+            self.notice.show_words(None, "You dismissed this. It is hidden.", "Nobody gets a message. It is neither yes nor no.", button, action)
         elif request["state"] == reviews.SENT and request.get("declined"):
             self.notice.show_words(True, f"{name} knows that you will not answer.", "", button, action)
         elif request["state"] == reviews.SENT:
-            has = "your answers and notes" if request["items"] and request["notes"] else "your answers" if request["items"] else "your notes" if request["notes"] else "it"
+            has = "your answers and notes" if request["items"] and reviews.notes_in(request) else "your answers" if request["items"] else "your notes" if reviews.notes_in(request) else "it"
             said = "" if not request.get("plan") else f"You approved this plan at {clock(request['sent_at'])}. " if request.get("approved") else "The plan is not approved. "
             self.notice.show_words(True, f"{said}{name} has {has}." if said else f"Sent at {clock(request['sent_at'])}. {name} has {has}.", request.get("after", ""), button, action)
         elif request["state"] == reviews.WITHDRAWN:
@@ -1714,7 +1981,7 @@ class ReviewWindow(Frame):
             self.notice.show_words(False, f"{name} changed {said}.", "", "I have seen it", lambda: self._look_at(key))
         elif request.get("aside"):
             until = f"It stays here until {day_of(request['aside'] + reviews.KEEP_DAYS * reviews.DAY_MS)}."
-            self.notice.show_words(None, "You have read this." if request.get("read") else f"You set this aside. {name} knows that it has no answer.",
+            self.notice.show_words(None, "You have read this." if request.get("read") else "You set this aside. It has no answer.",
                                    until if request.get("read") else f"{until} You can still answer and send it.")
         elif request.get("later"):
             self.notice.show_words(None, "You left this for later.", f"It comes up again {again_words(request['later'])}.")
@@ -1741,6 +2008,96 @@ class ReviewWindow(Frame):
         else:
             self.refresh()
 
+    # ---- reading aloud ----
+
+    def read_aloud(self, section: int | None = None, only: bool = False, wait: bool = False) -> bool:
+        """Reads the text of the open request, from the start or from a heading; `only`: just that section. `wait`: a program wants
+        it, so it cuts off no reply and takes nobody out of what they write."""
+        request = self.store.requests.get(self.current)
+        if request is None or not reviews.has_text(request):
+            return False
+        if self.doc is None and self.now_item != REPORT and not (wait and isinstance(self.focusWidget(), Box)):
+            self.go_to(REPORT)
+        self.reader.load(request, self.plan.reading if self.plan is not None else None)
+        self._to_mark = True
+        self.reader.start(section, only, wait)
+        return True
+
+    def toggle_reading(self, go_on: bool = False) -> None:
+        """The key P. `go_on`: also after the end of a section."""
+        request = self.store.requests.get(self.current, {})
+        if not self.reader.reads(request) or (self.reader.state in (OFF, ENDED) and not (go_on and self.reader.can_go_on)):
+            self.read_aloud()
+        elif self.reader.state == READS:
+            self.reader.pause()
+        else:
+            self._to_mark = self.plan is not None
+            self.reader.go_on()
+
+    def _read_section(self, head: int) -> None:
+        """The button at a heading, by its place in the text."""
+        request = self.store.requests[self.current]
+        self.reader.load(request, self.plan.reading)
+        self.read_aloud(next(at for at, section in enumerate(self.reader.sections) if section.start == head), only=True)
+
+    def _show_reading(self) -> None:
+        """The mark in the text, and the bar, as the reading is now."""
+        request, plan = self.store.requests.get(self.current), self.plan
+        reader = self.reader if request is not None and self.reader.reads(request) and self.reader.state else None
+        piece = reader.piece if reader is not None else None
+        if plan is not None:
+            plan.show_spoken(piece.spans if piece is not None else (), reader.sections[reader.section].start if piece is not None and reader.section >= 0 else -1)
+        reads = reader is not None and reader.state == READS
+        self.listen.sign = "pause" if reads else "play"
+        self.listen.set("Pause" if reads else "Go on" if piece is not None else "Read aloud")
+        self.listen.update()
+        self.listen.setVisible(request is not None and reviews.has_text(request))
+        self.reading.show_state(reader)
+        self._look_for_mark()
+
+    def _read_changed(self) -> None:
+        if self.isVisible():
+            self._show_reading()
+
+    def _read_moved(self) -> None:
+        """Another sentence is heard. The text follows only an owner who had the one before in sight."""
+        if not self.isVisible():
+            return
+        follows, self._to_mark = self._to_mark or self._mark_seen(), False
+        self._show_reading()
+        if follows and not self._busy_in_text():
+            self.show_mark(calmly=True)
+
+    def _busy_in_text(self) -> bool:
+        """The owner writes or marks something in the document, which must not move away under their hand."""
+        plan, box = self.plan, self.focusWidget()
+        return plan is not None and (plan.card is not None or not plan.bar.isHidden()) or (isinstance(box, Box) and box is not self.strip.box)
+
+    def _mark_seen(self) -> bool:
+        """Some of the sentence that is read is in sight."""
+        plan = self.plan
+        if plan is None or not plan.spoken:
+            return False
+        place, (top, end) = plan.bounds(plan.spoken[0][0], plan.spoken[-1][1]), plan.sight()
+        return place.bottom() - TOP > top and place.top() - TOP < end
+
+    def _look_for_mark(self) -> None:
+        """The way back is only there while the mark is out of sight."""
+        reader = self.reader
+        away = not self.reading.isHidden() and reader.state in (READS, PAUSED, FAILED) and not self._mark_seen()
+        self.reading.offer_place(away)
+
+    def show_mark(self, calmly: bool = False) -> None:
+        """Goes to what is read now. `calmly`: only when it is not whole in sight, so the text stands still for some sentences."""
+        if self.plan is None and self.doc is None:
+            self.go_to(REPORT)
+        plan = self.plan
+        if plan is None or not plan.spoken:
+            return
+        place, (top, end) = plan.bounds(plan.spoken[0][0], plan.spoken[-1][1]), plan.sight()
+        if not calmly or place.top() - TOP < top + 4 or place.bottom() - TOP > end - 12:
+            plan.go_to(plan.spoken[0][0], round((end - top) * 0.2))
+
     # ---- the look "one" ----
 
     def _pages(self, request: dict) -> list[tuple[str, str, str]]:
@@ -1760,7 +2117,7 @@ class ReviewWindow(Frame):
     def _show_page(self) -> None:
         """The point, the report or the summary that is open now."""
         request = self.store.requests[self.current]
-        self.big = self._summary = self._last_comment = self._page_plan = None
+        self.big = self._summary = self._page_plan = None
         holder = QWidget()
         column = QVBoxLayout(holder)
         column.setContentsMargins(16, 16, 16, 16)
@@ -1798,11 +2155,6 @@ class ReviewWindow(Frame):
             self._summary, self._summed = inside, None
             self._fill_summary(request)
             column.addWidget(card)
-            comment = Box(request["comment"], "Anything else you want to say about all of this? It is optional.", "A comment on the whole request")
-            comment.setReadOnly(request["state"] != reviews.WAITING)
-            comment.written.connect(self._commented)
-            self._last_comment = comment
-            column.addWidget(comment)
         if not self.full:
             column.addStretch(1)
         self._page_area.setWidget(holder)  # the one before is deleted by this
@@ -1812,8 +2164,6 @@ class ReviewWindow(Frame):
         """The answers on the last page, as they are now."""
         if self._summary is None:
             return
-        self._last_comment and self._last_comment.put(request["comment"])
-        self._last_comment and self._last_comment.setReadOnly(request["state"] != reviews.WAITING)
         if self._summed is request["answers"]:  # a new answer is always a new dict
             return
         self._summed = request["answers"]
@@ -1881,6 +2231,8 @@ class ReviewWindow(Frame):
     # ---- what the owner does ----
 
     def _connect(self, point: Point) -> None:
+        point.asker = Asker(self.store, self.current, self.refresh)
+        point.show_questions(self.store.requests[self.current])
         point.answered.connect(lambda _item, answer, keyboard: self._answered(point.item, answer, keyboard))
         point.wrote.connect(lambda item, words, on=self.current: self._later((on, item, "answer"), lambda: self.store.write(on, item, words, point.item)))
         point.detailed.connect(lambda item, words, on=self.current: self._later((on, item, "details"), lambda: self.store.details(on, item, words, point.item)))
@@ -1892,14 +2244,16 @@ class ReviewWindow(Frame):
     def _connect_plan(self, plan: NotedText) -> None:
         on = self.current
         request = self.store.requests[on]
+        plan.asker = Asker(self.store, on, self.refresh)
         plan.added.connect(lambda kind, start, end: self._add_note(plan, kind, start, end))
         plan.wrote.connect(lambda note, words: self._later((on, note, "note"), lambda: self.store.write_note(on, note, words)))
         plan.keep = lambda: (self.flush(), plan.show_state(self.store.requests.get(on, request)))
         plan.removed.connect(self._remove_note)
         plan.writing.connect(self._see.start)
         plan.left.connect(lambda: (self.flush(), self.setFocus(Qt.OtherFocusReason)))
-        if (former := self.store.former(request)) is not None and former[1]:
-            changes = Changes(former[0], former[1], plan.reading, request.get("replies", []), self.scale)
+        plan.play.connect(self._read_section)
+        if (former := self.store.former(request)) is not None and (former[1] or former[2]):
+            changes = Changes(former[0], former[1], plan.reading, request.get("replies", []), self.scale, former[2])
             changes.setMaximumWidth(plan.maximumWidth())
             changes.show_place.connect(lambda at: plan.go_to(at))
             above = plan.parentWidget().layout() if self.doc is None else self.doc._column
@@ -1943,6 +2297,8 @@ class ReviewWindow(Frame):
     def _commented(self, words: str) -> None:
         on = self.current
         self._later((on, "", "comment"), lambda: self.store.comment(on, words))
+        if bool(words.strip()) != bool(self.store.requests.get(on, {}).get("comment")):
+            self.flush()  # with the first letter Send can be pressed
 
     def _later(self, key: tuple[str, str, str], work: Callable[[], object]) -> None:
         if not self._typed:
@@ -1985,7 +2341,7 @@ class ReviewWindow(Frame):
         self.flush()
         request = self.store.requests.get(self.current)
         if request is not None and reviews.is_report(request):
-            if self.store.read(self.current):
+            if self.store.read(self.current, self.version):
                 self._go_away("")
             return
         if request is not None and request["state"] == reviews.WAITING:
@@ -2001,6 +2357,18 @@ class ReviewWindow(Frame):
         self.refresh()
         if self._refused:
             self._to_notice()
+        else:
+            self._see_notice()
+
+    def _see_notice(self) -> None:
+        """Sent or approved: the line above that says so has the button that closes, however far down the owner was."""
+        area = self.notice.parentWidget()
+        while area is not None and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if area is not None:  # else it always stands there
+            area.widget().layout().activate()
+            ends = self.notice.mapTo(area.widget(), QPoint(0, self.notice.height())).y()
+            area.verticalScrollBar().setValue(max(0, ends + 20 - area.viewport().height()))  # the very top, unless a long title is in the way
 
     def _to_notice(self) -> None:
         """What a program changed is told above the text, which can be far from the buttons."""
@@ -2021,7 +2389,8 @@ class ReviewWindow(Frame):
         self.refresh()
 
     def _title_now(self) -> str:
-        title = " ".join(self.store.requests[self.current]["title"].split())
+        request = self.store.requests[self.current]
+        title = " ".join((reviews.who(request).name if len(self.store.dismissed_with(self.current) or self.store.together(self.current)) > 1 else request["title"]).split())
         return title if len(title) <= 60 else f"{title[:59].rstrip()}…"
 
     def set_aside(self) -> None:
@@ -2040,13 +2409,14 @@ class ReviewWindow(Frame):
         self.open_request(request_id)
 
     def dismiss(self) -> None:
-        """One click, without an answer. The next one comes; after the last one this stays, with "Undo", until it is deleted."""
+        """One click, without an answer, for the whole card. The next one comes; after the last one this stays, with "Undo", until it
+        is deleted."""
         self.flush()
         gone, title, away = self.current, self._title_now(), [request["id"] for request in self._away()]
         if not self.store.dismiss(gone):
             return
         # From the ones that were put away it goes on with their next one.
-        at, left = away.index(gone) if gone in away else 0, [key for key in away if key != gone]
+        at, left = away.index(gone) if gone in away else 0, [request["id"] for request in self._away()]
         following = left[min(at, len(left) - 1)] if gone in away and left else self._next()
         if following:
             self._go_away(f"“{title}” is dismissed.", following)
@@ -2062,7 +2432,7 @@ class ReviewWindow(Frame):
         """The owner leaves a report they had open for a moment: it is read and needs no Send."""
         request = self.store.requests.get(self.current)
         if request is not None and not self.quits and reviews.is_report(request) and request["version"] == self.version and time.monotonic() - self._since >= READ_SECONDS:
-            self.store.read(self.current)
+            self.store.read(self.current, self.version)
 
     # ---- keys ----
 
@@ -2074,7 +2444,9 @@ class ReviewWindow(Frame):
         plan, plain = self.plan, not control and not event.modifiers() & Qt.AltModifier and not event.isAutoRepeat()
         if plan is not None and ((plain and plan.key(native)) or (key == Qt.Key_Escape and plan.escape())):
             return
-        if key == Qt.Key_F11 or (key == Qt.Key_Escape and self.full):
+        if plain and native == P_KEY and not self.listen.isHidden():
+            self.toggle_reading()
+        elif key == Qt.Key_F11 or (key == Qt.Key_Escape and self.full):
             self.set_full(not self.full)
         elif key == Qt.Key_Escape:
             self.hide()
@@ -2141,6 +2513,8 @@ class ReviewWindow(Frame):
         if not event.spontaneous():  # Windows hides it too, when it is made small
             self._was_read()
             self._gone = ("", "")
+            self.reader.close()
+            self.store.leave()
         if self.doc is not None:
             self.doc.pause(True)
         self.store.on_screen = ""
