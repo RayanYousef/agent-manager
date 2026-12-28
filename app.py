@@ -2689,6 +2689,7 @@ class App:
             on_state=lambda _state, _why: self._post(self._paint_listening),
             recording=self._recording, speaking=self._sounds, others=self._others_on_microphone, memory=self._bridge.memory)
         self._listening.on_heard = self._note_word
+        self._listening.on_peak = lambda sure: self._wakes.set(self._wake, peak=round(float(sure), 2))
         self._listening.pc = PcSound(lambda: (self._cue.prepare(), self._post(self._paint_talk)))
         self._cue = self._listening.cue = listening_cue.ListeningCue(lambda: next(iter(self._listening.pc.outputs), ""))
         self._cue.on_over = lambda: self._post(self._start_by_name)  # what is wanted and waited for it begins now

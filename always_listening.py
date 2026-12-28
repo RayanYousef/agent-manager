@@ -57,6 +57,7 @@ CALL_CHECK_SECONDS = 4  # how often to look which programs use the microphone, a
 NO_SOUND_SECONDS = 4
 TRY_AGAIN_SECONDS = 30  # after the model failed
 
+PEAK_STEPS = 5  # so many steps after the word was recognised it still becomes surer: the highest is for the owner's list
 NAME_STEP = 1280  # samples: how often the taught way says how sure it is
 ALONE_SECONDS = 1.9  # "يا فانتوم" with the part before it is shorter than that: then only the name was said
 SENTENCE_SECONDS = 6  # what was said before the word in the same breath belongs to the request, up to so much
@@ -167,6 +168,7 @@ class AlwaysListening:
         self.only_owner = True  # the word counts only in that voice
         self.strictness = level(2)  # what the owner chose, see strictness.py. It counts from the next word on
         self.on_heard: Callable[[dict], None] = lambda heard: None  # each time something was taken for the word, see `_tell_heard`
+        self.on_peak: Callable[[float], None] = lambda sure: None  # a moment after `on_heard` of a word that started a request
         self.trial: Callable[[dict], None] | None = None  # while the owner tries the word: told about each try, and nothing is started
         self.held = False  # deaf, while the owner teaches the word
         self.cue: ListeningCue | None = None  # the "Yes?" after the word, which is no part of the request
@@ -242,6 +244,7 @@ class AlwaysListening:
         self._most_sure = -99.0  # of the taught way, since somebody began to speak
         self._alike: float | None = None  # how much the word was like the owner's voice, when it was not enough
         self._near: tuple[float, int] | None = None  # nearly the word, but not sure enough: how sure, and where it ended
+        self._peak: list[float] = []  # how sure it was from the recognised word on, until PEAK_STEPS more are known
         self._was_alike: float | None = None  # the same for the newest word, enough or not
         self._read_as = ""  # only in a trial: the words of this try
         self._reported = False  # this try is told already
@@ -461,7 +464,7 @@ class AlwaysListening:
                      " while Voice Hub spoke" if self._over_voice else "", value,
                      (now - ended) / RATE + time.monotonic() - begun)
             self._tell_heard(True, value, ended)
-            self.name.forget()
+            self._peak = sure[at:]
             self._on_call()
             return True
         self._name_rest -= len(sure) * NAME_STEP
@@ -498,6 +501,19 @@ class AlwaysListening:
                 self._tell_heard(False, sure, ended, "voice")
         self._alike = max(alike, self._alike if self._alike is not None else -1.0)
         return False
+
+    def _follow_peak(self, sound: np.ndarray) -> None:
+        """It starts at the first moment that is sure enough, and mostly becomes surer after that. Only the highest tells
+        whether a stricter level would have started too."""
+        try:
+            self._peak += self.name.hear(sound) if len(sound) else []
+            if len(self._peak) > PEAK_STEPS:
+                peak, self._peak = max(self._peak), []
+                self.name.forget()
+                self.on_peak(peak)
+        except Exception:  # only the list needs it: the request goes on
+            log.exception("how sure the word became could not be noted")
+            self._peak = []
 
     def _note_near(self) -> None:
         """Nearly the word: it starts nothing, but the owner can see that a call was missed, and what a stricter level costs."""
@@ -589,6 +605,8 @@ class AlwaysListening:
 
     def _follow_request(self, voices: Voices, sound: np.ndarray, now: int) -> None:
         """Notices when the owner has finished, as a second press of the talk button would say."""
+        if self._peak:
+            self._follow_peak(sound)
         sounding = self.cue is not None and self.cue.sounding
         if not self._cue_over and not sounding:
             self._cue_over = True
@@ -602,6 +620,8 @@ class AlwaysListening:
             self._in_request = True
             self._tell(REQUEST, ONLY_NAME if self._words is False else "")
         elif self._in_request or now - self._called_at > START_SECONDS * RATE:
+            if self._peak:  # over almost at once: the word must not be heard again
+                self.name.forget()
             self._idle()  # it is over, or it never began
             self._deaf_until = now + int(AFTER_VOICE_SECONDS * RATE)
             voices.reset()

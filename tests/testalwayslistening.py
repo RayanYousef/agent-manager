@@ -288,6 +288,36 @@ class SoundOfTheWordTest(ListenerTest):
             self.assertEqual((self.done, [note["why"] for note in notes]), (done, why), (sure, alike, number))
             self.assertTrue(all(len(note["sound"]) and note["sound"].max() > 0.29 for note in notes))  # it may well be the owner
 
+    def test_the_highest_moment_is_noted_and_costs_the_request_nothing(self):
+        self.taught()
+        peaks, rising, hear = [], iter((2.0, 2.4, 6.5, 6.8)), self.listener.name.hear
+        self.listener.on_peak = peaks.append
+        self.listener.name.hear = lambda sound: [next(rising, 1.0) if each > 0 else each for each in hear(sound)]
+        self.listener.strictness = strictness.level(4)
+        self.hear((3, 0), (0.5, 0.1), (0.4, 0.3), (1, 0.1))
+        self.assertEqual((self.done, peaks), (["call"], [6.8]))
+        self.assertGreater(self.listener.name.forgot, 0)  # the word is not heard twice
+        self.hear((2, 0))
+        self.assertEqual(self.done, ["call", "send"])
+
+    def test_a_request_that_is_cancelled_at_once_is_not_started_again_by_the_same_word(self):
+        self.taught()
+        self.hear((3, 0), (0.5, 0.1), (0.1, 0.3))
+        self.hear((0.1, 0.3))
+        if not self.done:
+            self.hear((0.1, 0.3))
+        self.recording, before = False, self.listener.name.forgot
+        self.hear((0.1, 0))
+        self.assertEqual((self.done, self.listener.name.forgot), (["call"], before + 1))
+
+    def test_a_helper_that_fails_after_the_word_costs_no_request(self):
+        self.taught()
+        self.hear((3, 0), (0.5, 0.1), (0.2, 0.3))
+        self.listener.name.hear = lambda _sound: 1 / 0
+        with self.assertLogs("always-listening", "ERROR"):
+            self.hear((1, 0.1), (2, 0))
+        self.assertEqual(self.done, ["call", "send"])
+
     def test_a_list_that_fails_costs_no_request(self):
         self.taught()
         self.listener.on_heard = lambda _heard: 1 / 0

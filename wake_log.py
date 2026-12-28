@@ -36,7 +36,7 @@ MOST_TEXT = 2000
 WORD, BUTTON = "word", "button"  # what started it
 SENT, CANCELLED, NOTHING, STOPPED, IGNORED, EMPTY, SWITCHED_OFF = "sent", "cancelled", "nothing", "stopped", "ignored", "empty", "switched-off"
 RIGHT, WRONG = "for-me", "not-for-me"  # the owner's mark, seen from the assistant
-NUMBERS = ("at", "how", "sure", "alike", "over", "mic", "became", "why", "level", "written", "guess", "mark")  # what stays of a marked record
+NUMBERS = ("at", "how", "sure", "peak", "alike", "over", "mic", "became", "why", "level", "written", "guess", "mark")  # what stays of a marked record
 
 
 def day_of(at_ms: int) -> str:

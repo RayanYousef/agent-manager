@@ -19,16 +19,16 @@ STOPS, MISSES = "#22C55E", "#F59E0B"
 
 
 class Bar(QWidget):
-    """A part of a whole."""
+    """A part of a whole, and in a fainter colour how much more it may be."""
 
     def __init__(self, color: str) -> None:
         super().__init__()
-        self._color, self.part = QColor(color), 0.0
+        self._color, self.part, self.maybe = QColor(color), 0.0, 0.0
         self.setFixedHeight(8)
         self.setMinimumWidth(120)
 
-    def set(self, part: float) -> None:
-        self.part = part
+    def set(self, part: float, maybe: float = 0.0) -> None:
+        self.part, self.maybe = part, maybe
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -37,9 +37,12 @@ class Bar(QWidget):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor("#252C3B"))
         painter.drawRoundedRect(QRectF(self.rect()), 4, 4)
-        if self.part > 0:
-            painter.setBrush(self._color)
-            painter.drawRoundedRect(QRectF(0, 0, max(8.0, self.width() * self.part), 8), 4, 4)
+        faint = QColor(self._color)
+        faint.setAlpha(80)
+        for part, color in ((self.part + self.maybe if self.maybe else 0.0, faint), (self.part, self._color)):
+            if part > 0:
+                painter.setBrush(color)
+                painter.drawRoundedRect(QRectF(0, 0, max(8.0, self.width() * part), 8), 4, 4)
 
 
 def rule(number: int) -> str:
@@ -51,13 +54,18 @@ def rule(number: int) -> str:
     return text + (f" Under {now.written:g} sure, your word must also be in the written text, or nothing is sent." if now.written else " Then everything is sent.")
 
 
+def between(least: int, maybe: int) -> str:
+    return f"{least} to {least + maybe}" if maybe else str(least)
+
+
 def beside(cases: list[dict], number: int) -> str:
     """What one step to each side would do, so nobody has to try it."""
     parts = []
     for step, side in ((-1, "left"), (1, "right")):
         if 1 <= number + step <= len(LEVELS):
             found = strictness.count(cases, number + step)
-            parts.append(f"One step to the {side}: stops {found.stopped}, misses {found.missed}.")
+            parts.append(f"One step to the {side}: stops {between(found.stopped, found.maybe_stopped)}, "
+                         f"misses {between(found.missed, found.maybe_missed)}.")
     return " ".join(parts)
 
 
@@ -65,6 +73,8 @@ def warning(found: Count) -> str:
     """How far these numbers can be trusted."""
     total = found.wrong + found.real
     parts = [f"Only {total} cases, so a small sample: it can turn out differently. Each mark in the list below makes it better."] if total < SMALL_SAMPLE else []
+    if unknown := found.maybe_stopped + found.maybe_missed:
+        parts.append(f"For {unknown} older ones nobody can say it: the list did not keep yet how sure the sound became. That is the faint part.")
     if found.easier:
         parts.append("This is easier than when some of them were heard. How many more false starts that brings, the list cannot know.")
     return " ".join(parts)
@@ -139,9 +149,10 @@ class StrictnessRow(QWidget):
         found = strictness.count(cases, number)
         self.rule.setText(rule(number))
         self.counts.setVisible(bool(cases))
-        for bar, words, part, whole in zip(self.bars, self.numbers, (found.stopped, found.missed), (found.wrong, found.real)):
-            bar.set(part / whole if whole else 0.0)
-            words.setText(f"{part} of {whole}")
+        for bar, words, part, maybe, whole in zip(self.bars, self.numbers, (found.stopped, found.missed), (found.maybe_stopped, found.maybe_missed),
+                                                  (found.wrong, found.real)):
+            bar.set(part / whole if whole else 0.0, maybe / whole if whole else 0.0)
+            words.setText(f"{between(part, maybe)} of {whole}")
         self.beside.setText(beside(cases, number))
         self.note.setText(warning(found) if cases else "What it does with your own calls is shown here once there are some in the list below.")
         self.note.setVisible(bool(self.note.text()))

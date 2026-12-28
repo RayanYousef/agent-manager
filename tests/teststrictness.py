@@ -15,14 +15,14 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import strictness_row  # noqa: E402
 from settings import Settings  # noqa: E402
-from strictness import LEVELS, OLD_NAMES, Count, count, level, meant  # noqa: E402
+from strictness import LEVELS, OLD_NAMES, Count, count, level, meant, starts  # noqa: E402
 from strictness_row import StrictnessRow  # noqa: E402
 
 qt = QApplication.instance() or QApplication([])
 
 
 def case(real, sure, alike=0.5, written=True, **more):
-    return {"sure": sure, "alike": alike, "written": written, "mark": "for-me" if real else "not-for-me", **more}
+    return {"sure": sure, "peak": sure, "alike": alike, "written": written, "mark": "for-me" if real else "not-for-me", **more}
 
 
 class LevelTest(unittest.TestCase):
@@ -51,11 +51,20 @@ class LevelTest(unittest.TestCase):
 
     def test_each_of_the_three_limits_counts(self):
         cases = [case(False, 1.6), case(False, 5, alike=0.3), case(False, 2.4, written=False), case(True, 5), case(True, 1.8), case(True, 2.4, written=False, over=True)]
-        self.assertEqual(count(cases, 1), Count(3, 0, 3, 0))
-        self.assertEqual(count(cases, 4), Count(3, 1, 3, 0))
-        self.assertEqual(count(cases, 6), Count(3, 2, 3, 0))
-        self.assertEqual(count(cases, 12), Count(3, 3, 3, 2))
+        self.assertEqual(count(cases, 1), Count(3, 0, 0, 3, 0, 0))
+        self.assertEqual(count(cases, 4), Count(3, 1, 0, 3, 0, 0))
+        self.assertEqual(count(cases, 6), Count(3, 2, 0, 3, 0, 0))
+        self.assertEqual(count(cases, 12), Count(3, 3, 0, 3, 2, 0))
         self.assertTrue(count([case(True, 5, level=6)], 5).easier)
+
+    def test_an_old_case_is_only_counted_for_certain_when_it_can_be_known(self):
+        old = {"sure": 1.8, "alike": 0.5, "written": True, "became": "sent"}
+        self.assertEqual([starts(old, level(number)) for number in (4, 11)], [True, None])  # it may have become much surer
+        self.assertIs(starts(dict(old, alike=0.3), level(11)), False)  # the voice says no in any case
+        self.assertIs(starts(dict(old, written=False), level(11)), False)
+        self.assertEqual([starts(dict(old, peak=peak), level(11)) for peak in (2.9, 6.0)], [False, True])
+        self.assertIs(starts(dict(old, why="sound"), level(11)), False)  # there the highest value was kept
+        self.assertEqual(count([old], 11), Count(0, 0, 0, 1, 0, 1))
 
 
 class RowTest(unittest.TestCase):
@@ -89,6 +98,15 @@ class RowTest(unittest.TestCase):
         self.assertIn("One step to the left: stops 2, misses 0.", self.row.beside.text())
         self.assertNotEqual(self.row.rule.text(), before)
         self.assertIn("small sample", self.row.note.text())
+        self.assertFalse(self.row.grab().isNull())
+
+    def test_what_nobody_can_know_is_a_range(self):
+        self.cases = [case(True, 1.8, peak=None), case(True, 5)]
+        del self.cases[0]["peak"]
+        self.row.show()
+        self.row.slider.setValue(11)
+        self.assertEqual([each.text() for each in self.row.numbers], ["0 of 0", "0 to 1 of 2"])
+        self.assertIn("faint part", self.row.note.text())
         self.assertFalse(self.row.grab().isNull())
 
     def test_without_cases_it_says_so(self):

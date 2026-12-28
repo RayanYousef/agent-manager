@@ -1,9 +1,13 @@
 """How strictly the owner's word is judged: one number for the owner, three limits for the program.
 
 A higher level needs a surer sound (name_sound.py), a voice more like the owner's (voice_print.py), and more often the word in
-the written text (calling.py). The steps go up where that costs the fewest real calls: tried on 103 cases of one owner (26 to 28
-December 2026), a stricter voice, up to 0.32, stopped 4 more false starts and missed 1 more call, while each surer sound missed many.
-That is why the sound comes last. `count` shows the owner the same for each level with their own list (wake_log.py).
+the written text (calling.py). The voice comes first: tried on 104 cases of one owner (26 to 28 December 2026), a limit of 0.32
+stopped about 4 more false starts and missed 1 or 2 more calls. The sound comes later, because what it costs was not known then.
+`count` shows the owner the same for each level with their own list (wake_log.py).
+
+A request starts at the first moment that is sure enough, so `sure` in a record is only the least; it mostly rises after that. New
+records have the highest value too (`peak`). For one without it nobody knows whether a surer sound would still have started, so the
+answer is a range.
 """
 from __future__ import annotations
 
@@ -47,9 +51,11 @@ def level(number: int) -> Level:
 class Count:
     """What a level would have done with the cases in the owner's list."""
     wrong: int = 0  # false starts there were
-    stopped: int = 0  # of these
+    stopped: int = 0  # of these, for certain
+    maybe_stopped: int = 0  # and so many more, perhaps
     real: int = 0  # real calls there were
-    missed: int = 0  # of these
+    missed: int = 0
+    maybe_missed: int = 0
     easier: bool = False  # it is easier than the level some were heard with: what it would let in is not in the list
 
 
@@ -62,20 +68,28 @@ def meant(record: dict) -> bool | None:
     return True if became == SENT else False if became in (CANCELLED, STOPPED) else None
 
 
-def starts(record: dict, to: Level) -> bool:
-    """Whether this one would have been sent at this level."""
-    if record["sure"] <= to.sure or record.get("alike") is not None and record["alike"] < to.alike:
+def starts(record: dict, to: Level) -> bool | None:
+    """Whether this one would have been sent at this level. None: nobody can know."""
+    if record.get("alike") is not None and record["alike"] < to.alike:
         return False
-    return record["sure"] >= to.written or record.get("written") is not False or bool(record.get("over"))
+    # The first moment that is sure enough at this level. In between it is not known, so the least is taken.
+    first = max(record["sure"], to.sure)
+    if first < to.written and record.get("written") is False and not record.get("over"):
+        return False
+    if record["sure"] > to.sure:
+        return True
+    peak = record.get("peak", record["sure"] if record.get("why") == "sound" else None)
+    return None if peak is None else peak > to.sure
 
 
 def count(cases: Iterable[dict], number: int) -> Count:
     """`cases`: only records of which `meant` knows the answer, see `WakeLog.cases`."""
-    to, found = level(number), [0, 0, 0, 0]
+    to, found = level(number), [0] * 6
     easier = False
     for record in cases:
-        place = 2 if meant(record) else 0
+        place, started = 3 if meant(record) else 0, starts(record, to)
         found[place] += 1
-        found[place + 1] += not starts(record, to)
+        found[place + 1] += started is False
+        found[place + 2] += started is None
         easier = easier or record.get("level", 1) > number
     return Count(*found, easier)

@@ -56,7 +56,9 @@ The slider moves three limits together, and works at once:
 
 Below it you see what this position would have done with **your own** calls: how many false starts it stops, how many real calls it misses, and what one step to each side would change. A request that was sent counts as real, and one that you cancelled as a false start, unless you marked it. It is counted when you move the slider or the list changes.
 
-The voice comes first on the way to the right, because that costs the fewest calls. With 104 cases of one owner, a small sample, step 6 stopped 16 of 27 false starts and missed 20 of 77 calls; step 4, the old *Strictly*, stopped 12 and missed 19; step 11 stopped all 27 and missed 55. So the far right is quiet, but you will often have to say your word again.
+Some numbers are a range, such as "16 to 20 of 27". A request starts at the first moment that is sure enough, and mostly becomes surer after that. Until 28 December 2026 the list kept only that first moment, so for older cases nobody can say whether a stricter step would still have started. New cases have both, so the range closes with use.
+
+The voice comes first on the way to the right, because it costs few calls: with 104 cases of one owner, a small sample, step 6 stopped about 4 more false starts than step 4, the old *Strictly*, and missed 1 or 2 more real calls. What the steps further to the right cost is not known yet. Of 13 practice recordings that started at step 4, all started at step 11 and 12 at step 12. That is the best case: a quiet room, and the word was learned from them.
 
 From 1.5 sure on, a word that was not sure enough is in the list too, so you can mark a call that was missed. The check of the written text works with the Cohere speech models only: others may write the word down less reliably. It comes after the recording, so the "Yes?" still sounds. Talk *about* the assistant still starts a request, because the word is in it.
 
