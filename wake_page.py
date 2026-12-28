@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 import wake_log
 from calling import SURE_ENOUGH
-from strictness import meant
+from strictness import in_talk, meant
 from ui_widgets import Badge, Menu, Segments, SwitchRow, button, divider, label
 from wake_log import BUTTON, CANCELLED, EMPTY, IGNORED, NOTHING, RIGHT, SENT, STOPPED, SWITCHED_OFF, WORD, WRONG, WakeLog
 
@@ -72,6 +72,8 @@ def details(record: dict, word: str) -> str:
         parts.append(f"“{word}” was not written down")
     if record.get("over"):
         parts.append("while a reply was spoken")
+    elif record["how"] == WORD and in_talk(record):
+        parts.append(f"in a talk with {word}")
     if record.get("mic"):
         parts.append(f"{' and '.join(program(name) for name in record['mic'])} used the microphone")
     if record.get("front"):
@@ -96,7 +98,7 @@ class WakePanel(QWidget):
     forget_wanted = Signal()
 
     def __init__(self, wakes: WakeLog, word: Callable[[], str], can_send: Callable[[str], bool], clips: bool) -> None:
-        """`can_send`: whether the text of a request that was not sent is still known."""
+        """`can_send`: whether the text of a request that was not sent is still kept."""
         super().__init__()
         self._wakes, self._word, self._can_send = wakes, word, can_send
         self._day, self._most, self._stale = "", FIRST_ROWS, True
@@ -127,7 +129,7 @@ class WakePanel(QWidget):
         self.clips.toggled.connect(self.clips_switched)
         column.addWidget(self.clips)
         end = QHBoxLayout()
-        end.addWidget(label(f"The list stays on this PC. Each day is deleted after {wake_log.KEEP_DAYS} days.", "quiet"))
+        end.addWidget(label(f"The list stays on this PC. Each day is deleted after {wake_log.KEEP_DAYS} days, a text that was not sent after {wake_log.KEEP_HELD_DAYS}.", "quiet"))
         end.addStretch(1)
         self.forget = button(DELETE, "secondary")
         self.forget.clicked.connect(self._forget)

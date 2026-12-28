@@ -55,6 +55,30 @@ class ListTest(unittest.TestCase):
             self.assertEqual((clip.getframerate(), clip.getnframes()), (16000, 8000))
         self.assertTrue(self.changes)
 
+    def test_a_text_that_was_not_sent_outlives_a_restart_but_not_for_long(self):
+        self.wakes.hold("one", "The whole text")
+        self.wakes.hold("two", "Another")
+        self.wakes.written()
+        again = self.open()
+        self.assertEqual((again.held("one"), again.held("none")), ("The whole text", ""))
+        self.assertEqual((again.release("one"), again.release("one"), again.held("one")), ("The whole text", "", ""))
+        again.written()
+        self.assertEqual(list(json.loads((self.folder / "held.json").read_text("utf-8"))), ["two"])
+        self.clock.at += timedelta(days=wake_log.KEEP_HELD_DAYS, minutes=1)
+        self.assertEqual(again.held("two"), "")
+        again.tidy()
+        again.written()
+        self.assertFalse((self.folder / "held.json").exists())
+        for number in range(wake_log.MOST_HELD + 3):
+            again.hold(str(number), "text")
+        self.assertEqual((again.held("2"), again.held("3")), ("", "text"))
+        again.forget_all()
+        again.written()
+        self.assertEqual((again.held("3"), (self.folder / "held.json").exists()), ("", False))
+        (self.folder / "held.json").write_text("{half", "utf-8")
+        with self.assertLogs("wake-log"):
+            self.assertEqual(self.open().held("3"), "")
+
     def test_a_clip_is_short_and_only_kept_when_the_owner_wants_it(self):
         long = self.wakes.add(WORD, np.zeros(16000 * 20, np.float32))
         self.wakes.keep_clips = False

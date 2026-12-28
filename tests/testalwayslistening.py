@@ -80,6 +80,24 @@ class ListenerTest(unittest.TestCase):
         self.hear((0.6, 0))
         self.assertEqual(self.done, ["call", "send"])
 
+    def test_a_short_answer_is_only_heard_after_a_question(self):
+        self.make()
+        self.listener.name = SimpleNamespace(hear=lambda sound: [], forget=lambda: None)
+        answers = []
+        self.listener.on_answer = lambda sound: answers.append(len(sound) / RATE)
+        self.hear((1, 0), (0.8, 0.1), (1, 0))
+        self.assertEqual(answers, [])
+        self.listener.wait_for_answer(10)
+        self.speaking = True  # the question itself is no answer
+        self.hear((2, 0.1))
+        self.speaking = False
+        self.hear((1.5, 0), (0.8, 0.1), (1, 0))
+        self.assertEqual(len(answers), 1)
+        self.assertTrue(0.8 < answers[0] < 2.6, answers)
+        self.hear((5, 0.1), (1, 0))  # talk, and then it is too late
+        self.hear((0.8, 0.1), (1, 0))
+        self.assertEqual((len(answers), self.done), (1, []))
+
     def test_other_talk_starts_nothing_and_is_forgotten(self):
         self.make("I will call you tomorrow", "I will call you tomorrow then")
         self.hear((1, 0), (3, 0.1), (2, 0))

@@ -7,10 +7,11 @@ against false starts can be tried on real cases (`Call.doubted` in calling.py wa
     wakes/2026-12-28.jsonl    one file a day. A line is a record, or what became of one: {"id": ..., "became": "sent"}
     wakes/clips/<id>.wav      the word itself, two seconds at most, only in the owner's voice
     wakes/marked.jsonl        of marked records only the numbers, after their day was deleted
+    wakes/held.json           the texts of requests that were not sent, until they are, for KEEP_HELD_DAYS at most
 
 Other people may be near, so it keeps little: nothing from before the word, no sound of a voice that is not the owner's, the title
-of no window. Text is only kept of requests that were sent; of others a few words around the word. After KEEP_DAYS the day is
-deleted, with its texts and clips. Nothing leaves this PC, and nothing here looks at a clock: it works when something was heard.
+of no window. Text is only kept of requests that were sent, and for a short time of those that were held back, so that a restart
+loses none of the owner's words; of others a few words around the word. After KEEP_DAYS the day is deleted, with its texts and clips. Nothing leaves this PC, and nothing here looks at a clock: it works when something was heard.
 """
 from __future__ import annotations
 
@@ -31,12 +32,13 @@ import numpy as np
 log = logging.getLogger("wake-log")
 
 KEEP_DAYS = 14
+KEEP_HELD_DAYS, MOST_HELD = 3, 20  # it may be talk between people, so not for long
 CLIP_RATE, MOST_CLIP_SECONDS = 16000, 3
 MOST_TEXT = 2000
 WORD, BUTTON = "word", "button"  # what started it
 SENT, CANCELLED, NOTHING, STOPPED, IGNORED, EMPTY, SWITCHED_OFF = "sent", "cancelled", "nothing", "stopped", "ignored", "empty", "switched-off"
 RIGHT, WRONG = "for-me", "not-for-me"  # the owner's mark, seen from the assistant
-NUMBERS = ("at", "how", "sure", "peak", "alike", "over", "mic", "became", "why", "level", "written", "guess", "mark")  # what stays of a marked record
+NUMBERS = ("at", "how", "sure", "peak", "alike", "over", "since", "mic", "became", "why", "level", "written", "guess", "mark")  # what stays of a marked record
 
 
 def day_of(at_ms: int) -> str:
@@ -67,6 +69,7 @@ class WakeLog:
         self._jobs: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._cases: dict[str, list[dict]] = {}  # by file, see `cases`
+        self._held_back: dict[str, dict] | None = None  # held.json, once it was needed
         self._tidied = ""  # the day old files were last looked for
 
     # ---- what happened ----
@@ -93,6 +96,57 @@ class WakeLog:
             self._cases.pop(day, None)
         self._do(lambda: self._append(day, {"id": record_id, **facts}))
         self._on_change()
+
+    # ---- the texts of requests that were not sent ----
+
+    def hold(self, record_id: str, text: str) -> None:
+        with self._lock:
+            held = self._held()
+            held[record_id] = {"at": int(self._now() * 1000), "text": text}
+            while len(held) > MOST_HELD:
+                held.pop(next(iter(held)))
+        self._do(self._write_held)
+
+    def held(self, record_id: str) -> str:
+        """The whole text, or "" when it was sent, or is too old."""
+        with self._lock:
+            return self._held().get(record_id, {}).get("text", "")
+
+    def release(self, record_id: str) -> str:
+        """The same, and it is held no longer."""
+        with self._lock:
+            found = self._held().pop(record_id, None)
+        if found is None:
+            return ""
+        self._do(self._write_held)
+        return found["text"]
+
+    def _held(self) -> dict[str, dict]:
+        """With the lock."""
+        if self._held_back is None:
+            try:
+                self._held_back = dict(json.loads((self._folder / "held.json").read_text("utf-8")))
+            except FileNotFoundError:
+                self._held_back = {}
+            except (OSError, ValueError):
+                log.exception("the requests that were not sent could not be read")
+                self._held_back = {}
+        oldest = (self._now() - KEEP_HELD_DAYS * 86400) * 1000
+        for record_id in [record_id for record_id, each in self._held_back.items() if each["at"] < oldest]:
+            del self._held_back[record_id]
+        return self._held_back
+
+    def _write_held(self) -> None:
+        with self._lock:
+            held = json.dumps(self._held(), ensure_ascii=False) if self._held() else ""
+        file = self._folder / "held.json"
+        if not held:
+            file.unlink(missing_ok=True)
+            return
+        self._folder.mkdir(parents=True, exist_ok=True)
+        new = file.with_suffix(".new")
+        new.write_text(held, "utf-8")
+        os.replace(new, file)  # whole or not at all, also when the PC goes off
 
     # ---- to look at ----
 
@@ -142,6 +196,8 @@ class WakeLog:
             with self._lock:
                 self._days.clear()
                 self._cases.clear()
+                self._held_back = {}
+            self._write_held()
             for file in [*self._files(), *self._folder.glob("clips/*.wav"), self._folder / "marked.jsonl"]:
                 file.unlink(missing_ok=True)
             self._on_change()
@@ -153,6 +209,8 @@ class WakeLog:
 
     def _tidy(self) -> None:
         self._tidied = self.today
+        if (self._folder / "held.json").exists():
+            self._write_held()
         oldest = (date.fromisoformat(self.today) - timedelta(days=KEEP_DAYS)).isoformat()
         for file in self._files():
             if file.stem < oldest:

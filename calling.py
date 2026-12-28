@@ -18,6 +18,8 @@ LEAST_LETTERS = 4  # a shorter word sounds like too many others
 MOST_LETTERS = 30
 LONG_ENOUGH = 4  # so many consonants in the same order are the word, however the vowels are written
 HARDLY_ALIKE = 0.6  # enough where the word was certainly said
+NEARLY = 0.8  # enough among the FIRST_WORDS, whatever stands before it: "أنا فانتو" for "يا فانتوم" (28 December 2026)
+FIRST_WORDS = 3
 SURE_ENOUGH = 3.0  # from here on the sound alone counts, whatever was written down, on most levels of strictness.py. Of 73 real requests 5 were written without the
 # word, 4 of them with 3.4 or more. Ordinary talk without the word had 2.5 at most, but for one case (26 to 28 December 2026)
 ALIKE = 0.8  # how equal the sounds must be otherwise, 0 to 1
@@ -30,6 +32,11 @@ TO = ("يا", "hey", "ya", "هاي")  # right before the name these make it a ca
 # "Phantom, stop listening" switches always listening off, here on this PC.
 STOP_LISTENING = ("stop listening", "don't listen", "stop listening to me", "stop hearing", "بطل تسمع", "بطل تسمعني", "متسمعش", "ما تسمعش",
                   "متسمعنيش", "وقف السمع", "وقف الاستماع", "اقفل السمع", "اقفل الاستماع", "وقف listening", "اقفل المايك")
+
+# The answer to "I didn't send that", when it is the whole answer.
+SEND_IT = ("send it", "send that", "send this", "send", "ابعت", "ابعته", "ابعتها", "ابعتيه", "ابعتيها", "ابعتهم", "ابعت ده", "ابعت الكلام ده", "ابعتهاله", "ابعتهوله",
+           "أرسل", "أرسله", "أرسلها")
+BESIDE = ("please", "now", "yes", "yeah", "ok", "okay", "just", "أيوه", "اه", "نعم", "طيب", "طب", "تمام", "ماشي", "خلاص", "دلوقتي", "لو سمحت", "يلا")  # may stand around it
 
 ARABIC = {
     "ا": "a", "أ": "a", "إ": "i", "آ": "a", "ى": "a", "ة": "a", "ع": "", "ء": "", "ئ": "", "ؤ": "u", "و": "u", "ي": "i",
@@ -82,6 +89,8 @@ def _same(one: str, other: str, loose: bool = False) -> bool:
 
 _BEFORE = {tuple(sound(part) for part in phrase.split()) for phrase in BEFORE}
 _TO = {sound(word) for word in TO}
+_SEND = {"".join(sound(part) for part in _WORD.findall(phrase)) for phrase in SEND_IT}
+_BESIDE = {sound(part) for phrase in BESIDE for part in phrase.split()}
 _STOP = {" ".join(sound(part) for part in _WORD.findall(phrase)) for phrase in STOP_LISTENING}
 
 
@@ -165,6 +174,16 @@ class Call:
             called = at < 3 and self._only_before(sounds[:at]) or at and sounds[at - 1] in _TO
             if called and self._hardly_alike(sounds[at]):
                 return match.start(), match.end()
+        return self._nearly_first(words)
+
+    def _nearly_first(self, words: list[re.Match]) -> tuple[int, int] | None:
+        """The word among the first ones, with a sound missing or wrong: a small word in front may be written wrong too."""
+        name = _bones(self._parts[0])
+        for match in words[:FIRST_WORDS]:
+            heard = _bones(sound(match[0]))
+            # "فأنت" is "so you", as in `_find`; and "فتمام" begins with other consonants.
+            if heard[:2] == name[:2] and "أ" not in match[0] and SequenceMatcher(None, heard, name).ratio() >= NEARLY:
+                return match.start(), match.end()
         return None
 
     def _hardly_alike(self, heard: str) -> bool:
@@ -187,11 +206,18 @@ class Call:
                     break
                 if self._hardly_alike(sound(match[0])):
                     places = [(0, match.end())]
+            if not places and (near := self._nearly_first(words)):
+                places = [near]
         for begin, end in reversed(places):
             left, right = text[:begin].rstrip(" ,،-–"), text[end:].lstrip(" ,،.!?؟:-–…")
             text = f"{left} {right}".strip() if right else left + ("." if re.search(r"\w$", left) and "." in text[end:] else "")
         text = text.strip()
         return text[:1].upper() + text[1:] if re.search(r"\w", text) else ""
+
+
+def says_send(answer: str) -> bool:
+    """Whether the answer, without the call, only says that it shall be sent. "Send it to Sam" is a request, "don't send it" is none."""
+    return "".join(heard for match in _WORD.finditer(answer) if (heard := sound(match[0])) not in _BESIDE) in _SEND
 
 
 def stops_listening(request: str) -> bool:

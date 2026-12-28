@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import strictness_row  # noqa: E402
 from settings import Settings  # noqa: E402
-from strictness import LEVELS, OLD_NAMES, Count, count, level, meant, starts  # noqa: E402
+from strictness import LEVELS, OLD_NAMES, Count, count, in_talk, level, meant, starts  # noqa: E402
 from strictness_row import StrictnessRow  # noqa: E402
 
 qt = QApplication.instance() or QApplication([])
@@ -56,6 +56,15 @@ class LevelTest(unittest.TestCase):
         self.assertEqual(count(cases, 6), Count(3, 2, 0, 3, 0, 0))
         self.assertEqual(count(cases, 12), Count(3, 3, 0, 3, 2, 0))
         self.assertTrue(count([case(True, 5, level=6)], 5).easier)
+
+    def test_in_a_talk_with_the_assistant_the_word_need_not_be_written(self):
+        held = case(True, 4.6, written=False)
+        self.assertIs(starts(held, level(12)), False)
+        self.assertIs(starts(dict(held, since=1), level(12)), True)
+        self.assertIs(starts(dict(held, since=1, mic=["Zoom"]), level(12)), False)  # a call is open
+        self.assertIs(starts(dict(held, since=600), level(12)), False)
+        self.assertIs(starts(dict(held, since=1, alike=0.3), level(12)), False)  # the other two limits stay
+        self.assertEqual([in_talk({}), in_talk({"since": 0})], [False, True])
 
     def test_an_old_case_is_only_counted_for_certain_when_it_can_be_known(self):
         old = {"sure": 1.8, "alike": 0.5, "written": True, "became": "sent"}

@@ -69,7 +69,8 @@ def problem_part(name: str, problem: str) -> Part:
 
 
 def not_sent_part(word: str) -> Part:
-    return Part(WAKE, f"Not sent: no “{word}” in it", GREY, tip="It sounded a little like your word, but the word is not in the text.\nClick to see it, or to send it.")
+    return Part(WAKE, "Not sent. Click to send it", AMBER, tip=f"“{word}” is not in the text, so it may not have been meant for the assistant.\nClick here or say “send it”. "
+                                                               "It also stays in the list on the Talking page.")
 
 
 class ListeningSign(QWidget):

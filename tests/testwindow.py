@@ -51,7 +51,6 @@ def window(folder: str) -> App:
     made._tray_silent = MagicMock()
     made._tray, made._tray_toggle = MagicMock(), MagicMock()
     made._reload_timer, made._duck_timer = QTimer(), QTimer()
-    made._kept_back = {}
     made._wakes = voice_hub.wake_log.WakeLog(Path(folder) / "wakes")
     made._window = voice_hub.Window()
     made._wheel_guard = WheelGuard(made._window)

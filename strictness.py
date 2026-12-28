@@ -39,6 +39,8 @@ LEVELS = (
     Level(4.0, 0.45, 99.0),
 )
 OLD_NAMES = {"easily": 1, "normal": 2, "strictly": 4}  # the three choices there were until 28 December 2026
+TALK_SECONDS = 120  # so long after Phantom was heard, or was sent a request, the owner is still talking with it. Then the word need not
+# be in the text. Of 7 real calls without it 5 came within 80 s; of 10 false starts 9 came after 230 s or more (26 to 28 December 2026)
 NOTED_FROM = 1.5  # a sound so sure is in the owner's list also when the level asks for more: only so a missed call can be seen
 
 
@@ -59,6 +61,12 @@ class Count:
     easier: bool = False  # it is easier than the level some were heard with: what it would let in is not in the list
 
 
+def in_talk(record: dict) -> bool:
+    """Whether the owner was talking with the assistant then. Not while a call is open: there they talk with people in between."""
+    since = record.get("since")
+    return since is not None and since <= TALK_SECONDS and not record.get("mic")
+
+
 def meant(record: dict) -> bool | None:
     """Whether the owner really called. Their mark counts; without one, what became of it. None: nobody knows."""
     said = record.get("mark") or record.get("guess")
@@ -74,7 +82,7 @@ def starts(record: dict, to: Level) -> bool | None:
         return False
     # The first moment that is sure enough at this level. In between it is not known, so the least is taken.
     first = max(record["sure"], to.sure)
-    if first < to.written and record.get("written") is False and not record.get("over"):
+    if first < to.written and record.get("written") is False and not record.get("over") and not in_talk(record):
         return False
     if record["sure"] > to.sure:
         return True

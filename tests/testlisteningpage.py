@@ -366,6 +366,7 @@ class ListeningWindowTest(unittest.TestCase):
     def by_word(self, sure, over=False):
         """A request began with the word. Returns its record in the owner's list."""
         self.listen().name = object()
+        self.app._speaker.speaking = False
         self.app._dictation = self.recorder()
         self.app._dictation.model = voice_hub.COHERE_LARGE
         self.app._hub.listeners = self.app._hub.publish.reset_mock() or 1
@@ -375,6 +376,7 @@ class ListeningWindowTest(unittest.TestCase):
         self.enterContext(patch.object(voice_hub.QTimer, "singleShot"))
         self.app._wakes._about_now = self.app._about_now
         self.app._note_word({"starts": True, "why": "", "sure": sure, "alike": 0.5, "over": over, "sound": np.zeros(8000, np.float32)})
+        self.app._wakes.written()  # with the programs on the microphone: a call is open
         self.app._by_name, self.app._wake_ends = True, wake_log.CANCELLED
         self.addCleanup(self.app._wakes.written)
         return lambda: self.app._wakes.get(self.app._wake)
@@ -382,17 +384,102 @@ class ListeningWindowTest(unittest.TestCase):
     def events(self):
         return [call.args[0] for call in self.app._hub.publish.call_args_list]
 
-    def test_ordinary_talk_is_not_sent_but_can_be(self):
-        record = self.by_word(1.9)
-        self.app._on_finished("We put nineteen point two one, and then the lid goes on", False)
+    TALK = "We put nineteen point two one, and then the lid goes on"
+
+    def hold_back(self, **more):
+        """Ordinary talk that was held back: the owner is asked."""
+        record = self.by_word(1.9, **more)
+        self.app._speaker.output, self.app._speaker.muted = "speak", False
+        self.app._on_finished(self.TALK, False)
+        return record, self.app._wake
+
+    def test_ordinary_talk_is_not_sent_but_the_owner_is_asked_at_once(self):
+        record, which = self.hold_back()
         self.assertEqual(self.events(), ["speech.cancelled"])
         self.assertEqual((record()["became"], record()["written"], "text" in record()), (wake_log.STOPPED, False, False))
-        self.assertEqual(record()["around"], "We put nineteen point two one, and …")  # no more of it is on the disk
-        self.assertEqual(self.signs(), ["Not sent: no “Phantom” in it"])
+        self.assertEqual(record()["around"], "We put nineteen point two one, and …")
+        self.assertEqual(self.app._wakes.held(which), self.TALK)
+        self.assertEqual(self.signs(), ["Not sent. Click to send it"])
+        self.assertEqual(self.app._speaker.say.call_args.args, (voice_hub.NOT_SENT,))
+        self.app._listening.wait_for_answer.assert_called_with(voice_hub.ANSWER_SECONDS)
         self.assertEqual(self.app._store.board["messages"], [])
-        self.app._send_kept_back(self.app._wake)
-        self.assertEqual(self.events()[-1], "speech.finished")
-        self.assertEqual((record()["became"], record()["mark"], self.app._kept_back), (wake_log.SENT, wake_log.RIGHT, {}))
+        self.app._send_kept_back(which)
+        self.assertEqual((self.events()[-1], self.app._hub.publish.call_args.kwargs["text"]), ("speech.finished", self.TALK))
+        self.assertEqual((record()["became"], record()["mark"], self.app._wakes.held(which)), (wake_log.SENT, wake_log.RIGHT, ""))
+        self.app._listening.wait_for_answer.assert_called_with(0)
+        self.assertEqual(self.signs(), [])
+
+    def test_a_muted_voice_asks_with_the_sign_alone(self):
+        self.by_word(1.9)
+        self.app._speaker.output, self.app._speaker.muted = "speak", True
+        self.app._on_finished(self.TALK, False)
+        self.app._speaker.say.assert_not_called()
+        self.assertEqual(self.signs(), ["Not sent. Click to send it"])
+
+    def test_the_answer_works_by_voice(self):
+        for said, sent in (("Send it.", True), ("ابعتها", True), ("Phantom, send it", True), ("Send it to Sam tomorrow", False), ("No.", False)):
+            record, _which = self.hold_back()
+            self.app._dictation.read_with.return_value = said
+            with patch.object(voice_hub.threading, "Thread", side_effect=lambda target, **_more: SimpleNamespace(start=target)):
+                self.app._read_answer(np.zeros(16000, np.float32))
+            self.assertEqual(record()["became"], wake_log.SENT if sent else wake_log.STOPPED, said)
+        self.app._dictation.read_with.reset_mock()
+        self.app._asked_at -= voice_hub.ANSWER_SECONDS  # too late: nothing is even read
+        self.app._read_answer(np.zeros(16000, np.float32))
+        self.app._dictation.read_with.assert_not_called()
+
+    def test_the_answer_works_with_the_word_and_with_the_button(self):
+        for by_name, said in ((True, "Phantom, send it."), (True, "فانتوم ابعتها"), (False, "Send it.")):
+            _record, which = self.hold_back()
+            self.app._wake = self.app._wakes.add(wake_log.WORD if by_name else wake_log.BUTTON, sure=5.0)
+            self.app._by_name = by_name
+            self.app._on_finished(said, False)
+            self.assertEqual(self.events(), ["speech.cancelled", "speech.finished"])  # one request, not two
+            self.assertEqual(self.app._hub.publish.call_args.kwargs["text"], self.TALK)
+            self.assertEqual(self.app._wakes.get(which)["became"], wake_log.SENT)
+
+    def test_after_another_request_send_it_is_a_request_again(self):
+        _record, which = self.hold_back()
+        self.app._on_finished("Phantom, what time is it?", False)
+        self.app._on_finished("Phantom, send it.", False)
+        self.assertEqual(self.app._hub.publish.call_args.kwargs["text"], "Send it.")
+        self.assertEqual(self.app._wakes.held(which), self.TALK)  # still in the list
+
+    def test_in_a_talk_with_the_assistant_nothing_is_held_back(self):
+        for since, others, became in ((1, [], wake_log.SENT), (1, ["Zoom"], wake_log.STOPPED), (600, [], wake_log.STOPPED)):
+            self.app._settings.set("listen_level", 12)
+            self.by_word(4.6)
+            self.app._wakes.set(self.app._wake, since=since)
+            self.app._wakes.written()
+            self.app._wakes.get(self.app._wake)["mic"] = others
+            self.app._on_finished(self.TALK, False)
+            self.assertEqual(self.app._wakes.get(self.app._wake)["became"], became, (since, others))
+
+    def test_when_the_owner_last_talked_with_the_assistant(self):
+        since = lambda: self.by_word(5)().get("since")
+        self.app._speaker.speaking = False
+        self.assertIsNone(since())
+        self.app._duck_timer, self.app._talk = MagicMock(), None
+        self.app._on_talking(True, {}, False)  # muted
+        self.app._on_talking(False, {}, False)
+        self.app._on_talking(True, {"voice_only": True}, True)  # "I didn't send that" is no talk
+        self.app._on_talking(False, {"voice_only": True}, True)
+        self.assertIsNone(since())
+        self.app._on_talking(True, {}, True)
+        self.assertEqual(since(), 0)
+        self.app._talked_at -= 50
+        self.assertEqual(since(), 50)
+        self.app._on_finished("Phantom, what time is it?", False)
+        self.assertEqual(since(), 0)
+        self.app._talked_at -= 50
+        self.assertEqual(since(), 50)
+        with patch.object(voice_hub.App, "_sounds", return_value=True):
+            self.assertEqual(since(), 0)
+
+    def test_a_mark_that_it_was_talk_forgets_the_text(self):
+        _record, which = self.hold_back()
+        self.app._mark_wake(which, wake_log.WRONG)
+        self.assertEqual((self.app._wakes.held(which), self.signs()), ("", []))
 
     def test_what_may_be_a_request_is_sent(self):
         for sure, over, model, text in ((3.4, False, None, "What time is it?"), (1.6, True, None, "What time is it?"), (1.6, False, None, "Phantom, what time is it?"),

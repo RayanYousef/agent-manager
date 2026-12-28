@@ -1,7 +1,7 @@
 """Was it said to the assistant? The owner's word in all its spellings, and talk that only sounds like it."""
 import unittest
 
-from calling import Call, problem, sound, stops_listening
+from calling import Call, problem, says_send, sound, stops_listening
 
 
 class CallTest(unittest.TestCase):
@@ -56,6 +56,20 @@ class CallTest(unittest.TestCase):
             self.assertEqual(text[slice(*place)] if place else None, word, text)
         for text in ("هنا يعني هو ده ممكن يبقى اللي هيفرق", "We put nineteen point two one", "ده تمام يا سيدي", ""):
             self.assertIsNone(call.written(text), text)
+
+    def test_the_word_with_a_sound_missing_is_found_near_the_beginning(self):
+        call = Call("Phantom")
+        for text in ("أنا فانتو ما فيش مشكلة بس اقرأ الأول", "فانتو بالنسبة للفكرة", "Yeah the Fantum opens it"):
+            self.assertIsNotNone(call.written(text), text)
+        self.assertEqual(call.without("أنا فانتو ما فيش مشكلة", said=True), "أنا ما فيش مشكلة")
+        for text in ("كنت فأنت شايف إيه", "كده فتمام يعني", "أنا قلت له إن فانتو موجود", "This is fun to watch"):
+            self.assertIsNone(call.written(text), text)
+
+    def test_only_a_whole_answer_says_that_it_shall_be_sent(self):
+        for text in ("Send it.", "Yes, send it please", "ابعتها", "أيوه ابعته", "طيب، ابعت", "Send that"):
+            self.assertTrue(says_send(text), text)
+        for text in ("Don't send it", "Send it to Sam", "Yes", "أيوه", "", "ما تبعتهاش", "ابعتها لأحمد", "I would send it tomorrow"):
+            self.assertFalse(says_send(text), text)
 
     def test_ordinary_talk_is_doubted_only_when_the_sound_was_half_sure(self):
         call = Call("Phantom")

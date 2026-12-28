@@ -212,7 +212,7 @@ To *give* an agent orders with your voice, something has to pass your request on
 - **Nothing leaves your PC** with the local models. Agent Manager sends no statistics.
 - **With a Groq model**, if you choose one and enter a key, your recordings or texts go to Groq. The key is in the Windows Credential Manager, never in a file.
 - **What you say to an agent** goes to that agent and its model provider.
-- **What started a request** is a list on your PC, only filled while you use *Always listening* or the request button. It holds the texts you sent and two seconds of your own word, for 14 days. You can delete it, and switch the sounds off.
+- **What started a request** is a list on your PC, only filled while you use *Always listening* or the request button. It holds the texts you sent and two seconds of your own word, for 14 days, and the text of a request that was held back for 3 days. You can delete it, and switch the sounds off.
 - **Your last recording** is kept as one file on your PC, to find problems. Turn it off under Setup, Finding problems.
 - The web address answers only programs on your own PC that have the key, and refuses web pages.
 

@@ -50,8 +50,8 @@ def rule(number: int) -> str:
     now = level(number)
     text = f"It starts when the sound is more than {now.sure:g} sure and the voice at least {now.alike:g} like yours."
     if now.written > 10:
-        return text + " Your word must also be in the written text, or nothing is sent."
-    return text + (f" Under {now.written:g} sure, your word must also be in the written text, or nothing is sent." if now.written else " Then everything is sent.")
+        return text + " Your word must also be in the written text, or you are asked first. Not in the middle of a talk with it."
+    return text + (f" Under {now.written:g} sure, your word must also be in the written text, or you are asked first." if now.written else " Then everything is sent.")
 
 
 def between(least: int, maybe: int) -> str:

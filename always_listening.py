@@ -8,7 +8,7 @@
       -> only then a request is recorded, exactly as with the talk button, and it ends by itself after a silence
 
 What was not meant for the assistant is thrown away at once: no text and no sound of it is stored, logged or sent. The one
-exception is `on_heard`: each time it took something for the word, the list of the owner (wake_log.py) gets the numbers, and the two
+exceptions are `on_answer`, for some seconds after Voice Hub asked something, and `on_heard`: each time it took something for the word, the list of the owner (wake_log.py) gets the numbers, and the two
 seconds of the word itself when it was the owner's voice.
 It hears nothing while a talk button records, and while another program uses the microphone. While Voice Hub speaks, a taught
 word is heard all the same: the own voice is taken out of the microphone's sound (own_voice.py). An untaught word is not.
@@ -64,6 +64,7 @@ SENTENCE_SECONDS = 6  # what was said before the word in the same breath belongs
 OVER_VOICE = 1.5  # so sure it must be at least while Voice Hub speaks; that costs hardly a call
 NAME_SECONDS = 0.9  # a request in the middle of a reply begins so long before the end of the word
 REQUEST_VOICE_SECONDS = 0.45  # so much voice after the word is the request, not the end of the word or the start tone
+LONGEST_ANSWER_SECONDS = 3.5  # "send it" is shorter; what is longer is talk, and nobody reads it
 CLIP_SECONDS = 2.0  # what `on_heard` gets of the word: what the networks looked at, and a little before it
 NO_SOUND = "no sound from the microphone"  # why, with PAUSED: nothing is wrong with the program
 ONLY_NAME = "only the name was said"  # why, with REQUEST: it waits for the request
@@ -169,6 +170,7 @@ class AlwaysListening:
         self.strictness = level(2)  # what the owner chose, see strictness.py. It counts from the next word on
         self.on_heard: Callable[[dict], None] = lambda heard: None  # each time something was taken for the word, see `_tell_heard`
         self.on_peak: Callable[[float], None] = lambda sure: None  # a moment after `on_heard` of a word that started a request
+        self.on_answer: Callable[[np.ndarray], None] = lambda sound: None  # something short was said after `wait_for_answer`
         self.trial: Callable[[dict], None] | None = None  # while the owner tries the word: told about each try, and nothing is started
         self.held = False  # deaf, while the owner teaches the word
         self.cue: ListeningCue | None = None  # the "Yes?" after the word, which is no part of the request
@@ -181,6 +183,10 @@ class AlwaysListening:
         self.memory = memory or SoundMemory(KEEP_SECONDS)
         self._own: OwnVoice | None = None  # takes the own voice out; it remembers the room
         self._forget_all()
+
+    def wait_for_answer(self, seconds: float) -> None:
+        """Voice Hub asked something: what is said now, once its voice is over, goes to `on_answer`. 0: no longer."""
+        self._answer_until = self.memory.total + int(seconds * RATE) if seconds else 0
 
     # ---- on and off ----
 
@@ -221,6 +227,7 @@ class AlwaysListening:
         self._from = self._seen = self.memory.total  # sound before `_from` is forgotten; up to `_seen` it was looked at
         self._rest = np.zeros(0, dtype=np.float32)
         self._deaf_until = self._next_check = self._seen  # samples
+        self._answer_until = 0  # up to this sample a short answer without the word is waited for
         self._busy_with: list[str] = []  # programs that use the microphone now
         self._over_voice = False  # Voice Hub speaks, or has just stopped, and its voice is taken out
         self._voice_until = 0  # up to this sample
@@ -394,6 +401,8 @@ class AlwaysListening:
                 if ended:
                     if not self._over_voice:  # a rest of the own voice is no try of the owner
                         self._report("missed" if self._alike is None else "stranger", now)
+                        if self._begin < self._answer_until and at - self._begin < (LONGEST_ANSWER_SECONDS + LEAD_SECONDS) * RATE:
+                            self.on_answer(self._since(self._begin)[0])
                     self._begin = None
                 continue
             early = heard and self._looks < len(LOOKS_SECONDS) and at - self._begin >= int((LEAD_SECONDS + LOOKS_SECONDS[self._looks]) * RATE)

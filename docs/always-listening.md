@@ -52,11 +52,24 @@ The slider moves three limits together, and works at once:
 | --- | --- | --- |
 | The sound of the word | half sure is enough | it must be surer |
 | The voice | a little like yours | more like yours |
-| Your word in the written text | hardly ever needed | needed more often. Without it nothing is sent, a small sign says "Not sent", and **Send it** in the list still sends it |
+| Your word in the written text | hardly ever needed | needed more often. Without it you are asked before anything is sent, see below |
 
 Below it you see what this position would have done with **your own** calls: how many false starts it stops, how many real calls it misses, and what one step to each side would change. A request that was sent counts as real, and one that you cancelled as a false start, unless you marked it. It is counted when you move the slider or the list changes.
 
 Some numbers are a range, such as "16 to 20 of 27". A request starts at the first moment that is sure enough, and mostly becomes surer after that. Until 28 December 2026 the list kept only that first moment, so for older cases nobody can say whether a stricter step would still have started. New cases have both, so the range closes with use.
+
+### When a request is held back
+
+If your word is not in the written text, the request may have been ordinary talk. Then Voice Hub says at once: "I didn't send that. Say, send it, or click the sign." You can answer in four ways:
+
+- Say **"send it"** (or "ابعتها") within 25 seconds, without your word. Only these words count. Anything else you say is read on this PC and forgotten.
+- Say **"Phantom, send it"**, or say it with the talk button, within 2 minutes and before another request.
+- Click the amber sign on the screen.
+- Press **Send it** in the list, up to 3 days later, also after a restart.
+
+If you do nothing, nothing is sent. With a muted voice you only get the sign.
+
+**In the middle of a talk with the assistant nothing is held back for a missing word.** That is the case when you heard it, or sent it a request, in the last 2 minutes and no other program uses the microphone. In 26 to 28 December 2026, 7 real calls had no word in the text, and 5 of them came within 80 seconds of the assistant's voice. Of 10 false starts without the word, 9 came after 230 seconds or more. So this rule lets 1 of these 10 through again. That is a small sample.
 
 The voice comes first on the way to the right, because it costs few calls: with 104 cases of one owner, a small sample, step 6 stopped about 4 more false starts than step 4, the old *Strictly*, and missed 1 or 2 more real calls. What the steps further to the right cost is not known yet. Of 13 practice recordings that started at step 4, all started at step 11 and 12 at step 12. That is the best case: a quiet room, and the word was learned from them.
 
@@ -109,7 +122,7 @@ Measured on one laptop (Ryzen 5 5600H), mostly with computer voices, so take the
 
 ## Privacy
 
-- **What started a request** stays in `%LOCALAPPDATA%\voice-hub\wakes` on your PC. Each day is deleted after 14 days with its texts and sounds; of marked ones only the numbers stay. Of a request that was not sent only a few words are written there. The sound of the word is kept only in your own voice, never of a voice that was ignored, and *Keep the sound of the word* switches it off and deletes it. **Delete the list** deletes everything.
+- **What started a request** stays in `%LOCALAPPDATA%\voice-hub\wakes` on your PC. Each day is deleted after 14 days with its texts and sounds; of marked ones only the numbers stay. The whole text of a request that was held back is kept there for 3 days, or until you send it or mark it as *Not for Phantom*, so that a restart does not lose it. Of others that were not sent only a few words are written there. The sound of the word is kept only in your own voice, never of a voice that was ignored, and *Keep the sound of the word* switches it off and deletes it. **Delete the list** deletes everything.
 - Before the word: at most 14 seconds of sound, in memory only. Of these, only the two seconds of the word itself are kept, in the list above. Nothing else goes to a file, the log or the internet. This also holds when you use an online model for your requests.
 - After the word it is a normal request: the text goes to the program that listens, and its model provider. When it hears the word by mistake, that sentence is sent too.
 
