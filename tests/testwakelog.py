@@ -8,6 +8,7 @@ import unittest
 import wave
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -90,6 +91,18 @@ class ListTest(unittest.TestCase):
         self.wakes.written()
         self.assertEqual((self.wakes.day(), list(self.folder.glob("**/*.*"))), ([], []))
 
+    def test_the_cases_are_read_once_and_again_after_a_change(self):
+        known = lambda record: {SENT: True, CANCELLED: False}.get(record.get("became"))
+        first, second = self.wakes.add(WORD, sure=2.0), self.wakes.add(WORD, sure=3.0)
+        self.wakes.add(BUTTON)
+        self.wakes.set(first, became=SENT, text="Private")
+        self.wakes.written()
+        self.assertEqual([(case["sure"], "text" in case) for case in self.wakes.cases(known)], [(2.0, False)])
+        with patch.object(WakeLog, "_read", side_effect=AssertionError("read again")):
+            self.wakes.cases(known)
+            self.wakes.set(second, became=CANCELLED)
+            self.assertEqual(len(self.wakes.cases(known)), 2)
+
     def test_half_a_line_costs_only_that_line(self):
         self.wakes.add(WORD, sure=2.0)
         self.wakes.written()
@@ -109,7 +122,7 @@ class PageTest(ListTest):
     def setUp(self):
         super().setUp()
         self.sendable = set()
-        self.panel = wake_page.WakePanel(self.wakes, lambda: "Phantom", self.sendable.__contains__, True, True)
+        self.panel = wake_page.WakePanel(self.wakes, lambda: "Phantom", self.sendable.__contains__, True)
         self.addCleanup(self.panel.deleteLater)
 
     def shown(self):
@@ -117,8 +130,8 @@ class PageTest(ListTest):
         self.panel.refresh()
         return [badge.text() for badge in self.panel._rows.findChildren(Badge)]
 
-    def press(self, text):
-        next(press for press in self.panel._rows.findChildren(QPushButton) if press.text() == text).click()
+    def press(self, text, last=False):
+        [press for press in self.panel._rows.findChildren(QPushButton) if press.text() == text][-1 if last else 0].click()
 
     def three(self):
         made = []
@@ -157,7 +170,7 @@ class PageTest(ListTest):
         self.panel.filters.choose(2)
         self.shown()
         self.press("Send it")
-        self.press("It was for Phantom")
+        self.press("It was for Phantom", last=True)  # the first one is the cancelled one: that counts as a false start too
         self.assertEqual((sends, marks[-1]), ([stopped], (stopped, RIGHT)))
 
     def test_nothing_is_built_while_it_cannot_be_seen(self):

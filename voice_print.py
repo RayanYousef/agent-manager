@@ -19,7 +19,7 @@ from name_sound import ENGINE, RATE, TAKES, Rooms, _read, edges
 from speech_library import sherpa_onnx
 
 MODEL = ENGINE / "voice.onnx"
-LIKE = 0.25  # from here on it is the owner: 0.34 to 0.71 in the owner's room, twice 0.27 and 0.29. What was no word of the owner had 0.16 at most
+LIKE = 0.25  # from here on it may be the owner; a stricter level asks for more (strictness.py). Measured: 0.34 to 0.71 in the owner's room, twice 0.27 and 0.29. What was no word of the owner had 0.16 at most
 SECONDS = (1.0, 0.65)  # before the end of the word. The shorter one has less of what somebody else said before it
 
 

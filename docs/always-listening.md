@@ -32,7 +32,7 @@ A good word has two or three syllables and is not said every day.
 1. Press **Teach it my voice**. It shows what to say: your word 11 times, 4 sentences with it and 5 without it.
 2. It learns for about a minute and says how many of your sentences it found.
 3. Press **Test my word** and say it ten times. Nothing is sent. It shows what was heard, how sure it was, and what to change.
-4. **It hears me: Easily, Normal, Strictly** changes how sure it must be. **Only my voice** is on from the start.
+4. **How strict it is** is one slider with 12 steps, see below. **Only my voice** is on from the start.
 
 Your recordings are in `%LOCALAPPDATA%\voice-hub\my-voice` and never leave your PC. **Delete my recordings** deletes them and what was learned.
 
@@ -44,16 +44,21 @@ Open **What started a request**, right below the card. It lists each time someth
 2. **Hear it** plays the word itself, two seconds at most.
 3. The buttons above the list show only what was sent, not sent, or ignored. The list on the right opens an earlier day.
 
-**Some mistakes are not sent at all.** The sound of the word can be only *half sure* (below 3.0). Then the written text decides: when nothing like your word is in it, it was ordinary talk. A small sign says "Not sent" for six seconds, and **Send it** in the list still sends it, until Agent Manager is closed. *Do not send what has no word in it* switches this off.
+### How strict it is
 
-This works for a taught word and the Cohere speech models. Other models may write the word down less reliably, so with them everything is sent.
+The slider moves three limits together, and works at once:
 
-| Three days of one owner, 89 requests | Sent before | Sent now |
+| | Further to the left | Further to the right |
 | --- | --- | --- |
-| Meant for the assistant | 73 | 72. The one that is missing was 0.6 sure, which *Strictly* does not let start |
-| Ordinary talk | 16 | 7 |
+| The sound of the word | half sure is enough | it must be surer |
+| The voice | a little like yours | more like yours |
+| Your word in the written text | hardly ever needed | needed more often. Without it nothing is sent, a small sign says "Not sent", and **Send it** in the list still sends it |
 
-This is a small sample, and the limit of 3.0 was chosen on the same requests. It comes after the recording, so the "Yes?" still sounds. Talk *about* the assistant still starts a request, because the word is in it.
+Below it you see what this position would have done with **your own** calls: how many false starts it stops, how many real calls it misses, and what one step to each side would change. A request that was sent counts as real, and one that you cancelled as a false start, unless you marked it. It is counted when you move the slider or the list changes.
+
+The voice comes first on the way to the right, because that costs the fewest calls. With 104 cases of one owner, a small sample, step 6 stopped 16 of 27 false starts and missed 20 of 77 calls; step 4, the old *Strictly*, stopped 12 and missed 19; step 11 stopped all 27 and missed 55. So the far right is quiet, but you will often have to say your word again.
+
+From 1.5 sure on, a word that was not sure enough is in the list too, so you can mark a call that was missed. The check of the written text works with the Cohere speech models only: others may write the word down less reliably. It comes after the recording, so the "Yes?" still sounds. Talk *about* the assistant still starts a request, because the word is in it.
 
 ## How it works
 

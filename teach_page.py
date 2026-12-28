@@ -4,18 +4,19 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from name_sound import SENSES
+from strictness_row import StrictnessRow
 from teaching import View
-from ui_widgets import Banner, Segments, button, label
+from ui_widgets import Banner, button, label
 
-REPAIRS = {"easily": "Make it hear me more easily", "strictly": "Make it stricter", "teach": "Teach it my voice"}
+EASIER_STEPS = 2  # of the slider, after a test in which it missed the owner
+REPAIRS = {"easily": "Make it hear me more easily", "teach": "Teach it my voice"}
 
 
 class VoiceCoach(QWidget):
     teach_wanted, test_wanted, stop_wanted, again_wanted, forget_wanted = Signal(), Signal(), Signal(), Signal(), Signal()
-    sense_picked = Signal(str)
+    level_picked = Signal(int)  # see strictness.py
 
-    def __init__(self, sense: str) -> None:
+    def __init__(self, level: int) -> None:
         super().__init__()
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 7, 0, 7)
@@ -75,24 +76,23 @@ class VoiceCoach(QWidget):
         column.addWidget(self.panel)
 
         self.taught = QWidget()
-        line = QHBoxLayout(self.taught)
-        line.setContentsMargins(0, 4, 0, 0)
-        line.setSpacing(8)
-        line.addWidget(label("It hears me", "strong"))
-        self.sense = Segments([name.capitalize() for name in SENSES])
-        self.sense.setAccessibleName("How sure it must be that it was my word")
-        self.sense.setMinimumWidth(260)
-        self.sense.chosen.connect(lambda index: self.sense_picked.emit(list(SENSES)[index]))
-        line.addWidget(self.sense)
+        below = QVBoxLayout(self.taught)
+        below.setContentsMargins(0, 4, 0, 0)
+        below.setSpacing(8)
+        self.strictness = StrictnessRow(level)
+        self.strictness.picked.connect(self.level_picked)
+        below.addWidget(self.strictness)
+        line = QHBoxLayout()
         line.addStretch(1)
         self.forget = button("Delete my recordings", "secondary")
         self.forget.clicked.connect(self.forget_wanted)
         line.addWidget(self.forget)
+        below.addLayout(line)
         column.addWidget(self.taught)
         self._view = View()
-        self.show_state("", "", sense, False)
+        self.show_state("", "", level, False)
 
-    def show_state(self, word: str, learned: str, sense: str, takes: bool) -> None:
+    def show_state(self, word: str, learned: str, level: int, takes: bool) -> None:
         """`learned`: the word that was taught, or "". `takes`: there are recordings of the owner on the disk."""
         if learned and learned == word:
             text = f"“{word}” is recognised by its sound, in your voice. Nothing is turned into text before that."
@@ -103,7 +103,7 @@ class VoiceCoach(QWidget):
                     "Your recordings stay on this PC.")
         self.about.setText(text)
         self.teach.setText("Teach it again" if learned else "Teach it my voice")
-        self.sense.choose(list(SENSES).index(sense if sense in SENSES else "normal"))
+        self.strictness.show_number(level)
         self.taught.setVisible(takes)
 
     def show_view(self, view: View) -> None:
@@ -134,4 +134,4 @@ class VoiceCoach(QWidget):
         if repair == "teach":
             self.teach_wanted.emit()
         else:
-            self.sense_picked.emit(repair)
+            self.strictness.show_number(self.strictness.number - EASIER_STEPS)

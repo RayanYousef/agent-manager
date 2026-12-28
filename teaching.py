@@ -21,9 +21,10 @@ import numpy as np
 
 import name_sound
 from always_listening import LISTENING, LOADING, PAUSED, PROBLEM, RATE, AlwaysListening, Voices
-from name_sound import ALONE, OTHER, SENSES, SENTENCE
+from name_sound import ALONE, OTHER, SENTENCE
 from names import APP_NAME
 from sound_memory import SoundMemory
+from strictness import LEVELS
 
 log = logging.getLogger("teaching")
 
@@ -57,7 +58,7 @@ class View:
     note: str = ""
     tone: str = "checking"
     tries: list[str] = field(default_factory=list)
-    repair: str = ""  # "easily", "strictly" or "teach": what the button offers
+    repair: str = ""  # "easily" or "teach": what the button offers
 
 
 def trouble(kind: str, sound: np.ndarray) -> str:
@@ -80,15 +81,15 @@ def percent(sure: float) -> int:
     return round(100 / (1 + math.exp(-max(-30.0, min(30.0, sure)))))
 
 
-def line(number: int, tried: dict, sense: str) -> str:
-    """One try, for the list."""
+def line(number: int, tried: dict, least: float) -> str:
+    """One try, for the list. `least`: how sure it must be."""
     what, sure, text = tried["what"], tried.get("sure"), tried.get("text", "")
     how = f", {percent(sure)}% sure" if sure is not None and sure > -99 else ""
     read = f", understood “{text}”" if text else ""
     if what == "heard":
         return f"{number}.  Heard{how}{read}, {max(0.0, tried['seconds']):.1f} s after the word"
     if what == "missed":
-        needed = f" (it needs {percent(SENSES[sense])}%)" if how else ""
+        needed = f" (it needs {percent(least)}%)" if how else ""
         return f"{number}.  Missed: there was a voice, but not your word{how}{needed}{read}"
     return f"{number}.  Missed: " + {"deaf": f"{APP_NAME} itself was speaking, and it does not listen then",
                                      "stranger": f"it sounded like your word{how}, but not like your voice",
@@ -99,7 +100,7 @@ def times(number: int) -> str:
     return "once" if number == 1 else f"{number} times"
 
 
-def conclusion(tries: list[dict], sense: str, taught: bool) -> tuple[str, str, str]:
+def conclusion(tries: list[dict], least: float, taught: bool) -> tuple[str, str, str]:
     """(what the test found, tone, the repair to offer)."""
     if not tries:
         return "Stopped before the first try.", "checking", ""
@@ -112,8 +113,8 @@ def conclusion(tries: list[dict], sense: str, taught: bool) -> tuple[str, str, s
     if missed := count["missed"]:
         read = list(dict.fromkeys(each["text"] for each in missed if each.get("text")))[:3]
         parts.append(f"{times(len(missed))} there was a voice but it was not taken for your word" + (f" (understood as {', '.join(f'“{each}”' for each in read)})" if read else ""))
-        near = [each for each in missed if each.get("sure") is not None and each["sure"] > SENSES["easily"]]
-        repair = "easily" if taught and sense != "easily" and len(near) * 2 >= len(missed) else "teach"
+        near = [each for each in missed if each.get("sure") is not None and each["sure"] > LEVELS[0].sure]
+        repair = "easily" if taught and least > LEVELS[0].sure and len(near) * 2 >= len(missed) else "teach"
     if count["stranger"]:
         parts.append(f"{times(len(count['stranger']))} it was your word, but not like your voice. If that was you, teach it again, or switch off Only my voice")
         repair = repair or "teach"
@@ -313,13 +314,13 @@ class Teaching:
                 break
             tried = tried or {"what": "silent"}
             tries.append(tried)
-            lines.append(line(len(tries), tried, listening.sense))
+            lines.append(line(len(tries), tried, listening.strictness.sure))
             good = tried["what"] == "heard"
             self._show(View("try", word, "Nothing is sent. Wait for each result", f"{len(tries)} of {TRIES}", "Heard." if good else "Missed.",
                             "ok" if good else "warning", list(lines)))
             log.info("testing the word: try %d of %d", len(tries), TRIES)
             self._stopped.wait(1.0)
-        note, tone, repair = conclusion(tries, listening.sense, taught)
+        note, tone, repair = conclusion(tries, listening.strictness.sure, taught)
         log.info("the word was tried: %d of %d heard, %s", sum(each["what"] == "heard" for each in tries), len(tries),
                  [(each["what"], round(each.get("seconds", 0), 2), each.get("sure")) for each in tries])
         self._show(View("done", note=note, tone=tone, tries=lines, repair=repair))

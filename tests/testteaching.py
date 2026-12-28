@@ -41,25 +41,25 @@ class WordsTest(unittest.TestCase):
         self.assertEqual(trouble(SENTENCE, np.concatenate([quiet, tone(2.5), quiet])), "")
 
     def test_each_try_is_told_plainly(self):
-        self.assertIn("88% sure, 0.1 s after the word", line(1, {"what": "heard", "sure": 2.0, "seconds": 0.1}, "normal"))
-        self.assertIn("understood “فانتم”", line(2, {"what": "missed", "sure": None, "text": "فانتم"}, "normal"))
-        self.assertIn("no voice was found", line(3, {"what": "silent"}, "normal"))
-        self.assertIn("Zoom", line(4, {"what": "paused", "why": "Zoom uses the microphone"}, "normal"))
+        self.assertIn("88% sure, 0.1 s after the word", line(1, {"what": "heard", "sure": 2.0, "seconds": 0.1}, 0.5))
+        self.assertIn("understood “فانتم”", line(2, {"what": "missed", "sure": None, "text": "فانتم"}, 0.5))
+        self.assertIn("no voice was found", line(3, {"what": "silent"}, 0.5))
+        self.assertIn("Zoom", line(4, {"what": "paused", "why": "Zoom uses the microphone"}, 0.5))
 
     def test_the_end_says_where_it_fails_and_offers_what_fits(self):
         heard, near = {"what": "heard", "seconds": 0.1, "sure": 4}, {"what": "missed", "sure": 0.3}
         far, text = {"what": "missed", "sure": -7}, {"what": "missed", "sure": None, "text": "فانتم"}
-        self.assertEqual(conclusion([heard] * 10, "normal", True)[1:], ("ok", ""))
-        self.assertEqual(conclusion([heard] * 7 + [near] * 3, "normal", True)[1:], ("warning", "easily"))
-        self.assertEqual(conclusion([heard] * 3 + [far] * 7, "normal", True)[1:], ("problem", "teach"))
-        said, _tone, repair = conclusion([heard] * 7 + [text] * 3, "normal", False)
+        self.assertEqual(conclusion([heard] * 10, 0.5, True)[1:], ("ok", ""))
+        self.assertEqual(conclusion([heard] * 7 + [near] * 3, 0.5, True)[1:], ("warning", "easily"))
+        self.assertEqual(conclusion([heard] * 3 + [far] * 7, 0.5, True)[1:], ("problem", "teach"))
+        said, _tone, repair = conclusion([heard] * 7 + [text] * 3, 0.5, False)
         self.assertIn("“فانتم”", said)
         self.assertEqual(repair, "teach")
-        self.assertIn("2 times no voice", conclusion([heard] * 8 + [{"what": "silent"}] * 2, "normal", True)[0])
-        self.assertIn("not like your voice", line(1, {"what": "stranger", "sure": 3.0}, "easily"))
-        self.assertEqual(conclusion([heard] * 7 + [{"what": "stranger", "sure": 3.0}] * 3, "easily", True)[1:], ("warning", "teach"))
+        self.assertIn("2 times no voice", conclusion([heard] * 8 + [{"what": "silent"}] * 2, 0.5, True)[0])
+        self.assertIn("not like your voice", line(1, {"what": "stranger", "sure": 3.0}, 0.0))
+        self.assertEqual(conclusion([heard] * 7 + [{"what": "stranger", "sure": 3.0}] * 3, 0.0, True)[1:], ("warning", "teach"))
         slow = {"what": "heard", "seconds": 1.4, "sure": None}
-        self.assertEqual(conclusion([slow] * 10, "normal", False)[2], "teach")
+        self.assertEqual(conclusion([slow] * 10, 0.5, False)[2], "teach")
 
     def test_the_result_of_the_teaching_is_honest(self):
         self.assertEqual(learned_message("X", {"sentences": 4, "sentences_heard": 4, "others": 5, "others_heard": 0})[1], "ok")
@@ -71,7 +71,7 @@ class StepsTest(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / "my-voice"
         self.memory = SoundMemory(14)
         self.views, self.ended = [], []
-        self.listening = SimpleNamespace(held=False, trial=None, state=LISTENING, why="", sense="normal", call=Call("Phantom"))
+        self.listening = SimpleNamespace(held=False, trial=None, state=LISTENING, why="", strictness=SimpleNamespace(sure=0.5), call=Call("Phantom"))
         self.made = Teaching(self.folder, self.listening, self.memory, Voices, lambda: False, self.views.append, self.ended.append)
         for name, value in (("PAUSE_SECONDS", 0), ("WAIT_SECONDS", 2)):
             self.enterContext(patch.object(teaching, name, value))

@@ -229,6 +229,8 @@ This part replaces the five tabs described further below wherever they differ. T
 
 **Closed group** (`Folded`): closed at first. Its title in `strong`, and below it one quiet line that **says the present value** ("On, with words · Top centre · Locked"), amber when something is wrong. A `Show` / `Hide` button; a click on the heading works too.
 
+**The slider "How strict it is"** (`StrictnessRow`): a slider row with 12 steps, then two bars of `8 px` with the part of the whole beside them, *False starts it stops* in green and *Real calls it misses* in amber, one quiet line with what a step to each side would do, one with the rule in plain words, and one that says how small the sample is.
+
 **A list in a closed group** (`WakePanel`, "What started a request"): tabs as a filter with a list of days beside them, then rows with a thin line between: time in `strong`, a badge for what became of it (sent green, not sent amber, the rest grey), small buttons (`26 px`) on the right of the same line; below it the words over the full width, and one quiet line that says why. Ten rows at first, then *Show more*.
 
 **Warning** (`Warnings`): amber, on Home, only while it is true, always with a button that fixes it.

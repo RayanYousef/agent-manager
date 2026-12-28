@@ -5,6 +5,8 @@ import json
 import logging
 from pathlib import Path
 
+from strictness import OLD_NAMES
+
 log = logging.getLogger("settings")
 
 DEFAULTS = {
@@ -76,11 +78,10 @@ DEFAULTS = {
     "always_listening": False,  # start a request when the owner says `listen_word`, see always_listening.py
     "listen_word": "Phantom",  # the word that starts it
     "listen_in_calls": False,  # also while another program uses the microphone
-    "listen_sense": "normal",  # how sure it must be of the word it was taught, one of name_sound.SENSES
+    "listen_level": 2,  # how strictly a taught word is judged, from 1, see strictness.py
     "listen_only_me": True,  # a taught word counts only in the owner's voice, see voice_print.py
     "listen_pause": 1.5,  # seconds of silence that end a request started with the word
     "listen_cue": "yes",  # what is heard the moment the word was recognised, one of listening_cue.CHOICES
-    "listen_check": True,  # a request whose text has nothing like the word is not sent when the sound was only half sure, see calling.py
     "listen_clips": True,  # keep the two seconds of the word for the owner's list, see wake_log.py
     "talk_memory": False,  # keep the last moments of talk in memory, sent only when the owner asks, see talk_memory.py
     "talk_paused": False,  # the pause button in its card and the tray; it stays paused after a restart too
@@ -101,6 +102,8 @@ class Settings:
         self._values = dict(DEFAULTS)
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
+            if "listen_level" not in saved and saved.get("listen_sense") in OLD_NAMES:
+                saved["listen_level"] = OLD_NAMES[saved["listen_sense"]]
             for key, default in DEFAULTS.items():
                 if key in saved:
                     try:

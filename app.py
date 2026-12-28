@@ -91,6 +91,7 @@ import last_run
 import listening_cue
 import model_memory
 import speech_library
+import strictness
 import watcher
 from home_page import OUTPUT_NAMES, OutputChoice, QuickSettings, Warnings
 from look_page import LookPicker
@@ -634,7 +635,7 @@ class App:
             "speech_model": (self._sync_speech_choice, backups, warnings),
             "send_to": (self._value_programs,),
             "keep_last_sound": (self._value_problems,),
-            **dict.fromkeys(("always_listening", "listen_word", "listen_in_calls", "listen_pause", "listen_sense", "listen_only_me"), (self._apply_listening,)),
+            **dict.fromkeys(("always_listening", "listen_word", "listen_in_calls", "listen_pause", "listen_level", "listen_only_me"), (self._apply_listening,)),
             **dict.fromkeys(("talk_memory", "talk_paused", "talk_seconds"), (self._apply_talk,)),
             "steady_signs": (self._paint_small_sign,),
             **dict.fromkeys(("review_look", "review_urgent", "away_sign", "away_say", "away_minutes"), (self._waiting.apply, self._value_away)),
@@ -1038,13 +1039,14 @@ class App:
         switch(talk, "escape_stops_voice", "Escape stops the voice", "And closes the reply. Other programs do not see that Escape")
 
         listen = self._listening_card = ListeningCard(*(self._settings.get(key) for key in (
-            "always_listening", "listen_word", "listen_in_calls", "listen_pause", "listen_sense", "listen_only_me", "listen_cue")))
+            "always_listening", "listen_word", "listen_in_calls", "listen_pause", "listen_level", "listen_only_me", "listen_cue")))
         listen.coach.teach_wanted.connect(self._teach_word)
         listen.coach.test_wanted.connect(self._test_word)
         listen.coach.forget_wanted.connect(self._forget_voice)
         listen.coach.stop_wanted.connect(lambda: self._teaching.stop())
         listen.coach.again_wanted.connect(lambda: self._teaching.again())
-        listen.coach.sense_picked.connect(lambda sense: self._settings.set("listen_sense", sense))
+        listen.coach.level_picked.connect(lambda level: self._settings.set("listen_level", level))
+        listen.coach.strictness.cases = lambda: self._wakes.cases(strictness.meant)
         listen.switched.connect(lambda on: self._settings.set("always_listening", on))
         listen.calls_switched.connect(lambda on: self._settings.set("listen_in_calls", on))
         listen.only_me_switched.connect(lambda on: self._settings.set("listen_only_me", on))
@@ -1094,11 +1096,10 @@ class App:
     def _fill_wakes(self, into: Folded) -> None:
         panel = self._wake_panel = wake_page.WakePanel(
             self._wakes, lambda: self._settings.get("listen_word"), lambda record: record in self._kept_back,
-            bool(self._settings.get("listen_check")), bool(self._settings.get("listen_clips")))
+            bool(self._settings.get("listen_clips")))
         panel.marked.connect(lambda record, mark: self._wakes.set(record, mark=mark))
         panel.send_wanted.connect(self._send_kept_back)
         panel.hear_wanted.connect(self._hear_clip)
-        panel.check_switched.connect(lambda on: self._settings.set("listen_check", on))
         panel.clips_switched.connect(self._switch_clips)
         panel.forget_wanted.connect(self._forget_wakes)
         into.inside.addWidget(panel)
@@ -2713,7 +2714,8 @@ class App:
         """Something was taken for the word. Called from the listener's thread."""
         starts = heard["starts"]
         facts = {key: None if heard[key] is None else round(float(heard[key]), 2) for key in ("sure", "alike")}
-        record = self._wakes.add(wake_log.WORD, heard["sound"], over=heard["over"] or None, became=None if starts else wake_log.IGNORED, **facts)
+        record = self._wakes.add(wake_log.WORD, heard["sound"], over=heard["over"] or None, became=None if starts else wake_log.IGNORED,
+                                 why=heard["why"] or None, level=self._settings.get("listen_level"), **facts)
         if starts:
             self._wake, self._heard = record, heard
 
@@ -2726,8 +2728,8 @@ class App:
         """The word was recognised by its sound, but only half, and it is not in the text. Cohere writes the word down reliably;
         of other models that is not known. Over the own voice the word itself may be cut, so there the sound alone counts."""
         sure, over = self._heard.get("sure"), self._heard.get("over")
-        return (bool(self._settings.get("listen_check")) and sure is not None and not over and self._dictation.model.startswith("Cohere")
-                and self._listening.call.doubted(text, sure))
+        return (sure is not None and not over and self._dictation.model.startswith("Cohere")
+                and self._listening.call.doubted(text, sure, strictness.level(self._settings.get("listen_level")).written))
 
     def _keep_back(self, text: str) -> None:
         """Not sent. On the disk are only a few words of it; the whole text is in memory, in case the owner wants it sent."""
@@ -2775,6 +2777,7 @@ class App:
     def _wakes_changed(self) -> None:
         self._groups[WAKES][0].set_value(wake_page.in_short(self._wakes.day()))
         self._wake_panel.refresh()
+        self._listening_card.coach.strictness.refresh()
 
     def _word_was_said(self) -> None:
         """Called from the listener's thread. The voice stops at once, also in the middle of a word."""
@@ -2830,7 +2833,7 @@ class App:
         if listening.call.word != get("listen_word"):
             listening.call = calling.Call(get("listen_word"))
         listening.only_owner = bool(get("listen_only_me"))
-        listening.sense = get("listen_sense") if get("listen_sense") in name_sound.SENSES else "normal"
+        listening.strictness = strictness.level(get("listen_level"))
         self._use_learned()
         on = on or self._testing
         if on and not listening.on:
@@ -2859,7 +2862,7 @@ class App:
             listening.voice = voice_print.VoicePrint(folder) if known and voice_print.installed() else None
             if was_on:
                 listening.start()
-        self._listening_card.coach.show_state(word, learned, listening.sense, self._teaching.has_takes)
+        self._listening_card.coach.show_state(word, learned, self._settings.get("listen_level"), self._teaching.has_takes)
 
     def _teach_word(self) -> None:
         if self._teaching.busy or self._no_microphone:

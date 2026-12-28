@@ -394,7 +394,7 @@ class WindowTest(unittest.TestCase):
             self.app._captured("dictate_button", {"mouse": 3})
             self.app._captured("request_button", {"mouse": 5})
             self.app._captured("talk_button", {"key": 0x59, "mods": ["Ctrl", "Alt"]})
-            self.app._listening_card.coach.sense.button(0).click()
+            self.app._listening_card.coach.strictness.slider.setValue(9)
             self.app._talk_card.length.button(1).click()
             self.app._review_picker.buttons["list"].click()
             self.app._choose_microphone("")

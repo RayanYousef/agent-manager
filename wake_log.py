@@ -1,7 +1,7 @@
 """The owner's list of everything that started a request, or sounded like the word (wake_page.py shows it).
 
 One record each: when, by the word or by a button, how sure it was, how much the voice was like the owner's, which programs used
-the microphone, the program in front, what became of it, and the owner's own mark "this was not for you". With these, a rule
+the microphone, the program in front, what became of it, and the owner's own mark "this was not for you" (or a `guess`, judged from its text by an agent). With these, a rule
 against false starts can be tried on real cases (`Call.doubted` in calling.py was found that way).
 
     wakes/2026-12-28.jsonl    one file a day. A line is a record, or what became of one: {"id": ..., "became": "sent"}
@@ -36,7 +36,7 @@ MOST_TEXT = 2000
 WORD, BUTTON = "word", "button"  # what started it
 SENT, CANCELLED, NOTHING, STOPPED, IGNORED, EMPTY, SWITCHED_OFF = "sent", "cancelled", "nothing", "stopped", "ignored", "empty", "switched-off"
 RIGHT, WRONG = "for-me", "not-for-me"  # the owner's mark, seen from the assistant
-NUMBERS = ("at", "how", "sure", "alike", "over", "mic", "became", "written", "mark")  # what stays of a marked record
+NUMBERS = ("at", "how", "sure", "alike", "over", "mic", "became", "why", "level", "written", "guess", "mark")  # what stays of a marked record
 
 
 def day_of(at_ms: int) -> str:
@@ -66,6 +66,7 @@ class WakeLog:
         self._days: dict[str, dict[str, dict]] = {}  # today, and the day that was looked at last
         self._jobs: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
+        self._cases: dict[str, list[dict]] = {}  # by file, see `cases`
         self._tidied = ""  # the day old files were last looked for
 
     # ---- what happened ----
@@ -76,6 +77,7 @@ class WakeLog:
         record = {"id": uuid.uuid4().hex[:12], "at": at, "how": how, **{key: value for key, value in facts.items() if value is not None}}
         with self._lock:
             self._day(day_of(at))[record["id"]] = record
+            self._cases.pop(day_of(at), None)
         clip = sound[-MOST_CLIP_SECONDS * CLIP_RATE:] if self.keep_clips and sound is not None and len(sound) else None
         self._do(lambda: self._write_new(record, clip))
         return record["id"]
@@ -88,6 +90,7 @@ class WakeLog:
                 return
             found.update(facts)
             day = day_of(found["at"])
+            self._cases.pop(day, None)
         self._do(lambda: self._append(day, {"id": record_id, **facts}))
         self._on_change()
 
@@ -105,6 +108,19 @@ class WakeLog:
     @property
     def today(self) -> str:
         return day_of(int(self._now() * 1000))
+
+    def cases(self, known: Callable[[dict], bool | None]) -> list[dict]:
+        """The numbers of all kept records of the word of which it is `known` whether the owner called. For strictness.py.
+
+        A day is read once, and again only after something in it changed.
+        """
+        with self._lock:
+            for file in [*self._files(), self._folder / "marked.jsonl"]:
+                if file.stem not in self._cases:
+                    records = self._read_marked(file) if file.stem == "marked" else self._days.get(file.stem) or self._read(file)
+                    self._cases[file.stem] = [{key: record[key] for key in NUMBERS if key in record} for record in records.values()
+                                              if record["how"] == WORD and record.get("sure") is not None and known(record) is not None]
+            return [case for cases in self._cases.values() for case in cases]
 
     def days(self) -> list[str]:
         """Today, and every earlier day that is still kept, the newest first."""
@@ -125,6 +141,7 @@ class WakeLog:
         def work() -> None:
             with self._lock:
                 self._days.clear()
+                self._cases.clear()
             for file in [*self._files(), *self._folder.glob("clips/*.wav"), self._folder / "marked.jsonl"]:
                 file.unlink(missing_ok=True)
             self._on_change()
@@ -144,6 +161,9 @@ class WakeLog:
                     with open(self._folder / "marked.jsonl", "a", encoding="utf-8") as kept:
                         kept.writelines(json.dumps(record) + "\n" for record in marked)
                 file.unlink(missing_ok=True)
+                with self._lock:
+                    self._cases.pop(file.stem, None)
+                    self._cases.pop("marked", None)
         limit = self._now() - KEEP_DAYS * 86400
         for file in self._folder.glob("clips/*.wav"):
             if file.stat().st_mtime < limit:
@@ -182,6 +202,16 @@ class WakeLog:
             except (ValueError, KeyError, TypeError):
                 pass  # half a line: the PC went off while it was written
         return records
+
+    @staticmethod
+    def _read_marked(file: Path) -> dict[str, dict]:
+        try:
+            return dict(enumerate(json.loads(line) for line in file.read_text("utf-8").splitlines()))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            log.exception("the numbers of marked records could not be read")
+            return {}
 
     def _append(self, day: str, part: dict) -> None:
         self._folder.mkdir(parents=True, exist_ok=True)

@@ -10,6 +10,7 @@ import numpy as np
 import always_listening
 from always_listening import KEEP_SECONDS, LISTENING, OFF, PAUSED, PROBLEM, RATE, AlwaysListening, even, resampled
 from calling import Call
+import strictness
 
 
 class Voices:
@@ -197,13 +198,13 @@ class Name:
     """A taught word: sound at 0.3 is the word, everything else is not."""
 
     def __init__(self):
-        self.rest, self.forgot = np.zeros(0), 0
+        self.rest, self.forgot, self.sure = np.zeros(0), 0, 5.0
 
     def hear(self, sound):
         self.rest = np.concatenate([self.rest, sound])
         sure = []
         while len(self.rest) >= 1280:
-            sure.append(5.0 if self.rest[:1280].max() > 0.29 else -8.0)
+            sure.append(self.sure if self.rest[:1280].max() > 0.29 else -8.0)
             self.rest = self.rest[1280:]
         return sure
 
@@ -275,6 +276,17 @@ class SoundOfTheWordTest(ListenerTest):
         self.assertEqual((note["starts"], note["alike"], len(note["sound"]), self.done), (False, 0.1, 0, []))
         note, = self.noted(None)  # it is not known whose voice it is
         self.assertEqual((note["starts"], note["alike"], len(note["sound"])), (True, None, 0))
+
+    def test_a_stricter_level_starts_less_and_the_owner_can_see_what_it_missed(self):
+        for sure, alike, number, done, why in ((2.2, 0.5, 4, ["call"], [""]), (2.2, 0.5, 11, [], ["sound"]), (5.0, 0.3, 4, ["call"], [""]),
+                                               (5.0, 0.3, 9, [], ["voice"]), (1.2, 0.5, 4, [], [])):
+            self.taught()
+            notes = []
+            self.listener.name.sure, self.listener.on_heard, self.listener.strictness = sure, notes.append, strictness.level(number)
+            self.listener.voice = SimpleNamespace(ready=lambda: None, like=lambda _sound, alike=alike: alike)
+            self.hear((3, 0), (0.5, 0.1), (0.3, 0.3), (0.6, 0.1), (1, 0))
+            self.assertEqual((self.done, [note["why"] for note in notes]), (done, why), (sure, alike, number))
+            self.assertTrue(all(len(note["sound"]) and note["sound"].max() > 0.29 for note in notes))  # it may well be the owner
 
     def test_a_list_that_fails_costs_no_request(self):
         self.taught()

@@ -18,7 +18,7 @@ LEAST_LETTERS = 4  # a shorter word sounds like too many others
 MOST_LETTERS = 30
 LONG_ENOUGH = 4  # so many consonants in the same order are the word, however the vowels are written
 HARDLY_ALIKE = 0.6  # enough where the word was certainly said
-SURE_ENOUGH = 3.0  # from here on the sound alone counts, whatever was written down. Of 73 real requests 5 were written without the
+SURE_ENOUGH = 3.0  # from here on the sound alone counts, whatever was written down, on most levels of strictness.py. Of 73 real requests 5 were written without the
 # word, 4 of them with 3.4 or more. Ordinary talk without the word had 2.5 at most, but for one case (26 to 28 December 2026)
 ALIKE = 0.8  # how equal the sounds must be otherwise, 0 to 1
 
@@ -170,9 +170,9 @@ class Call:
     def _hardly_alike(self, heard: str) -> bool:
         return SequenceMatcher(None, _bones(heard), _bones(self._parts[0])).ratio() >= HARDLY_ALIKE
 
-    def doubted(self, text: str, sure: float) -> bool:
-        """Whether this was ordinary talk: the sound was only half sure (`sure`), and nobody wrote down anything like the word."""
-        return bool(_WORD.search(text)) and sure < SURE_ENOUGH and self.written(text) is None
+    def doubted(self, text: str, sure: float, enough: float = SURE_ENOUGH) -> bool:
+        """Whether this was ordinary talk: the sound was not sure `enough`, and nobody wrote down anything like the word."""
+        return bool(_WORD.search(text)) and sure < enough and self.written(text) is None
 
     def without(self, text: str, said: bool = False) -> str:
         """The request without the call: "Hey Phantom, start my timer." -> "Start my timer."

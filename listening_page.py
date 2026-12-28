@@ -54,7 +54,7 @@ class ListeningCard(Card):
     pause_moved = Signal(float)
     cue_picked = Signal(str)  # one of CHOICES
 
-    def __init__(self, on: bool, word: str, in_calls: bool, pause: float, sense: str = "normal", only_me: bool = True,
+    def __init__(self, on: bool, word: str, in_calls: bool, pause: float, level: int = 2, only_me: bool = True,
                  cue: str = "yes") -> None:
         super().__init__("Always listening")
         self.switch = SwitchRow("Listen for my word", "Say your word instead of pressing the assistant button. A silence sends it. "
@@ -96,7 +96,7 @@ class ListeningCard(Card):
         self.cue.picked.connect(lambda name: self.cue_picked.emit(next(key for key, shown in CHOICES.items() if shown == name)))
         self.body.addWidget(self.cue)
         self.body.addWidget(divider())
-        self.coach = VoiceCoach(sense)
+        self.coach = VoiceCoach(level)
         self.body.addWidget(self.coach)
         self.body.addWidget(divider())
         self.only_me = SwitchRow("Only my voice", "Other people, videos and noises that sound like your word are ignored. "

@@ -17,6 +17,7 @@ from listening_page import try_word, verdict
 from listening_sign import listening_part
 from settings import DEFAULTS
 from teaching import View
+import strictness
 import wake_log
 
 
@@ -24,7 +25,7 @@ class ListeningWindowTest(unittest.TestCase):
     setUp = WindowTest.setUp
 
     def listen(self, state=always_listening.LISTENING):
-        made = MagicMock(on=False, state=state, why="", call=Call("Phantom"), wanted=True, sense="normal")
+        made = MagicMock(on=False, state=state, why="", call=Call("Phantom"), wanted=True)
         made.name = None
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / "my-voice"
         self.app._teaching = MagicMock(folder=folder, busy=False, has_takes=False)
@@ -313,9 +314,11 @@ class ListeningWindowTest(unittest.TestCase):
         coach.stop.click()
         self.app._teaching.again.assert_called_once()
         self.app._teaching.stop.assert_called_once()
+        coach.strictness.slider.setValue(5)
+        before = self.app._settings.get("listen_level")
         coach.show_view(View("done", note="5 of 10 heard.", tries=["1.  Heard"], repair="easily"))
         coach.repair.click()
-        self.assertEqual(self.app._settings.get("listen_sense"), "easily")
+        self.assertEqual((before, self.app._settings.get("listen_level")), (5, 3))
         self.assertTrue(coach.panel.isHidden())
 
     def recorder(self):
@@ -371,7 +374,7 @@ class ListeningWindowTest(unittest.TestCase):
         self.enterContext(patch.object(voice_hub.App, "_post", side_effect=lambda work: work()))
         self.enterContext(patch.object(voice_hub.QTimer, "singleShot"))
         self.app._wakes._about_now = self.app._about_now
-        self.app._note_word({"starts": True, "sure": sure, "alike": 0.5, "over": over, "sound": np.zeros(8000, np.float32)})
+        self.app._note_word({"starts": True, "why": "", "sure": sure, "alike": 0.5, "over": over, "sound": np.zeros(8000, np.float32)})
         self.app._by_name, self.app._wake_ends = True, wake_log.CANCELLED
         self.addCleanup(self.app._wakes.written)
         return lambda: self.app._wakes.get(self.app._wake)
@@ -398,10 +401,29 @@ class ListeningWindowTest(unittest.TestCase):
             self.app._dictation.model = model or self.app._dictation.model
             self.app._on_finished(text, False)
             self.assertEqual((self.events(), record()["became"], record()["text"]), (["speech.finished"], wake_log.SENT, "What time is it?"), (sure, over, model))
-        self.app._settings.set("listen_check", False)
-        record = self.by_word(1.6)
-        self.app._on_finished("What time is it?", False)
-        self.assertEqual(record()["became"], wake_log.SENT)
+        for level, became in ((1, wake_log.SENT), (12, wake_log.STOPPED)):  # the slider moves this check too
+            self.app._settings.set("listen_level", level)
+            record = self.by_word(3.4 if level == 12 else 1.6)
+            self.app._on_finished("What time is it?", False)
+            self.assertEqual((record()["became"], record()["level"]), (became, level))
+
+    def test_the_slider_counts_with_the_owners_own_cases_and_works_at_once(self):
+        self.by_word(2.0)
+        self.app._on_finished("Phantom, what time is it?", False)
+        self.app._note_word({"starts": True, "why": "", "sure": 2.2, "alike": 0.3, "over": False, "sound": np.zeros(0, np.float32)})
+        self.app._on_finished("Phantom is what I call it", False)
+        row = self.app._listening_card.coach.strictness
+        row.slider.setValue(4)
+        row._count()
+        self.assertEqual([each.text() for each in row.numbers], ["0 of 0", "0 of 2"])
+        self.app._wakes.set(self.app._wake, mark=wake_log.WRONG)
+        row._count()
+        self.assertEqual([each.text() for each in row.numbers], ["0 of 1", "0 of 1"])
+        with patch.object(voice_hub.App, "_use_learned"):
+            row.slider.setValue(6)
+        self.assertEqual([each.text() for each in row.numbers], ["1 of 1", "0 of 1"])
+        self.assertEqual((self.app._settings.get("listen_level"), self.app._listening.strictness), (6, strictness.level(6)))
+        self.assertIn("Only 2 cases", row.note.text())
 
     def test_what_became_of_the_others(self):
         record = self.by_word(5)
@@ -417,7 +439,7 @@ class ListeningWindowTest(unittest.TestCase):
         self.assertEqual(record()["became"], wake_log.EMPTY)
         self.app._wakes.written()
         self.assertEqual((record()["mic"], record()["front"]), (["Zoom"], "notes.exe"))
-        self.app._note_word({"starts": False, "sure": 2.0, "alike": 0.1, "over": False, "sound": np.zeros(0, np.float32)})
+        self.app._note_word({"starts": False, "why": "voice", "sure": 2.0, "alike": 0.1, "over": False, "sound": np.zeros(0, np.float32)})
         self.assertEqual([each["became"] for each in self.app._wakes.day()][0], wake_log.IGNORED)
         self.assertEqual(record()["became"], wake_log.EMPTY)  # the one that runs is still the one before
 

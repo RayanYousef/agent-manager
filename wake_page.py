@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 import wake_log
 from calling import SURE_ENOUGH
+from strictness import meant
 from ui_widgets import Badge, Menu, Segments, SwitchRow, button, divider, label
 from wake_log import BUTTON, CANCELLED, EMPTY, IGNORED, NOTHING, RIGHT, SENT, STOPPED, SWITCHED_OFF, WORD, WRONG, WakeLog
 
@@ -64,7 +65,9 @@ def details(record: dict, word: str) -> str:
     else:
         parts = [f"{'Very' if sure >= SURE_ENOUGH else 'Half'} sure ({sure:.1f})"]
     if (alike := record.get("alike")) is not None:
-        parts.append(f"{'not your voice' if record.get('became') == IGNORED else 'your voice'} ({alike:.2f})")
+        parts.append(f"{'not your voice' if record.get('became') == IGNORED and record.get('why') != 'sound' else 'your voice'} ({alike:.2f})")
+    if record.get("why") == "sound":
+        parts.append("not sure enough")
     if record.get("written") is False:
         parts.append(f"“{word}” was not written down")
     if record.get("over"):
@@ -73,6 +76,8 @@ def details(record: dict, word: str) -> str:
         parts.append(f"{' and '.join(program(name) for name in record['mic'])} used the microphone")
     if record.get("front"):
         parts.append(f"{program(record['front'])} in front")
+    if record.get("guess") == WRONG and not record.get("mark"):
+        parts.append(f"judged as not for {word}")
     return "  ·  ".join(parts)
 
 
@@ -87,11 +92,10 @@ class WakePanel(QWidget):
     marked = Signal(str, object)  # the record, and RIGHT, WRONG or None
     send_wanted = Signal(str)  # one that was not sent
     hear_wanted = Signal(str)
-    check_switched = Signal(bool)
     clips_switched = Signal(bool)
     forget_wanted = Signal()
 
-    def __init__(self, wakes: WakeLog, word: Callable[[], str], can_send: Callable[[str], bool], check: bool, clips: bool) -> None:
+    def __init__(self, wakes: WakeLog, word: Callable[[], str], can_send: Callable[[str], bool], clips: bool) -> None:
         """`can_send`: whether the text of a request that was not sent is still known."""
         super().__init__()
         self._wakes, self._word, self._can_send = wakes, word, can_send
@@ -117,11 +121,6 @@ class WakePanel(QWidget):
         column.addLayout(self._place)
         self._rows = QWidget()
         self._place.addWidget(self._rows)
-        column.addWidget(divider())
-        self.check = SwitchRow("Do not send what has no word in it", "The sound was only half sure, and your word is not in the written text: then it was "
-                               "ordinary talk. It stays in this list, and “Send it” still sends it", check, below=True)
-        self.check.toggled.connect(self.check_switched)
-        column.addWidget(self.check)
         column.addWidget(divider())
         self.clips = SwitchRow("Keep the sound of the word", f"Two seconds, only in your voice, to find the cause. Only on this PC, deleted after "
                                f"{wake_log.KEEP_DAYS} days. Off deletes them now", clips, below=True)
@@ -244,10 +243,8 @@ class WakePanel(QWidget):
         if mark:
             made.append(label(f"You said: {'it was' if mark == RIGHT else 'not'} for {self._word()}", "quiet"))
             add("Undo", "Take the mark back", lambda: self.marked.emit(which, None), "link")
-        elif record["how"] == WORD and became == SENT:
-            add(f"Not for {self._word()}", "This request was not meant for the assistant", lambda: self.marked.emit(which, WRONG))
-        elif record["how"] == WORD and became in (STOPPED, IGNORED):
+        elif record["how"] == WORD and (meant(record) is False or became == IGNORED):  # the button always says the opposite of what counts now
             add(f"It was for {self._word()}", "This was meant for the assistant", lambda: self.marked.emit(which, RIGHT))
         elif record["how"] == WORD:
-            add(f"Not for {self._word()}", "I did not call the assistant", lambda: self.marked.emit(which, WRONG))
+            add(f"Not for {self._word()}", "This was not meant for the assistant", lambda: self.marked.emit(which, WRONG))
         return made

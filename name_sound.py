@@ -42,7 +42,7 @@ TONES_SEEN = 76  # of 10 ms: what one step of the embedding hears
 SIZE = 96
 STEPS_SEEN = 8  # so many of them are looked at together: 1.3 s
 NETWORKS = 5  # their mean is much steadier than one: fewer false starts, and more tries heard
-SENSES = {"easily": 0.0, "normal": 0.5, "strictly": 1.5}  # how sure it must be, two times in a row (`steady`)
+SURE = 0.5  # what a new teaching is tried with. What the owner chose is in strictness.py
 START_SECONDS, ANSWER_SECONDS, TEACH_SECONDS = 30, 5, 400
 ALONE, SENTENCE, OTHER = "alone", "sentence", "other"  # a take: the word, the word in a sentence, talk without it
 
@@ -420,7 +420,7 @@ def learn(takes: list[tuple[str, np.ndarray]], models: Numbers, talk_rows: np.nd
     # A part of the takes is kept back, to see whether it also knows what it has not learned.
     nothing = np.zeros((0, right.shape[1]), np.float32)
     draft = train_all(right, talk_rows, nothing, chance)
-    limit = SENSES["normal"]
+    limit = SURE
     found, heard = [], 0
     for sound in sentences:
         numbers = models.of(sound)

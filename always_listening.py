@@ -27,11 +27,12 @@ import numpy as np
 import cohere
 from calling import Call
 from listening_cue import ListeningCue
-from name_sound import SENSES, NameEar, edges
+from name_sound import NameEar, edges
 from own_voice import OwnVoice
 from pc_sound import PcSound
 from sound_memory import SoundMemory
 from speech_library import sherpa_onnx
+from strictness import NOTED_FROM, level
 from voice_print import LIKE, SECONDS, VoicePrint
 
 log = logging.getLogger("always-listening")
@@ -59,7 +60,7 @@ TRY_AGAIN_SECONDS = 30  # after the model failed
 NAME_STEP = 1280  # samples: how often the taught way says how sure it is
 ALONE_SECONDS = 1.9  # "يا فانتوم" with the part before it is shorter than that: then only the name was said
 SENTENCE_SECONDS = 6  # what was said before the word in the same breath belongs to the request, up to so much
-OVER_VOICE = "strictly"  # so sure it must be at least while Voice Hub speaks; that costs hardly a call
+OVER_VOICE = 1.5  # so sure it must be at least while Voice Hub speaks; that costs hardly a call
 NAME_SECONDS = 0.9  # a request in the middle of a reply begins so long before the end of the word
 REQUEST_VOICE_SECONDS = 0.45  # so much voice after the word is the request, not the end of the word or the start tone
 CLIP_SECONDS = 2.0  # what `on_heard` gets of the word: what the networks looked at, and a little before it
@@ -164,7 +165,7 @@ class AlwaysListening:
         self.name: NameEar | None = None  # knows the sound of the word, once it was taught. Set before `start`
         self.voice: VoicePrint | None = None  # knows the owner's voice, once it was taught
         self.only_owner = True  # the word counts only in that voice
-        self.sense = "normal"  # how sure it must be, one of SENSES
+        self.strictness = level(2)  # what the owner chose, see strictness.py. It counts from the next word on
         self.on_heard: Callable[[dict], None] = lambda heard: None  # each time something was taken for the word, see `_tell_heard`
         self.trial: Callable[[dict], None] | None = None  # while the owner tries the word: told about each try, and nothing is started
         self.held = False  # deaf, while the owner teaches the word
@@ -240,6 +241,7 @@ class AlwaysListening:
         self._own_loudness = 0.0  # of the owner in this request
         self._most_sure = -99.0  # of the taught way, since somebody began to speak
         self._alike: float | None = None  # how much the word was like the owner's voice, when it was not enough
+        self._near: tuple[float, int] | None = None  # nearly the word, but not sure enough: how sure, and where it ended
         self._was_alike: float | None = None  # the same for the newest word, enough or not
         self._read_as = ""  # only in a trial: the words of this try
         self._reported = False  # this try is told already
@@ -423,9 +425,15 @@ class AlwaysListening:
         self._last_sure = sure
         for at, value in enumerate(sure):
             self._most_sure = max(self._most_sure, value)
-            if value <= SENSES[self.sense] or not self.on:
+            if value <= self.strictness.sure or not self.on:
+                if value > NOTED_FROM and not self._over_voice and self._alike is None:
+                    if self._near is None or value > self._near[0]:
+                        self._near = value, now - self._name_rest + (at + 1) * NAME_STEP
+                elif self._near is not None:
+                    self._note_near()  # it became no word after that
                 continue
-            if self._over_voice and (value <= SENSES[OVER_VOICE] or not self._own.somebody_spoke):
+            self._near = None
+            if self._over_voice and (value <= OVER_VOICE or not self._own.somebody_spoke):
                 continue  # a rest of the own voice
             ended = now - self._name_rest + (at + 1) * NAME_STEP
             if not self._owner_said_it(ended, value):
@@ -481,24 +489,39 @@ class AlwaysListening:
             self.voice = None
             return True
         self._was_alike = alike
-        if alike >= LIKE:
+        if alike >= self.strictness.alike:
             log.info("it is the owner's voice (%.2f)", alike)
             return True
         if self._alike is None:
             log.info("ignored: it sounded like the word (how sure: %.1f), but not like the owner's voice (%.2f)", sure, alike)
             if self.trial is None:
-                self._tell_heard(False, sure, ended)
+                self._tell_heard(False, sure, ended, "voice")
         self._alike = max(alike, self._alike if self._alike is not None else -1.0)
         return False
 
-    def _tell_heard(self, starts: bool, sure: float | None, ended: int | None) -> None:
-        """For the owner's list. The sound is only the word, and only in the owner's voice: of other people nothing is kept."""
+    def _note_near(self) -> None:
+        """Nearly the word: it starts nothing, but the owner can see that a call was missed, and what a stricter level costs."""
+        (sure, ended), self._near = self._near, None
+        if self.trial is not None or self.voice is None or not self.only_owner:
+            return
+        sound, end = self._sound_from(max(0, ended - int(max(SECONDS) * RATE)))
+        try:
+            self._was_alike = self.voice.like(sound[:len(sound) - (end - ended)])
+        except Exception:
+            log.exception("the voice could not be compared")
+            return
+        log.info("ignored: it sounded like the word, but not surely enough (how sure: %.1f, the owner's voice: %.2f)", sure, self._was_alike)
+        self._tell_heard(False, sure, ended, "sound")
+
+    def _tell_heard(self, starts: bool, sure: float | None, ended: int | None, why: str = "") -> None:
+        """For the owner's list. The sound is only the word, and only in the owner's voice: of other people nothing is kept.
+        `why` nothing was started: the "voice" was not the owner's, or the "sound" was not sure enough."""
         sound = np.zeros(0, dtype=np.float32)
-        if starts and ended is not None and self._was_alike is not None:
+        if ended is not None and self._was_alike is not None and self._was_alike >= LIKE:
             sound, end = self._sound_from(max(0, ended - int(CLIP_SECONDS * RATE)))
             sound = sound[:len(sound) - (end - ended)].copy()
         try:
-            self.on_heard({"starts": starts, "sure": sure, "alike": self._was_alike, "over": self._over_voice, "sound": sound})
+            self.on_heard({"starts": starts, "why": why, "sure": sure, "alike": self._was_alike, "over": self._over_voice, "sound": sound})
         except Exception:  # a list that cannot be written must not cost a request
             log.exception("the word could not be noted")
 
@@ -519,7 +542,7 @@ class AlwaysListening:
             voices.reset()
         if self.name is not None and not self._name_fresh:
             self.name.forget()
-        self._name_rest, self._name_fresh, self._last_sure = 0, True, []
+        self._name_rest, self._name_fresh, self._last_sure, self._near = 0, True, [], None
         self._rest = self._rest[:0]
         self._from = self._seen
 
