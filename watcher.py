@@ -294,9 +294,9 @@ class Watcher:
         if self.error:
             return (f"{APP_NAME} is closed and cannot start, because there is an error in its program code. "
                     f"I tried {MOST} times.\n\n{self.error}\n\nAsk for this error to be repaired. "
-                    "Then open it from the Start menu. There it still has its first name, Voice Hub.")
+                    "Then open it from the Start menu.")
         return (f"{APP_NAME} is closed. It ended by itself again and again, and I started it {MOST} times in "
-                f"{WITHIN // 60} minutes, so I stopped trying.\n\nYou can open it from the Start menu, as Voice Hub, its first name. If it closes again, "
+                f"{WITHIN // 60} minutes, so I stopped trying.\n\nYou can open it from the Start menu. If it closes again, "
                 "ask for it to be looked at: the reason is in its log.")
 
 

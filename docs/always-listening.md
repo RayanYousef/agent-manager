@@ -60,7 +60,7 @@ Some numbers are a range, such as "16 to 20 of 27". A request starts at the firs
 
 ### When a request is held back
 
-If your word is not in the written text, the request may have been ordinary talk. Then Voice Hub says at once: "I didn't send that. Say, send it, or click the sign." You can answer in four ways:
+If your word is not in the written text, the request may have been ordinary talk. Then Agent Manager says at once: "I didn't send that. Say, send it, or click the sign." You can answer in four ways:
 
 - Say **"send it"** (or "ابعتها") within 25 seconds, without your word. Only these words count. Anything else you say is read on this PC and forgotten.
 - Say **"Phantom, send it"**, or say it with the talk button, within 2 minutes and before another request.
