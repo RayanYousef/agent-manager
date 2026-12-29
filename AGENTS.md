@@ -62,6 +62,8 @@ Settings per speech model (Models → Speech to text, the Settings button of a m
 
 **Processor or graphics card** (Models, the settings of a model, Runs on; `runs_on`): each `LocalModel` says where it can run and what it needs there. Every load of a model that can use both goes through `ModelMemory.load_on`, which makes room, and falls back to the processor when there is none or the card fails; `tick` moves a model after a new choice, and back to the card when there is room again. The defaults are where each model always ran; the owner decided on 25 December 2026 that the processor stays the default, so do not change them. The names of the two Whisper models say "graphics card" and are also their saved names: `name_and_note` in model_settings.py leaves that part out, because the line below says where a model really is. `sherpa_onnx` is imported only from [speech_library.py](./speech_library.py), which takes the copy in `engines/sherpa-onnx-gpu` when it is there. That copy is the installed library on Microsoft's GPU build of the same ONNX Runtime. Never use the ready-made `+cuda` package: Kokoro sounds different with it. See [docs/models.md](./docs/models.md#processor-or-graphics-card).
 
+**TinyASR** ([tinyasr.py](./tinyasr.py)) has three entries in the list and one engine: both languages, only Arabic, only English. Arabic and English are two models, so each sentence gets the text of one of them; `choose` decides, and its limits come from 330 recordings. A mixed sentence comes out in Arabic letters. Its helper process works like Cohere's (`SpeechHelper` in cohere.py) and uses only the standard library, so it stays at 165 MB. `_ordinary_talk` in app.py does not apply to it. Numbers: [docs/models.md](./docs/models.md#tinyasr).
+
 **The Cohere models** ([cohere.py](./cohere.py)) run in a helper process each, over its input and output. An answer that says `refused` is about one sound: the next model of `speech_chain` hears that sentence and the model stays. Anything else ends the helper. `Transcriber.resting` then holds the reason: no sentence waits for a model that cannot be loaded, the fallback takes over at once, the Home page says so, and `load_early` tries again at a recording at least a minute later. At the start the owner can speak before the model is loaded; the first sentence waits for it. Their second place is `BUILT_IN`, not the processor (`LocalModel.other`): on the processor they are unusable. Nano is on the card by default because the reply after a recording was 0.3 to 0.5 s later on the built-in graphics.
 
 **The pause that ends a sentence** is 1 second for every model (`pause_seconds`, decided by the owner on 25 December 2026). Do not shorten it for speed: stopping a recording never waits for it (`finish` flushes the detector). A slow model guesses less often while the owner speaks (`PREVIEW_SHARE` in dictation.py).
@@ -161,7 +163,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | `running.json` | Exists from the start until Quit. Still there without a reason at the next start: the app was killed or crashed. See [last_run.py](./last_run.py). |
 | `start-error.txt` | What the last start by the watcher wrote when it failed, such as a code error. |
 | `crash.log` | Written when Windows kills the app: the line each thread was running. Lines with code `0x8001010e` and no crash after them are harmless noise. |
-| `omnivoice.log`, `pocket-tts.log`, `cohere.log` | Output of the OmniVoice, Pocket TTS and Cohere helper processes. |
+| `omnivoice.log`, `pocket-tts.log`, `cohere.log`, `tinyasr.log` | Output of the OmniVoice, Pocket TTS, Cohere and TinyASR helper processes. |
 | `volume-state.json` | Exists only while other programs are turned down for the voice. Used to put their volumes back after a crash. |
 | `sound-state.json` | Exists only while sound is muted for a recording. Used to restore sound after a crash. |
 
@@ -176,7 +178,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | [watcher.py](./watcher.py) | Starts the app again when it ended without Quit. Also the locks that prevent two copies, and starting a program through Explorer. |
 | [last_run.py](./last_run.py) | Says in the log how the run before ended and who started this one. |
 | [dictation.py](./dictation.py) | Records the microphone and types the text. |
-| [transcriber.py](./transcriber.py) | Speech to text: Silero voice detection plus the speech model the owner picked (SenseVoice, Parakeet, Cohere Transcribe, Whisper or Whisper Egyptian, listed in `SPEECH_MODELS`). Whisper runs in a helper program, `engines/whisper-cpp/Release/whisper-server.exe`, on the graphics card; it takes about 2 seconds per sentence, has no live guess, logs to `whisper.log`, and does not fit on a 4 GB card beside OmniVoice. A sentence ends at a pause; 2 minutes is only a safety cut. |
+| [transcriber.py](./transcriber.py) | Speech to text: Silero voice detection plus the speech model the owner picked (SenseVoice, Parakeet, Cohere Transcribe, TinyASR, Whisper or Whisper Egyptian, listed in `SPEECH_MODELS`). Whisper runs in a helper program, `engines/whisper-cpp/Release/whisper-server.exe`, on the graphics card; it takes about 2 seconds per sentence, has no live guess, logs to `whisper.log`, and does not fit on a 4 GB card beside OmniVoice. A sentence ends at a pause; 2 minutes is only a safety cut. |
 | [always_listening.py](./always_listening.py), [calling.py](./calling.py) | Always listening: when a request starts and ends by itself, and whether something was said to the assistant. |
 | [own_voice.py](./own_voice.py), [voice_print.py](./voice_print.py) | Taking Voice Hub's own voice out of the microphone's sound, and telling the owner's voice from others. |
 | [listening_cue.py](./listening_cue.py) | The "Yes?" or tone when the word was recognised, and taking it out of the recording. |
@@ -187,6 +189,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | [talk_memory.py](./talk_memory.py), [talk_asking.py](./talk_asking.py), [talk_request.py](./talk_request.py) | Talk memory: keeping, forgetting and writing it down; the way from the owner's asking to the event; whether a request asks for it. |
 | [pc_sound.py](./pc_sound.py), [session_watch.py](./session_watch.py), [talk_page.py](./talk_page.py) | The PC's own sound (with its helper process), noticing lock and sleep, and the card on the Talking page. |
 | [cohere.py](./cohere.py) | The Cohere speech models: the helper process that runs them, and the app's side of it. |
+| [tinyasr.py](./tinyasr.py) | The same for TinyASR, with the choice between its Arabic and its English model. |
 | [assistant_window.py](./assistant_window.py), [assistant_board.py](./assistant_board.py) | The assistant window, and what it knows. |
 | [window_looks.py](./window_looks.py), [look_page.py](./look_page.py) | The four looks of the small assistant view with their small parts, and the choice between them on the Replies page. |
 | [waiting.py](./waiting.py) | Puts the next six together, and decides when a window may open by itself. The rules are at its top. |
@@ -215,7 +218,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 | [remote_control.py](./remote_control.py) | The settings and models part of the web API. |
 | [arabic_numbers.py](./arabic_numbers.py) | Numbers and times in an Arabic text as Egyptian words, because the Arabic voice cannot read digits. |
 | [tools/convert_whisper.py](./tools/convert_whisper.py) | Makes a whisper.cpp model file from a retrained Whisper turbo. Used once per model, not by the app. |
-| [tools/get_voices.py](./tools/get_voices.py), [tools/get_tiny_voca.py](./tools/get_tiny_voca.py), [tools/get_cohere.py](./tools/get_cohere.py), [tools/get_graphics_library.py](./tools/get_graphics_library.py) | Install Phonon and Pocket TTS, the Egyptian voices, the Cohere speech models, and the speech library for the graphics card. Used once, not by the app. |
+| [tools/get_voices.py](./tools/get_voices.py), [tools/get_tiny_voca.py](./tools/get_tiny_voca.py), [tools/get_cohere.py](./tools/get_cohere.py), [tools/get_tinyasr.py](./tools/get_tinyasr.py), [tools/get_graphics_library.py](./tools/get_graphics_library.py) | Install Phonon and Pocket TTS, the Egyptian voices, the Cohere speech models, TinyASR, and the speech library for the graphics card. Used once, not by the app. |
 | [speak_server.py](./speak_server.py) | The local web API. |
 | [events.py](./events.py) | Outgoing events: the live stream and delivery to an address. |
 | [quiet.py](./quiet.py) | Pauses media and mutes sound, and restores them. |
@@ -256,7 +259,7 @@ All in `%LOCALAPPDATA%\voice-hub\`:
 
 ## Known limits
 
-- Hearing is set to English until the owner picks another language in the settings of a model. Whisper Egyptian starts on Arabic. Whisper and Groq know Arabic too; SenseVoice and Parakeet do not. The Cohere models know Arabic; the large one is much better at it.
+- Hearing is set to English until the owner picks another language in the settings of a model. Whisper Egyptian starts on Arabic. Whisper and Groq know Arabic too; SenseVoice and Parakeet do not. The Cohere models know Arabic; the large one is much better at it. TinyASR knows both languages, but one per sentence.
 - The talk shortcuts are settings (`dictate_button`, `request_button`, and `talk_button` for the talk memory; Talking, see [shortcuts.py](./shortcuts.py)). Defaults: Mouse 5 dictates, Mouse 4 sends a request. A shortcut button or key no longer reaches other programs while the app runs. Whatever the buttons are, `speech.finished` keeps `shortcut: "dictate"` or `"assistant"`. `GET /settings/shortcuts` returns them in words.
 - Typing does not reach windows that run as administrator.
 - Every program has the same key, so the review window cannot prove which program sent a request. It shows the name the program gives.

@@ -191,7 +191,7 @@ The local models on this PC. Groq and the Windows voices are not listed: they ta
 }
 ```
 
-- `model`: `kokoro`, `phonon`, `pocket-2m`, `pocket-7m`, `pocket-18m`, `pocket`, `supertonic`, `tiny-voca`, `omnivoice` (job `voice`), `sensevoice`, `parakeet-tdt-v2`, `cohere-nano`, `cohere-large`, `whisper-large-v3-turbo`, `whisper-turbo-egyptian` (job `speech`). Only installed ones are there.
+- `model`: `kokoro`, `phonon`, `pocket-2m`, `pocket-7m`, `pocket-18m`, `pocket`, `supertonic`, `tiny-voca`, `omnivoice` (job `voice`), `sensevoice`, `parakeet-tdt-v2`, `cohere-nano`, `cohere-large`, `tinyasr`, `tinyasr-arabic`, `tinyasr-english`, `whisper-large-v3-turbo`, `whisper-turbo-egyptian` (job `speech`). Only installed ones are there.
 - `state`: `loaded`, `loading`, `not_loaded` or `failed`. `message` says why it failed, for example that the graphics card has no room.
 - `runs_on` is where it is now, or would be; `chosen_place` is where the owner wants it. When they differ, `place_message` says why. `place_note` says what the choice means for this model.
 - The keys are in this order on purpose: the model of a voice is the first key its name starts with.

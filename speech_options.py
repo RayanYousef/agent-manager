@@ -208,6 +208,18 @@ COHERE_OPTIONS = (
 # The same options, but this model is there for Arabic and for both languages in one sentence.
 COHERE_LARGE_OPTIONS = (replace(COHERE_OPTIONS[0], default=AUTO, note="Automatic takes Arabic, English, and both in one sentence."),
                         *COHERE_OPTIONS[1:])
+TINY_DIALECTS = (
+    ("ar-EG", "Egyptian"), ("ar", "Modern Standard"), ("ar-Gulf", "Gulf"), ("ar-Levantine", "Levantine"), ("ar-IQ", "Iraqi"),
+    ("ar-MA", "Moroccan"), ("ar-DZ", "Algerian"), ("ar-TN", "Tunisian"), ("ar-LY", "Libyan"), ("ar-SD", "Sudanese"),
+    ("ar-YE", "Yemeni"), ("ar-MR", "Mauritanian"),
+)
+_tiny_words = Option("words", "Extra words for this model",
+                     "Names it should spell your way. For Arabic sentences write them in Arabic letters, for English ones in English letters.",
+                     "", hint=WORDS_HINT)
+_tiny_dialect = Option("dialect", "Arabic you speak", "The dialect it expects. No cost.", "ar-EG", choices=TINY_DIALECTS)
+TINY_OPTIONS = TINY_ARABIC_OPTIONS = (_tiny_dialect, _tiny_words, *LISTENING_OPTIONS, threads_option(2))
+TINY_ENGLISH_OPTIONS = (replace(_tiny_words, note="Names and terms it should spell your way, in English letters. No cost."),
+                        *LISTENING_OPTIONS, threads_option(2))
 GROQ_OPTIONS = (
     Option("language", "Language you speak",
            "Pick Arabic for Arabic with some English words. Automatic lets Groq find out by itself.",

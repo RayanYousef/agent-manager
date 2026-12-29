@@ -101,6 +101,9 @@ MODELS = {model.key: model for model in (
                place_note="10 seconds of speech take 0.2 seconds on the graphics card, and half a second on the built-in graphics."),
     LocalModel("cohere-large", "Cohere Transcribe large", SPEECH, 500, 1750, elsewhere=(2300, 0), other=BUILT_IN,
                place_note="10 seconds of speech take 0.6 seconds on the graphics card, and 1.4 seconds on the built-in graphics."),
+    LocalModel("tinyasr-arabic", "TinyASR Arabic", SPEECH, 90, place_note=ONLY_PROCESSOR),
+    LocalModel("tinyasr-english", "TinyASR English", SPEECH, 75, place_note=ONLY_PROCESSOR),
+    LocalModel("tinyasr", "TinyASR", SPEECH, 165, place_note=ONLY_PROCESSOR),
     LocalModel("whisper-large-v3-turbo", "Whisper large v3 turbo", SPEECH, 420, 1850, elsewhere=(1500, 0), place_note=WHISPER_PLACES),
     LocalModel("whisper-turbo-egyptian", "Whisper Egyptian", SPEECH, 420, 1850, elsewhere=(1500, 0), place_note=WHISPER_PLACES),
 )}

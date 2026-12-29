@@ -18,6 +18,7 @@ engines/sherpa-onnx-gpu/
 engines/transcribe-cpp/
 engines/name-sound/
 engines/tiny-voca/
+engines/tinyasr/
 
 # Generated test sounds
 tests/voice-samples/

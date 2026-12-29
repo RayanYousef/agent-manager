@@ -5,7 +5,7 @@
 It is a copy of the installed sherpa-onnx on top of Microsoft's own build of the same ONNX Runtime version. The
 ready-made GPU build of sherpa-onnx 1.13.8 is not used: it comes from other source code, and Kokoro sounds different
 with it (it cuts sentences at commas). NVIDIA's files come from OmniVoice's environment. The download is 454 MB,
-about 300 MB stay. Restart Voice Hub afterwards. To go back, delete the folder.
+about 300 MB stay. Restart Agent Manager afterwards. To go back, delete the folder.
 """
 from __future__ import annotations
 

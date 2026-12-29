@@ -5,7 +5,7 @@
 
 Versions are fixed, so a later change by a maker does not change what is installed here. Files that are there
 and right are not downloaded again. No account is needed: Pocket TTS comes from its open copy, which cannot
-copy a voice. Restart Voice Hub afterwards.
+copy a voice. Restart Agent Manager afterwards.
 
 The other Phonon models (4.5m, 6.8m, 13.3m, 40m and other languages) are not here: their makers ask everybody to
 accept terms (no commercial use) with their own Hugging Face account first.

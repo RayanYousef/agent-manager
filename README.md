@@ -220,7 +220,7 @@ To *give* an agent orders with your voice, something has to pass your request on
 
 - Windows only, and no installer yet. The plan is in [docs/sharing-plan.md](docs/sharing-plan.md).
 - It was built for one person and tested on few PCs. Expect rough edges, and please [report them](https://github.com/RayanYousef/agent-manager/issues).
-- The window is in English. Which languages it hears depends on the model. SenseVoice and Parakeet do not know Arabic; Cohere Transcribe and Whisper do.
+- The window is in English. Which languages it hears depends on the model. SenseVoice and Parakeet do not know Arabic; Cohere Transcribe, TinyASR and Whisper do.
 - It cannot type into programs that run as administrator.
 - Speech models make mistakes, above all with names, noise and accents. A better model or *Words to expect* helps.
 - An answer in the review window does nothing by itself: what happens next is up to the agent that asked.

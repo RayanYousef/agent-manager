@@ -3,7 +3,7 @@
     uv run python tools/get_tiny_voca.py
 
 It downloads about 110 MB, 95 MB stay, and it takes five to ten minutes. No account and no accepting of terms is needed.
-Versions are fixed, so a later change by the maker does not change what is installed. Restart Voice Hub afterwards.
+Versions are fixed, so a later change by the maker does not change what is installed. Restart Agent Manager afterwards.
 
 The voice needs its maker's own version of espeak-ng, which exists only as source code: that needs the free Visual Studio
 Build Tools with "Desktop development with C++". Model and Python code: Apache-2.0. espeak-ng: GPL-3.0, it stays a library

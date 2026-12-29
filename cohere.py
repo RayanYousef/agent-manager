@@ -60,25 +60,25 @@ def installed() -> bool:
     return (NATIVE / "transcribe.dll").is_file()
 
 
-class CohereHelper:
-    """Holds one model in a helper process. `recognize` is called from one thread at a time."""
+class SpeechHelper:
+    """Holds one speech model in a helper process. It is asked from one thread at a time. TinyASR (tinyasr.py) uses it too."""
 
-    def __init__(self, model: Path, device: str) -> None:
+    title, log_name = "", ""
+
+    def _start(self, program: Path, *arguments: str) -> None:
         from transcriber import _stop_with_app, app_folder  # here, because that module imports this one
 
-        if not installed():
-            raise FileNotFoundError(f"The program for the Cohere models is missing: {NATIVE}")
-        self._log = open(app_folder() / "cohere.log", "a", encoding="utf-8", errors="replace")
+        self._log = open(app_folder() / self.log_name, "a", encoding="utf-8", errors="replace")
         if self._log.tell() > 1_000_000:
             self._log.truncate(0)
         self._answers: queue.Queue = queue.Queue()
         # python.exe beside the app's own pythonw.exe: the helper needs its input and output.
         python = Path(sys.executable).with_name("python.exe")
         self._process = subprocess.Popen(
-            [str(python), "-X", "utf8", str(PROGRAM), str(model), device],
+            [str(python), "-X", "utf8", str(program), *arguments],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log, creationflags=subprocess.CREATE_NO_WINDOW)
         _stop_with_app(self._process)
-        threading.Thread(target=self._read, name="cohere-answers", daemon=True).start()
+        threading.Thread(target=self._read, name="speech-answers", daemon=True).start()
         try:
             self.about = self._answer(LOAD_SECONDS)
         except Exception:
@@ -100,10 +100,10 @@ class CohereHelper:
             answer = self._answers.get(timeout=seconds)
         except queue.Empty:
             self.close()  # a late answer must never be taken for the next sentence
-            raise TimeoutError(f"the Cohere model did not answer within {seconds:.0f} seconds") from None
+            raise TimeoutError(f"{self.title} did not answer within {seconds:.0f} seconds") from None
         if answer is None:
             self.close()
-            raise OSError("the program of the Cohere model stopped, see cohere.log")
+            raise OSError(f"the program of {self.title} stopped, see {self.log_name}")
         if "refused" in answer:
             raise Refused(answer["refused"])
         if "error" in answer:
@@ -111,16 +111,15 @@ class CohereHelper:
             raise RuntimeError(answer["error"])
         return answer
 
-    def recognize(self, samples, values: dict) -> str:
-        """`samples` is float32, 16 kHz, mono. `values` are the settings of the model (COHERE_OPTIONS)."""
+    def _hear(self, samples, **request) -> str:
+        """`samples` is float32, 16 kHz, mono."""
         try:
-            self._process.stdin.write(json.dumps({"samples": len(samples), "language": values["language"]}).encode() + b"\n" + samples.tobytes())
+            self._process.stdin.write(json.dumps({"samples": len(samples), **request}).encode() + b"\n" + samples.tobytes())
             self._process.stdin.flush()
         except (OSError, ValueError):  # gone, or closed after trouble
             self.close()
-            raise OSError("the program of the Cohere model stopped, see cohere.log") from None
-        text = " ".join(self._answer(SPARE_SECONDS + len(samples) / 16000)["text"].split())
-        return without_fillers(text, values["language"]) if values["no_fillers"] else text
+            raise OSError(f"the program of {self.title} stopped, see {self.log_name}") from None
+        return " ".join(self._answer(SPARE_SECONDS + len(samples) / 16000)["text"].split())
 
     def close(self) -> None:
         try:
@@ -130,6 +129,20 @@ class CohereHelper:
         except Exception:
             pass
         self._log.close()
+
+
+class CohereHelper(SpeechHelper):
+    title, log_name = "the Cohere model", "cohere.log"
+
+    def __init__(self, model: Path, device: str) -> None:
+        if not installed():
+            raise FileNotFoundError(f"The program for the Cohere models is missing: {NATIVE}")
+        self._start(PROGRAM, str(model), device)
+
+    def recognize(self, samples, values: dict) -> str:
+        """`values` are the settings of the model (COHERE_OPTIONS)."""
+        text = self._hear(samples, language=values["language"])
+        return without_fillers(text, values["language"]) if values["no_fillers"] else text
 
 
 # ---- the helper process ----

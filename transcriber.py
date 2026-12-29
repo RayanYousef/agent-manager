@@ -30,10 +30,12 @@ import numpy as np
 import cohere
 import groq
 import speech_options
+import tinyasr
 from assistant_board import expected
 from model_memory import AUTO, BUILT_IN, CARD, MODELS, ModelMemory
 from speech_library import provider, sherpa_onnx
-from speech_options import COHERE_LARGE_OPTIONS, COHERE_OPTIONS, EGYPTIAN_OPTIONS, GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS, WHISPER_OPTIONS, Option
+from speech_options import (COHERE_LARGE_OPTIONS, COHERE_OPTIONS, EGYPTIAN_OPTIONS, GROQ_OPTIONS, PARAKEET_OPTIONS, SENSE_OPTIONS,
+                            TINY_ARABIC_OPTIONS, TINY_ENGLISH_OPTIONS, TINY_OPTIONS, WHISPER_OPTIONS, Option)
 
 SAMPLE_RATE = 16000
 MAX_SENTENCE_SECONDS = 120
@@ -58,6 +60,9 @@ WHISPER = "Whisper large v3 turbo (slow, uses the graphics card)"
 WHISPER_EGYPTIAN = "Whisper Egyptian (Arabic with English, graphics card)"
 COHERE_NANO = "Cohere Transcribe Nano (accented English)"
 COHERE_LARGE = "Cohere Transcribe large (Arabic or mixed with English)"
+TINY = "TinyASR (Arabic and English)"
+TINY_ARABIC = "TinyASR Arabic (Arabic only)"
+TINY_ENGLISH = "TinyASR English (English only)"
 
 
 @dataclass(frozen=True)
@@ -65,7 +70,7 @@ class SpeechModel:
     """Everything the app knows about one speech model. The window shows `note` and `options`."""
 
     key: str  # its name in settings.json; it never changes, also when the name shown does
-    engine: str  # what runs it: "sense-voice", "parakeet", "whisper" or "cohere" (each with a helper program), or "groq"
+    engine: str  # what runs it: "sense-voice", "parakeet", "whisper", "cohere" or "tinyasr" (each with a helper program), or "groq"
     folder: str = ""
     files: tuple[str, ...] = ()
     options: tuple[Option, ...] = ()
@@ -90,6 +95,19 @@ SPEECH_MODELS = {
         "cohere-large", "cohere", "cohere-transcribe-2", ("cohere-transcribe-2.0-Q5_K_M.gguf",), COHERE_LARGE_OPTIONS,
         "The best one here for Arabic, and for Arabic and English in one sentence. It cannot be given words to expect.",
         "Takes about 1.7 GB of the graphics card while it is chosen, and about a second for 10 seconds of speech."),
+    TINY: SpeechModel(
+        "tinyasr", "tinyasr", "tinyasr", tinyasr.FILES[tinyasr.BOTH], TINY_OPTIONS,
+        "Very light. It finds out by itself whether a sentence is Arabic or English. In a sentence with both it writes the English "
+        "words in Arabic letters, and it makes more mistakes than Cohere large.",
+        "Takes no graphics card, and less than a second for 10 seconds of speech."),
+    TINY_ARABIC: SpeechModel(
+        "tinyasr-arabic", "tinyasr", "tinyasr", tinyasr.FILES[tinyasr.ARABIC], TINY_ARABIC_OPTIONS,
+        "Very light. It writes English words in Arabic letters, and an English sentence is mostly lost.",
+        "Takes no graphics card, and less than half a second for 10 seconds of speech."),
+    TINY_ENGLISH: SpeechModel(
+        "tinyasr-english", "tinyasr", "tinyasr", tinyasr.FILES[tinyasr.ENGLISH], TINY_ENGLISH_OPTIONS,
+        "Very light. It does not know Arabic: an Arabic sentence is mostly lost.",
+        "Takes no graphics card, and less than half a second for 10 seconds of speech."),
     WHISPER: SpeechModel(
         "whisper-large-v3-turbo", "whisper", "whisper-large-v3-turbo", ("ggml-large-v3-turbo.bin",), WHISPER_OPTIONS,
         "It has the most settings. All of them work without loading it again."),
@@ -117,6 +135,7 @@ def speech_models() -> list[str]:
         if all((root / model.folder / file).is_file() for file in model.files)
         and (model.engine != "whisper" or WHISPER_PROGRAM.is_file())
         and (model.engine != "cohere" or cohere.installed())
+        and (model.engine != "tinyasr" or tinyasr.installed())
     ]
 
 
@@ -202,6 +221,8 @@ def load_arguments(engine: str, values: dict[str, Any]) -> dict[str, Any]:
             arguments["hotwords_score"] = values["words_strength"]
             arguments["modeling_unit"] = "bpe"
         return arguments
+    if engine == "tinyasr":
+        return {"threads": values["threads"]}
     return {}
 
 
@@ -379,7 +400,7 @@ class Transcriber:
         self._use = threading.RLock()  # held while the model is loaded or used, so it is not unloaded under it
         self._adding = threading.Lock()  # held while another model is loaded beside this one
 
-        self._helper: WhisperHelper | cohere.CohereHelper | None = None
+        self._helper: WhisperHelper | cohere.SpeechHelper | None = None
         self._recognizer = None
         self._loaded: dict = {}  # the load arguments in use
         self._backups: dict[str, Transcriber] = {}  # fallback models, loaded only when one is needed
@@ -571,6 +592,9 @@ class Transcriber:
             self._helper = WhisperHelper(folder / self._about.files[0], threads=4 if place == CARD else 6, on_card=place == CARD)
         elif engine == "cohere":
             self._helper = cohere.CohereHelper(folder / self._about.files[0], cohere.BUILT_IN if place == BUILT_IN else cohere.CUDA)
+        elif engine == "tinyasr":
+            mode = next(mode for mode, files in tinyasr.FILES.items() if files == self._about.files)
+            self._helper = tinyasr.TinyHelper(folder, mode, **arguments)
         elif engine == "sense-voice":
             self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(folder / "model.int8.onnx"), tokens=str(folder / "tokens.txt"),
@@ -775,7 +799,7 @@ class Transcriber:
         try:
             return self._run(samples, values)
         except Exception as failure:
-            if self._about.engine == "cohere":
+            if self._about.engine in ("cohere", "tinyasr"):
                 raise  # its settings never stop it from working
             # Groq says when it refuses a request; a limit or no internet is not about the settings.
             if values == self._defaults() or (self.online and getattr(failure, "code", None) not in (400, 413, 422)):

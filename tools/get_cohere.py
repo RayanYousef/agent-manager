@@ -7,7 +7,7 @@
 The program (transcribe.cpp) is a download of 261 MB, about 310 MB stay. Models: Apache 2.0, program: MIT. No account
 and no accepting of terms is needed. Versions are fixed, so a later change by a maker does not change what is installed.
 An interrupted download goes on where it stopped. NVIDIA's files come from the Whisper program or from OmniVoice; without
-them the models run on the built-in graphics only. Restart Voice Hub afterwards.
+them the models run on the built-in graphics only. Restart Agent Manager afterwards.
 """
 from __future__ import annotations
 

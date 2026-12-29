@@ -19,6 +19,7 @@ You need **at least one speech model plus Silero** for dictation. For a voice yo
 | Parakeet TDT 0.6B v2 | Speech to text, more accurate, English | 620 MB | Nothing special | CC-BY-4.0 |
 | Cohere Transcribe 2 Nano | Speech to text, the best here for English with an accent | 390 MB, plus 310 MB for its program | An NVIDIA card, or graphics inside the processor | Apache-2.0, program: MIT |
 | Cohere Transcribe 2 (large) | Speech to text, the best here for Arabic and for Arabic mixed with English | 1.7 GB, and the same program | The same | Apache-2.0, program: MIT |
+| TinyASR, by Telegram | Speech to text for Arabic and English, very light | 94 MB | Rust and Visual Studio Build Tools, once, to build its library | Apache-2.0 |
 | Whisper large v3 turbo | Speech to text on the graphics card | 1.6 GB, plus about 1.3 GB for its helper program | An NVIDIA card | MIT |
 | Whisper Egyptian | Speech to text for Egyptian Arabic mixed with English, on the graphics card | 1.6 GB, and the same helper program | An NVIDIA card | MIT |
 | Supertonic 3 | Arabic voice | 139 MB | Nothing special | Model: OpenRAIL-M; code: MIT |
@@ -44,6 +45,7 @@ agent-manager/
 │  │  ├─ sensevoice-onnx/model.int8.onnx, tokens.txt
 │  │  ├─ parakeet-tdt-v2/encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx, tokens.txt
 │  │  ├─ cohere-transcribe-2-nano/, cohere-transcribe-2/        (made by tools/get_cohere.py)
+│  │  ├─ tinyasr/ar.tzf, en-ru-uk.tzf, tinylid.bin, silero_vad.onnx        (made by tools/get_tinyasr.py)
 │  │  ├─ whisper-large-v3-turbo/ggml-large-v3-turbo.bin
 │  │  └─ whisper-turbo-egyptian/ggml-large-v3-turbo-egyptian.bin
 │  └─ text-to-speech/
@@ -56,6 +58,7 @@ agent-manager/
    ├─ tiny-voca/        (made by tools/get_tiny_voca.py)
    ├─ pocket-tts/pocket-tts.exe        (made by tools/get_voices.py)
    ├─ transcribe-cpp/        (made by tools/get_cohere.py, runs the Cohere models)
+   ├─ tinyasr/tinyasr.dll        (made by tools/get_tinyasr.py)
    ├─ sherpa-onnx-gpu/        (made by tools/get_graphics_library.py, only for the graphics card)
    ├─ whisper-cpp/Release/whisper-server.exe (+ its DLL files)
    └─ omnivoice/
@@ -136,6 +139,44 @@ The program is [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp
 - **They write "uh" and "um".** Agent Manager takes these out (`without_fillers`); a switch in the settings of the model turns that off. The library's own "clean" style is not used: on accented English it made 10.6% wrong words instead of 7.2%.
 - **Always listening** knows your word by its sound once you taught it ([name_sound.py](../name_sound.py), `engines/name-sound`, 61 MB with the voice print that tells you from others, from tools/get_name_sound.py): 2.6% of one core, about 165 MB of normal memory, nothing of a graphics card. Before that it uses Nano too, in a second helper process on the built-in graphics (about 780 MB of normal memory, nothing of the card), whatever model you chose. See [always-listening.md](./always-listening.md).
 - On pure silence Nano can invent a sentence. Agent Manager only gives it sound in which it found speech. Room noise, key taps, knocks, breath and a tone gave no words.
+
+## TinyASR
+
+```powershell
+uv run python tools\get_tinyasr.py
+```
+
+[TinyASR](https://github.com/dkaraush/tinyasr) by Telegram, with the makers' own [model files](https://huggingface.co/TelegramMessenger/TinyASR). They release no library for Windows, so the tool builds it from their unchanged source code, which takes about a minute and needs [Rust](https://rustup.rs) and the free Visual Studio Build Tools with "Desktop development with C++". Every file is checked against its SHA-256. The model runs in a helper process ([tinyasr.py](../tinyasr.py)) on the processor and logs to `tinyasr.log`.
+
+Arabic and English are two separate models ("packs"), so the list has three entries:
+
+| In the list | What it does | Memory | 10 seconds of speech |
+| --- | --- | --- | --- |
+| TinyASR | Arabic and English. For each sentence it finds out which of the two it is | 165 MB | 0.7 s |
+| TinyASR Arabic | Arabic only. An English sentence is mostly lost | 90 MB | under 0.5 s |
+| TinyASR English | English only. An Arabic sentence is mostly lost | 75 MB | under 0.5 s |
+
+**A sentence with both languages** goes to one pack, nearly always the Arabic one. It writes the English words in Arabic letters: "الـ build فشل" becomes "البيلد فشل". Now and then such a sentence goes to the English pack, and its Arabic part becomes nonsense (1 of 48). Cohere large writes about two thirds of these words in English letters.
+
+| Measured on 29 December 2026, Ryzen 5 5600H | Cohere large | TinyASR |
+| --- | --- | --- |
+| Wrong words, the owner's own English recordings (4, 254 words) | 0.8% | 7.5% |
+| Wrong words, English with an Egyptian accent (100 clips, 2 speakers) | 6.6% | 15.7% |
+| Wrong words, English read aloud (FLEURS, 50 clips) | 4% | 9% |
+| Wrong words, Egyptian Arabic from television (29 clips) | 33% | 35% |
+| Wrong words, Arabic read aloud (FLEURS, 50 clips) | 6% | 8% |
+| Wrong words, mixed sentences (30 clips) | 16% | 39% |
+| The same, when an English word in Arabic letters counts as right | 8% | 13% |
+| The owner's word in saved calls (17) | 16 | 17 |
+| Memory | 0.5 GB and 1.75 GB of the graphics card, or 2.3 GB | 165 MB |
+| Loading | 6 to 7 s | 1 s |
+
+The right texts came with the public test recordings. Those of the owner's own four recordings were written by an AI agent that had seen the answers of the Cohere models before, so that row is only a hint. Of the Egyptian words many "mistakes" are other spellings.
+
+- **How it finds the language.** The makers' small language finder listens first (0.1 s). When it is sure, only that pack reads the sentence, which was so for 145 of 168 recordings. Else both read it; the wrong pack mostly writes nothing. The limits stand in `choose` with the numbers they come from.
+- **Words to expect** work, 32 at most. A word helps only the pack that writes its letters, so write a name twice when you say it in both languages, such as "Hermes, هيرميس".
+- **Threads.** 2 is the default: 4 were hardly quicker (0.6 s instead of 0.7 s) and took a third more work of the processor. Nothing runs while nobody speaks.
+- **The check for false starts** of always listening, which looks for your word in the text, works with the Cohere models only. With TinyASR a request is never held back, so a false start is sent more easily.
 
 ## Whisper Egyptian (NVIDIA card)
 
@@ -261,7 +302,7 @@ Window → **Models** → **Text to speech**, or the settings of a speech model 
 | Cohere large | graphics card | built-in graphics, 2.3 GB of memory | 10 seconds of speech: 1.4 s instead of 0.6 s |
 | Whisper, Whisper Egyptian | graphics card | processor, 1.5 GB of memory | 5 to 10 s a sentence instead of 2 s |
 | OmniVoice | graphics card | nothing | |
-| Phonon, Pocket TTS | processor | nothing | |
+| Phonon, Pocket TTS, TinyASR | processor | nothing | |
 
 Built-in graphics is the small graphics chip inside the processor. It uses normal memory and takes nothing from the card.
 
@@ -323,6 +364,7 @@ Window → **Models** → **Settings** of a model → **Stay ready**. For each l
 | Parakeet | processor | 760 MB | |
 | Cohere Nano | graphics card | 500 MB | 0.45 GB |
 | Cohere large | graphics card | 500 MB | 1.75 GB |
+| TinyASR; Arabic; English | processor | 165, 90, 75 MB | |
 | Whisper, Whisper Egyptian | graphics card | 420 MB | 1.8 GB each |
 
 This is the default place of each, see [Processor or graphics card](#processor-or-graphics-card). OmniVoice, which can run nowhere else, is not loaded when it does not fit on the graphics card, and the page says so. When it is kept, it is tried again every minute. The speech model you chose goes first.
@@ -348,6 +390,7 @@ Window → **Models** → **Speech to text**, then the **Settings** button of a 
 | *Advanced:* Processor threads (1 to 8) | no | no | yes | yes | 4 |
 
 - **Cohere Nano and large** have the language (English, Arabic, Automatic and ten more; English for Nano, Automatic for large), a switch that leaves out "uh" and "um" (on), and the two about finding your speech. A change counts from the next sentence.
+- **TinyASR** has the Arabic you speak (Egyptian by default, and eleven more), words to expect, the two about finding your speech, and the processor threads (2). Only the threads load it again.
 - **Whisper and Groq** take a change from the next sentence. **Parakeet and SenseVoice** are loaded again for most settings, which takes 3 to 5 seconds and waits for a recording to end.
 - The defaults are how Agent Manager worked before there were settings, except the pause: it was 0.45 s until 25 December 2026. With 1 second every model tested made fewer mistakes, because sentences are not cut in the middle. Stopping a recording never waits for the pause.
 - If a model cannot work with your settings, Agent Manager uses its defaults for that sentence and says so on the page.
