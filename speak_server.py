@@ -49,6 +49,7 @@ import reviews
 from assistant_board import clean_about, clean_name
 from events import EventHub
 from names import APP_NAME
+from read_aloud import for_the_ear
 from ready_phrases import clean_phrases
 from remote_control import Refused
 from speaker import Speaker, current_name, voice_names
@@ -268,7 +269,7 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 return
             try:
                 log.info("a program asked for a sound file: voice %s, %d letters", body.get("voice") or "as chosen", len(str(body["text"])))
-                samples, rate = speaker.render(str(body["text"]), body.get("voice"), speed)
+                samples, rate = speaker.render(for_the_ear(str(body["text"])), body.get("voice"), speed)
                 data = encode(samples, rate, format_)
                 if body.get("save_to"):
                     target = Path(str(body["save_to"])).expanduser()
@@ -316,7 +317,7 @@ def start(speaker: Speaker, port: int, key: str, hub: EventHub, shortcuts=lambda
                 return
             try:
                 body = self._read_json()
-                text = str(body["text"]).strip()
+                text = for_the_ear(str(body["text"]).strip())
                 voice = body.get("voice")
                 speed = body.get("speed")
                 about = clean_about(body)

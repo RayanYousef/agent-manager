@@ -21,13 +21,28 @@ import waiting  # noqa: E402
 from assistant_board import AssistantStore  # noqa: E402
 from assistant_window import Assistant  # noqa: E402
 from plan_text import Reading  # noqa: E402
-from read_aloud import AHEAD, ENDED, FAILED, OFF, PAUSED, READING, ReadAloud, Script, clean, section_named  # noqa: E402
+from read_aloud import AHEAD, ENDED, FAILED, OFF, PAUSED, READING, ReadAloud, Script, clean, for_the_ear, section_named  # noqa: E402
 from review_window import LIST, LOOKS, ONE, REPORT, ReviewWindow  # noqa: E402
 from reviews import ReviewStore  # noqa: E402
 from settings import Settings  # noqa: E402
 
 qt = QApplication.instance() or QApplication([])
 P = 0x50
+
+
+class ForTheEarTest(unittest.TestCase):
+    """What another program sends to be spoken at once."""
+
+    def test_a_plain_text_is_not_touched(self) -> None:
+        text = "The timer is running, 2 - 1 = 1.\nSee H:\\apps at 23:32: 53% * 2 | done."
+        with patch.object(read_aloud, "Reading", side_effect=AssertionError):
+            self.assertIs(for_the_ear(text), text)
+
+    def test_markdown_is_said_without_its_signs(self) -> None:
+        self.assertEqual(for_the_ear("Faster.\n\n| Effort | **Red** | Blue |\n|---|---|---|\n| **Low** | 2.6 min | 4.4 min |"),
+                         "Faster. Low, Red 2.6 min, Blue 4.4 min.")
+        self.assertEqual(for_the_ear("1. **First thing:** done\n2. See [the plan](https://example.com/a) in `tools/restart.py`."),
+                         "1, First thing: done. 2, See the plan in.")
 FILL = "\n\n".join(f"Photo {number} is copied. Then it gets three sizes." for number in range(1, 25))
 DOCUMENT = f"""# The photos
 

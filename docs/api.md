@@ -224,6 +224,7 @@ Says a text through the speakers. Returns at once; the speech plays in the backg
 {"text": "The timer is running.", "interrupt": false, "voice": "Kokoro: Heart (American, female)", "speed": 1.1}
 ```
 
+- Write the text for the ear. Markdown is taken out all the same: a table is read row by row with the names of its columns, a link by its name, and addresses and paths are left out. The same goes for `POST /synthesize`.
 - Set `interrupt` to `true` to cut off current speech, clear the queue and speak this request first. The default is `false`.
 - Supply a `voice` name from `GET /voices` to choose a voice for this request. An unknown name returns HTTP 400.
 - When the owner has switched on "Read Arabic text with an Arabic voice", Arabic text is read by that voice, whatever `voice` says. The same goes for `POST /synthesize`.

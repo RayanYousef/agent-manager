@@ -195,6 +195,15 @@ def _part_pieces(part: Part, code_says: str) -> list[Piece]:
     return pieces
 
 
+# What only Markdown has: a table, a heading, a list, bold, code, a link with a name.
+MARKDOWN = re.compile(r"^\s*(?:\||#{1,6}\s|[-*+]\s|\d{1,2}[.)]\s)|\*\*|`|\]\(", re.MULTILINE)
+
+
+def for_the_ear(text: str) -> str:
+    """A text that a program wants spoken, without the signs of Markdown. A plain text stays as it is, and costs nothing."""
+    return (Script(Reading({"document": text})).whole() or text) if MARKDOWN.search(text) else text
+
+
 class Script:
     """A text as it is read. Its parts are only made into sentences when the voice comes to them."""
 
@@ -210,6 +219,10 @@ class Script:
         if part not in self._made:
             self._made[part] = _part_pieces(self._reading.parts[part], self._code_says)
         return self._made[part]
+
+    def whole(self) -> str:
+        """Everything that is said, in one text."""
+        return " ".join(piece[0] for part in range(len(self._reading.parts)) for piece in self._of(part))
 
     def piece(self, at: Spot) -> Piece:
         return self._of(at[0])[at[1]]
